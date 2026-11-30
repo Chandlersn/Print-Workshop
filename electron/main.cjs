@@ -150,7 +150,7 @@ function main() {
     if (err && err.code === 'DATA_DIR_BUSY') {
       if (isMcp) {
         console.error('[mcp] 数据目录正在被批印坊使用；请关闭窗口后重试')
-        app.exit(1)
+        app.exit(4)
         return
       }
       // 有出口的提示：说清该做什么，而不是丢一句 errno 或路径（I-48）

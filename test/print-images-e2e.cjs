@@ -101,6 +101,19 @@ async function main() {
   })()))
   fs.mkdirSync(path.join(data, 'print-bg'), { recursive: true })
   fs.writeFileSync(path.join(data, 'print-bg/review.png'), bg.toPNG())
+  const session = printer.createImageSession()
+  try {
+    const withPhoto = render.prepareHtmlRenderer(template, { withToolbar: false, preparedDesign: {
+      css: '', fontFamilies: [], renderInstance: row => row.photo ? '<img src="pp://media/print-bg/review.png">' : '',
+    } })
+    for (const photo of [false, true, false]) {
+      const page = withPhoto([{ photo }])
+      await session.load(page.html, page)
+      await session.win.webContents.executeJavaScript(`(${printer.waitPrintResources.toString()})(5000)`)
+      const width = await session.win.webContents.executeJavaScript('document.images[0]?.naturalWidth || 0')
+      check(photo ? width > 0 : width === 0, 'mixed batch loads or clears the current record photo')
+    }
+  } finally { session.close() }
   const tpl = templates.saveTemplate({ name: 'PNG 20 rows review', datasetId: ds.id, pageSize: template.pageSize,
     background: 'print-bg/review.png', fields: [{ column: '姓名', label: '姓名', x: 30, y: 45, fontSize: 14 }] })
   async function apiExport(t, d, name, rows, dpi = 150, fields) {
@@ -115,7 +128,9 @@ async function main() {
     check(fs.readdirSync(directory).length === result.count && progress.length === result.count, `${name} file count equals progress and success count`)
     return result
   }
+  const started = performance.now()
   const all = await apiExport(tpl, ds, 'all-20', null)
+  console.log('A4 PNG 150 dpi, 20 records (ms):', Math.round(performance.now() - started))
   check(all.files.some(f => path.basename(f) === '20_Review20.png'), 'filename combines selected values and all-row indexing reaches row 20')
   const allJob = print.listJobs().find(job => job.id === all.jobId)
   check(allJob?.mode === 'images' && allJob.status === 'ok' && allJob.recordCount === 20 && allJob.completedCount === 20, 'full PNG export creates successful history with 20 completed records')
@@ -124,6 +139,8 @@ async function main() {
   const marked = dataset.listDatasets().find(d => d.id === ds.id)
   check(marked.printCount === 1 && marked.lastPrintMode === 'images' && marked.lastPrintedAt, 'successful full PNG export automatically marks the dataset printed')
   const selected = await apiExport(tpl, ds, 'selected', [1, 3])
+  check(!fs.readFileSync(all.files[0]).equals(fs.readFileSync(all.files[1])), 'successive records render different artwork')
+  check(fs.readFileSync(selected.files[0]).equals(fs.readFileSync(all.files[1])), 'the same record in a second batch renders identically')
   check(selected.files.map(f => path.basename(f)).join(',') === '2_Review2.png,4_Review4.png', 'selected records keep original dataset indexes')
   const partialJob = print.listJobs().find(job => job.id === selected.jobId)
   check(partialJob.partial && partialJob.selection.join(',') === '1,3' && partialJob.selectionIds.length === 2, 'partial PNG export archives stable selected record identities')
@@ -161,6 +178,13 @@ async function main() {
   check(interrupted.status === 'failed' && interrupted.completedCount === 1 && interrupted.recordCount === 20,
     'failed full export records one saved image out of twenty')
   check(dataset.listDatasets().find(d => d.id === ds.id).printCount === 1, 'partially saved full export does not mark dataset printed')
+  const changedDir = path.join(output, 'changed-input')
+  await assert.rejects(api.call('print:exportImages', { datasetId: ds.id, templateId: tpl.id, rows: [0, 1],
+    field1: '编号', field2: '姓名', outputDpi: 150, outputDir: changedDir }, { allowWrite: true, printer,
+    emit: () => dataset.updateCell(ds.id, 1, '姓名', 'Changed') }), /出片期间名单/)
+  check(fs.readdirSync(changedDir).length === 1 && print.listJobs()[0].completedCount === 1,
+    'changed input stops the batch before writing another record')
+  dataset.updateCell(ds.id, 1, '姓名', 'Review2')
   const beforeCancel = print.listJobs().length
   const canceled = await api.call('print:exportImages', { datasetId: ds.id, templateId: tpl.id, field1: '编号', field2: '姓名' },
     { allowWrite: true, printer, dialog: { openDirectory: async () => ({ canceled: true }) } })

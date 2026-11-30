@@ -3,7 +3,7 @@ const assert = require('assert/strict')
 const fs = require('fs')
 const path = require('path')
 const readline = require('readline')
-const { spawn } = require('child_process')
+const { spawn, execFileSync } = require('child_process')
 const { once } = require('events')
 const { rmDeepSafe } = require('./helpers/rm.cjs')
 const { countPdfPagesFromFile } = require('../electron/pdf-merge.cjs')
@@ -158,6 +158,23 @@ async function main() {
   const stopped = writer.stop()
   check((await finalPing).result !== undefined, 'queued requests finish before stdin EOF shuts the service down')
   await stopped
+  const cli = (command, ...args) => {
+    const entry = process.env.PRINTPRESS_CLI_TEST_LAUNCHER || path.join(ROOT, 'bin', 'pp.cjs')
+    const stdout = execFileSync(process.execPath, [entry, command, '--data-dir', path.join(temp, 'data'),
+      '--dataset', ds.id, '--template', tpl.id, '--allow-write', ...args], { encoding: 'utf8', windowsHide: true })
+    const response = JSON.parse(stdout)
+    assert.ok(response.ok)
+    return response.data
+  }
+  const cliDir = path.join(output, 'CLI 图片')
+  const args = ['--field1', '编号', '--field2', '姓名', '--dpi', '150', '--out', cliDir]
+  const summary = cli('export-images', ...args)
+  check(summary.count === 2 && summary.jobId && !summary.files && fs.readdirSync(cliDir).length === 2, 'CLI exports the entire batch and returns compact JSON')
+  const single = cli('export-images', ...args, '--rows', '1', '--files')
+  check(single.files.length === 1 && fs.readFileSync(single.files[0]).equals(originals[1]), 'CLI selected row matches MCP pixels and returns its path on request')
+  const cliPdf = path.join(output, 'CLI.pdf')
+  cli('export', '--out', cliPdf)
+  check(countPdfPagesFromFile(cliPdf) === 2, 'CLI exports a real two-page PDF')
   fs.writeFileSync(path.join(output, 'result.json'), JSON.stringify({ checks, output }, null, 2))
   console.log(`MCP_E2E_OK: ${checks.length} checks; artifacts: ${output}`)
 }

@@ -406,7 +406,7 @@ async function warmBatchBakes(templateId, outputDpi) {
  * `encodeDerivatives` 缺省 true（出片）。预览传 false：只规划、不生成派生件，
  * 整批预估为其他页读取尺寸元数据，不读取所有照片字节，也不为预览生成派生件。
  */
-function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outputDpi, encodeDerivatives, requirePrintableFields } = {}) {
+function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outputDpi, encodeDerivatives, requirePrintableFields, forImages = false } = {}) {
   const ds = dataset.getDataset(String(datasetId))
   const tpl = templates.getTemplate(String(templateId))
   if (requirePrintableFields) templates.assertPrintableFields(tpl, ds)
@@ -433,7 +433,7 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
   const needsPhoto = new Set(renderedIndexes.filter(index => (variants.get(ds.recordIds[index])?.design || doc)?.layers.some(layer => layer.variable && layer.visible && !layer.editorOnly)))
   const photos = require('./photo-library.cjs').prepareRows(ds.id, photoColumns, list, scope.rowIndexes, { templateId: tpl.id, needsPhoto })
   const baseDesign = renderEngine.prepareTemplateDesign(tpl, photos, { outputDpi, encodeDerivatives })
-  const preparedDesign = prepareRecordDesigns(tpl, ds, renderedIndexes, list, photos, variants, baseDesign, { outputDpi, encodeDerivatives })
+  const preparedDesign = forImages ? baseDesign : prepareRecordDesigns(tpl, ds, renderedIndexes, list, photos, variants, baseDesign, { outputDpi, encodeDerivatives })
   // 预览只渲染一页，但预估覆盖用户选定的全部记录。其余页只读尺寸元数据，
   // 不解码或哈希所有照片；出片时仍逐张验证原件。缺失信息时不显示不完整的体积数字。
   let output = preparedDesign.output
@@ -464,8 +464,20 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
       stretched: Math.abs(tpl.bgSize.width / tpl.bgSize.height - itemW / itemH) / (itemW / itemH) > 0.02,
     }
     : null
+  // A grid image is one record in its first cell. Keep the original row object
+  // for photo bindings and use only that record's own styles for individual designs.
+  const baseRenderer = forImages && renderEngine.prepareHtmlRenderer(tpl, { withToolbar: false, preparedDesign: baseDesign })
+  function renderImageRow(i) {
+    const row = list[i], index = renderedIndexes[i]
+    let renderer = baseRenderer
+    if (variants.has(ds.recordIds[index])) {
+      const own = prepareRecordDesigns(tpl, ds, [index], [row], photos, variants, baseDesign, { outputDpi, encodeDerivatives })
+      renderer = renderEngine.prepareHtmlRenderer(tpl, { withToolbar: false, preparedDesign: own })
+    }
+    return renderer([row])
+  }
   return {
-    html: renderEngine.buildHtml(tpl, list, { withToolbar: false, preparedDesign }),
+    ...(forImages ? { renderImageRow } : { html: renderEngine.buildHtml(tpl, list, { withToolbar: false, preparedDesign }) }),
     // 归档快照用 archiveDesign（原件），与出片用的 preparedDesign 分开——见函数头注释
     snapshotHtml: renderEngine.buildHtml(tpl, list, { withToolbar: true, preparedDesign: archiveDesign }),
     recordCount: shownPage === null ? list.length : fullCount,

@@ -6,7 +6,7 @@
 
 批印坊是一款面向证书、奖状、胸卡、人像卡片和桌牌的 **Windows 本地智能批量制作工具**。导入名单与照片，确定一张样板的效果，再把处理规则和排版应用到整批记录，最后统一检查、导出或打印。
 
-**当前源码版本：v0.7.4 · Windows x64 · MIT**
+**当前源码版本：v0.7.5 · Windows x64 · MIT**
 
 [下载安装](https://github.com/Chandlersn/Print-Workshop/releases/latest) · [使用说明](docs/使用说明.md) · [底图制作指南](docs/底图制作使用说明.md)
 
@@ -125,7 +125,7 @@ node bin/pp.cjs ops
 npm run mcp
 ```
 
-写操作需要显式授权；桌面应用占用数据目录时，独立 CLI 保持只读，避免两个进程覆盖数据。命令行与脚本用法见 [使用说明](docs/使用说明.md)及 [bin/pp.cjs](bin/pp.cjs)。
+Agent 可用 CLI 的 `export-images` 一次导出整份名单，用 `export` 保存 PDF。Windows 安装目录中的 CLI 入口为 `resources/cli/pp.cjs`，可用 Node.js 运行。写操作需要 `--allow-write`，同一数据目录被桌面应用或 MCP 占用时须先关闭占用方。连接提示词和命令示例见[使用说明](docs/使用说明.md#十一让-agent-连接批印坊)。
 
 质量验证包括 **61 个测试套件**，以及真实桌面图片编辑、照片自动处理、批量排版和 PDF 输出检查：
 

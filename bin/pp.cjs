@@ -32,7 +32,7 @@ const REPO_ROOT = path.join(__dirname, '..')
  * 里 dataset 不以 - 开头，会被当成 --allow-write 的值吃掉，于是命令解析失败。
  * 这类 bug 只在「开关后面跟位置参数」时出现，正是 CLI 最常见的写法。
  */
-const BOOLEAN_FLAGS = new Set(['allow-write', 'pretty', 'verbose', 'silent', 'help', 'write'])
+const BOOLEAN_FLAGS = new Set(['allow-write', 'pretty', 'verbose', 'silent', 'help', 'write', 'files'])
 
 const { positional, flags } = parseArgs(process.argv.slice(2))
 
@@ -103,6 +103,8 @@ const HELP = `
   validate --dataset <id> --template <id> [--rows 0,2]
   render   --dataset <id> --template <id> [--rows 0,2] [--out 文件.html] [--out-snapshot 文件.html]
   export   --dataset <id> --template <id> --out 文件.pdf
+  export-images --dataset <id> --template <id> --out 目录 --field1 编号 --field2 姓名
+                [--format png|jpg|webp] [--dpi 150|300|600] [--quality 1~100] [--rows 0,2] [--files]
   print    --dataset <id> --template <id> [--silent]
   job list
   job delete <id>
@@ -124,10 +126,9 @@ const HELP = `
   此时命令行的写操作返回 DATA_DIR_BUSY（退出码 4），只读命令不受影响。
   需要批量改数据就先关掉批印坊窗口——两个进程同时整份读改写会互相覆盖。
 
-关于 export / print
-  这两个出口依赖 Electron 的隐藏窗口（printToPDF / webContents.print），
-  纯 Node 下没有替代实现，会返回 GUI_REQUIRED（退出码 2）。
-  无人值守场景请用 render 产出 HTML 再自行处理。
+关于导出
+  export 和 export-images 需要 --allow-write。一次命令处理整批，自动启动隐藏渲染窗口。
+  图片默认返回数量和目录，--files 可附上每张图片的完整路径。直接送打印机请使用桌面窗口。
 
 关于 dataset inspect
   CSV / txt 的检视即导入（inspectFile 内部直接落库建数据集），
@@ -195,7 +196,7 @@ const PKG = require(path.join(REPO_ROOT, 'package.json'))
  */
 const CTX = {
   persistCodePreview: true, // 预览与确认由两次独立的命令执行。
-  allowWrite: Boolean(flags['allow-write']),
+  allowWrite: flags['allow-write'] === true || flags['allow-write'] === 'true',
   app: {
     version: PKG.version,
     isPackaged: false,
@@ -250,15 +251,26 @@ function parseOnOff(v, label) {
 
 /** 出片类命令共用的 payload */
 function printPayload() {
-  if (!flags.dataset) throw badParams('缺少 --dataset <数据集id>')
-  if (!flags.template) throw badParams('缺少 --template <模板id>')
   const p = {
-    datasetId: String(flags.dataset),
-    templateId: String(flags.template),
+    datasetId: requiredFlag('dataset'),
+    templateId: requiredFlag('template'),
   }
   const rows = parseRows(flags.rows)
   if (rows) p.rows = rows
   return p
+}
+
+function requiredFlag(name) {
+  if (typeof flags[name] !== 'string' || !flags[name].trim()) throw badParams(`缺少 --${name} 的值`)
+  return flags[name]
+}
+
+async function exportWithHost(operation, params) {
+  if (!CTX.allowWrite) throw new api.ApiError('WRITE_FORBIDDEN', '导出需要 --allow-write')
+  require('../electron/data-lock.cjs').assertWritableByClient()
+  const { withHost } = require('../tools/ppw/host.cjs')
+  return withHost({ repoRoot: REPO_ROOT, dataDir: resolved.dataDir, allowWrite: true, verbose: flags.verbose },
+    host => host.callTool(operation, params, 0))
 }
 
 // ══════════════════════════ 5. 命令表 ══════════════════════════
@@ -447,8 +459,17 @@ const COMMANDS = {
 
   'export': () => {
     const p = printPayload()
-    if (!flags.out) throw badParams('缺少 --out <PDF保存路径>（无 GUI 时无法弹保存对话框）')
-    return api.call('print:exportPdf', { ...p, savePath: path.resolve(String(flags.out)) }, CTX)
+    return exportWithHost('pp_print_exportPdf', { ...p, savePath: path.resolve(requiredFlag('out')) })
+  },
+
+  'export-images': async () => {
+    const params = { ...printPayload(), outputDir: path.resolve(requiredFlag('out')),
+      field1: requiredFlag('field1'), field2: requiredFlag('field2') }
+    if (flags.format !== undefined) params.format = requiredFlag('format')
+    if (flags.dpi !== undefined) params.outputDpi = requiredFlag('dpi')
+    if (flags.quality !== undefined) params.quality = requiredFlag('quality')
+    params.includeFiles = flags.files === true || flags.files === 'true'
+    return exportWithHost('pp_print_exportImages', params)
   },
 
   'print': () => api.call('print:send', {
@@ -498,14 +519,14 @@ async function main() {
     // 用户取消不是错误：data.canceled === true 时仍然是 ok，退出码 0。
     // 调用方靠 data.canceled 判断「没做成」，而不是靠退出码。
     emit({ ok: true, data: data === undefined ? null : data })
-    process.exit(0)
+    process.exitCode = 0
   } catch (err) {
     const code = (err && err.code) || 'ERROR'
     emit({
       ok: false,
       error: { code, message: String((err && err.message) || err) },
     })
-    process.exit(EXIT_CODE[code] || 1)
+    process.exitCode = EXIT_CODE[code] || 1
   }
 }
 

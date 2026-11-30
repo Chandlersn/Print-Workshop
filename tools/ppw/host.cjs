@@ -30,7 +30,9 @@ class Host {
 
   /** 起宿主并完成 MCP 握手。失败时把子进程的 stderr 尾巴带进错误里，否则排查全靠猜。 */
   async open() {
-    const launcher = path.join(this.repoRoot, 'bin', 'pp-mcp.cjs')
+    const launcher = path.basename(this.repoRoot) === 'app.asar'
+      ? path.join(path.dirname(this.repoRoot), 'mcp', 'pp-mcp.cjs')
+      : path.join(this.repoRoot, 'bin', 'pp-mcp.cjs')
     if (!fs.existsSync(launcher)) throw new Error(`找不到 MCP 启动器: ${launcher}`)
 
     const args = [launcher]
@@ -38,7 +40,8 @@ class Host {
 
     const env = { ...process.env }
     // 这两个会让 Electron 以 Node 模式启动，渲染进程起不来
-    delete env.ELECTRON_RUN_AS_NODE
+    if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = '1'
+    else delete env.ELECTRON_RUN_AS_NODE
     delete env.NODE_OPTIONS
     if (this.dataDir) {
       env.PRINTPRESS_DATA_DIR = this.dataDir
@@ -53,6 +56,7 @@ class Host {
     })
 
     this.child.stdout.setEncoding('utf-8')
+    this.child.stdin.on('error', err => this._failAll(err))
     this.child.stdout.on('data', chunk => this._onStdout(chunk))
     this.child.stderr.setEncoding('utf-8')
     this.child.stderr.on('data', chunk => {
@@ -64,7 +68,9 @@ class Host {
     this.child.on('exit', code => {
       this.closed = true
       const tail = this.stderrTail.join('').split('\n').filter(Boolean).slice(-6).join('\n  ')
-      this._failAll(new Error(`宿主进程已退出（code=${code}）${tail ? `\n  ${tail}` : ''}`))
+      const error = new Error(`宿主进程已退出（code=${code}）${tail ? `\n  ${tail}` : ''}`)
+      if (code === 4) error.code = 'DATA_DIR_BUSY'
+      this._failAll(error)
     })
 
     await this.request('initialize', {
@@ -110,10 +116,10 @@ class Host {
   request(method, params, timeoutMs = DEFAULT_TOOL_TIMEOUT) {
     return new Promise((resolve, reject) => {
       const id = this.nextId++
-      const timer = setTimeout(() => {
+      const timer = timeoutMs > 0 ? setTimeout(() => {
         this.pending.delete(id)
         reject(new Error(`${method} 超时（${Math.round(timeoutMs / 1000)}s）`))
-      }, timeoutMs)
+      }, timeoutMs) : null
       this.pending.set(id, { resolve, reject, timer })
       try {
         this._write({ jsonrpc: '2.0', id, method, params: params || {} })
@@ -134,7 +140,9 @@ class Host {
     if (!r) throw new Error(`工具 ${name} 无返回`)
     if (r.isError) {
       const text = r.content && r.content[0] && r.content[0].text
-      throw new Error(`工具 ${name} 执行失败: ${text || '(无详情)'}`)
+      let detail
+      try { detail = JSON.parse(text) } catch { /* Older servers return plain text. */ }
+      throw Object.assign(new Error(detail?.message || `工具 ${name} 执行失败: ${text || '(无详情)'}`), { code: detail?.code || 'ERROR' })
     }
     const text = r.content && r.content[0] && r.content[0].text
     if (text === undefined) return null
@@ -158,8 +166,8 @@ class Host {
 /** 便捷用法：await withHost(opts, async host => {...})（无论成败都收尾） */
 async function withHost(opts, fn) {
   const host = new Host(opts)
-  await host.open()
   try {
+    await host.open()
     return await fn(host)
   } finally {
     await host.close()

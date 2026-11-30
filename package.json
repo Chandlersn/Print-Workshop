@@ -1,6 +1,6 @@
 {
   "name": "printpress",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "description": "批印坊 PrintPress - 本地离线通用批量打印工具",
   "type": "module",
   "main": "electron/main.cjs",
@@ -70,6 +70,8 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
+      "bin/pp.cjs",
+      "tools/ppw/host.cjs",
       "!node_modules/onnxruntime-node/bin/napi-v6/darwin/**/*",
       "!node_modules/onnxruntime-node/bin/napi-v6/linux/**/*",
       "!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**/*"
@@ -87,6 +89,10 @@
       "repo": "Print-Workshop"
     },
     "extraResources": [
+      {
+        "from": "bin/installed-pp.cjs",
+        "to": "cli/pp.cjs"
+      },
       {
         "from": "bin/pp-mcp.cjs",
         "to": "mcp/pp-mcp.cjs"

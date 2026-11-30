@@ -72,6 +72,10 @@ overrides.set({...frameKey,fit:'cover',focal:{x:.35,y:.65},position:{x:20,y:22},
 built=print.buildBatchHtml(ds.id,tpl.id,[0],{encodeDerivatives:false})
 assert.ok(built.html.includes('object-fit:cover;object-position:35% 65%'), '保存底图后新调整的取景仍然生效')
 assert.ok(built.html.includes('left:20mm;top:22mm;width:40mm;height:44mm'), '保存单人底图后的位置和大小调整作用于该独立底图')
+const imageBatch = print.buildBatchHtml(ds.id, tpl.id, null, { forImages: true, encodeDerivatives: false })
+assert.equal(imageBatch.renderImageRow(0).html, built.html, '批量图片保留该人的独立底图、照片和取景')
+assert.equal(imageBatch.renderImageRow(1).html, print.buildBatchHtml(ds.id, tpl.id, [1], { encodeDerivatives: false }).html,
+  '下一张恢复该人的模板和照片')
 assert.deepEqual(overrides.inspect(frameKey).position,{x:20,y:22})
 const beforeFrameChange = records.get(key)
 assert.throws(()=>records.set({...key,baseKey:beforeFrameChange.baseKey,photoRevision:request.photoRevision,recordRevision:beforeFrameChange.recordRevision,overrideRevision:beforeFrameChange.overrideRevision,designRef:saved.designRef}),/取景已变化/)

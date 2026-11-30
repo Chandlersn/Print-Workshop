@@ -365,10 +365,13 @@ async function run() {
     ok(denied.code === 3, '写操作无授权 → 退出码 3', denied.code)
     ok(denied.json.error.code === 'WRITE_FORBIDDEN', '错误码是 WRITE_FORBIDDEN')
 
-    const gui = pp(['--allow-write', 'export', '--dataset', 'd', '--template', 't',
-      '--out', path.join(TMP, 'x.pdf')])
+    const gui = pp(['--allow-write', 'print', '--dataset', 'd', '--template', 't'])
     ok(gui.code === 2, 'GUI 出口 → 退出码 2', gui.code)
     ok(gui.json.error.code === 'GUI_REQUIRED', '错误码是 GUI_REQUIRED')
+
+    const imageArgs = ['export-images', '--dataset', 'd', '--template', 't', '--out', TMP, '--field1', '编号', '--field2', '姓名']
+    ok(pp(imageArgs).code === 3 && pp(['--allow-write=false', ...imageArgs]).code === 3, '图片导出在启动渲染前检查写授权')
+    ok(pp([...imageArgs, '--out']).json.error.code === 'BAD_PARAMS', '缺失输出目录的值会在启动渲染前报错')
 
     const unknown = pp(['nope'])
     ok(unknown.code === 1 && unknown.json.error.code === 'UNKNOWN_COMMAND', '未知命令 → 退出码 1')

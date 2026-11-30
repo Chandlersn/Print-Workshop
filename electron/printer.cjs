@@ -215,8 +215,28 @@ async function exportPdf(html, savePath, { partition } = {}) {
   return { ok: true, path: savePath, bytes: buf.length }
 }
 
+function createImageSession() {
+  const win = offscreenWindow(true)
+  let head = null
+  let fileOrigin = false
+  return {
+    win,
+    async load(html, page) {
+      // The first record may have no photo; a subsequent pp:// URL needs file origin.
+      if (page && page.head === head && (fileOrigin || !/pp:\/\/media\//i.test(page.body))) {
+        await win.webContents.executeJavaScript(`document.body.innerHTML = ${JSON.stringify(page.body)}; void 0`)
+      } else {
+        await loadHtmlOnce(win, html)
+        fileOrigin = win.webContents.getURL().startsWith('file:')
+        head = page?.head ?? null
+      }
+    },
+    close() { if (!win.isDestroyed()) win.destroy() },
+  }
+}
+
 /** Render one print layout to a raster image at the requested physical resolution. */
-async function exportPng(html, savePath, { widthMm, heightMm, dpi = 300, cropToCell = false, partition, format, quality } = {}) {
+async function exportPng(html, savePath, { widthMm, heightMm, dpi = 300, cropToCell = false, partition, format, quality, imageSession, page } = {}) {
   const { FORMATS, normalizeFormat, normalizeQuality } = require('./export-formats.cjs')
   const kind = normalizeFormat(format)
   const level = normalizeQuality(quality, kind)
@@ -229,12 +249,13 @@ async function exportPng(html, savePath, { widthMm, heightMm, dpi = 300, cropToC
   const height = Math.ceil(heightMm / 25.4 * dpi)
   const cssWidth = widthMm / 25.4 * 96
   const cssHeight = heightMm / 25.4 * 96
-  const win = offscreenWindow(true, partition)
+  const win = imageSession?.win || offscreenWindow(true, partition)
   const debug = win.webContents.debugger
   let debuggerAttached = false
   try {
-    await loadHtmlOnce(win, html)
-    await win.webContents.executeJavaScript(`(${waitPrintResources.toString()})(${defaultResourceTimeout(html)})`)
+    if (imageSession) await imageSession.load(html, page)
+    else await loadHtmlOnce(win, html)
+    await win.webContents.executeJavaScript(`(${waitPrintResources.toString()})(${defaultResourceTimeout(page?.body ?? html)})`)
     win.webContents.setZoomFactor(1)
     debug.attach('1.3')
     debuggerAttached = true
@@ -299,7 +320,7 @@ async function exportPng(html, savePath, { widthMm, heightMm, dpi = 300, cropToC
     return { path: savePath, bytes: bytes.length, width: actual.width, height: actual.height, format: kind, quality: level }
   } finally {
     if (debuggerAttached && debug.isAttached()) debug.detach()
-    win.destroy()
+    if (!imageSession) win.destroy()
   }
 }
 
@@ -363,7 +384,7 @@ async function openLastDesignPng() {
 }
 
 module.exports = {
-  exportPdf, exportPng, sendToPrinter, loadHtml, waitPrintResources, printToPdfBuffer,
+  exportPdf, exportPng, createImageSession, sendToPrinter, loadHtml, waitPrintResources, printToPdfBuffer,
   prepareDesignPng: (payload) => require('./design-export.cjs').prepareExport(payload),
   exportDesignPng,
   revealLastDesignPng,

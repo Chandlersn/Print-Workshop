@@ -386,7 +386,12 @@ function resolveLayout(layout, spec) {
  *           故同一套排版在每格重复——输出契约（页数 × 纸张）不变。
  * 对折模式（fold）：一记录一页，页内上下两个镜像半页，字段坐标相对半页。
  */
-function buildHtml(template, records, { withToolbar = true, preparedDesign } = {}) {
+function buildHtml(template, records, options) {
+  const render = prepareHtmlRenderer(template, options)
+  return render(records).html
+}
+
+function prepareHtmlRenderer(template, { withToolbar = true, preparedDesign } = {}) {
   const spec = pageSpec(template.pageSize)
   const widthMm = spec.w
   const heightMm = spec.h
@@ -406,42 +411,43 @@ function buildHtml(template, records, { withToolbar = true, preparedDesign } = {
     })
     .join('')
 
-  let pages
-  if (layout.enabled && layout.fold) {
-    // 对折桌牌：上联旋转 180°（对折后从背面读是正的），下联正排，中线画折线。
-    // 上下联同一条记录——打印后沿折线对折，两面都能读
-    pages = records.map((rec) => {
-      return `<div class="page">`
-        + `<div class="fold-half flip">${fieldsHtml(rec)}</div>`
-        + `<div class="fold-half">${fieldsHtml(rec)}</div>`
-        + `<div class="fold-line"></div>`
-        + `</div>`
-    })
-  } else if (layout.enabled) {
-    const chunks = []
-    for (let i = 0; i < records.length; i += layout.perPage) {
-      chunks.push(records.slice(i, i + layout.perPage))
-    }
-    // 只渲染「有记录」的格子：空格子若铺上底图会印出空白卡片；
-    // 每格位置仍由自身序号推出，所以末页不满时位置依然正确
-    pages = chunks.map((chunk) => {
-      const cells = chunk.map((rec, k) => {
-        const cx = layout.offsetX + (k % layout.cols) * layout.itemW
-        const cy = layout.offsetY + Math.floor(k / layout.cols) * layout.itemH
-        return `<div class="cell${layout.showCutMarks ? ' cut' : ''}" style="`
-          + `left:${cx}mm;top:${cy}mm;width:${layout.itemW}mm;height:${layout.itemH}mm;`
-          + `">${fieldsHtml(rec)}</div>`
+  function renderPages(records) {
+    if (layout.enabled && layout.fold) {
+      // 对折桌牌：上联旋转 180°（对折后从背面读是正的），下联正排，中线画折线。
+      // 上下联同一条记录——打印后沿折线对折，两面都能读
+      return records.map((rec) => {
+        return `<div class="page">`
+          + `<div class="fold-half flip">${fieldsHtml(rec)}</div>`
+          + `<div class="fold-half">${fieldsHtml(rec)}</div>`
+          + `<div class="fold-line"></div>`
+          + `</div>`
       })
-      return `<div class="page">${cells.join('')}</div>`
-    })
-  } else {
-    pages = records.map((rec) => `<div class="page">${fieldsHtml(rec)}</div>`)
+    }
+    if (layout.enabled) {
+      const chunks = []
+      for (let i = 0; i < records.length; i += layout.perPage) {
+        chunks.push(records.slice(i, i + layout.perPage))
+      }
+      // 只渲染「有记录」的格子：空格子若铺上底图会印出空白卡片；
+      // 每格位置仍由自身序号推出，所以末页不满时位置依然正确
+      return chunks.map((chunk) => {
+        const cells = chunk.map((rec, k) => {
+          const cx = layout.offsetX + (k % layout.cols) * layout.itemW
+          const cy = layout.offsetY + Math.floor(k / layout.cols) * layout.itemH
+          return `<div class="cell${layout.showCutMarks ? ' cut' : ''}" style="`
+            + `left:${cx}mm;top:${cy}mm;width:${layout.itemW}mm;height:${layout.itemH}mm;`
+            + `">${fieldsHtml(rec)}</div>`
+        })
+        return `<div class="page">${cells.join('')}</div>`
+      })
+    }
+    return records.map((rec) => `<div class="page">${fieldsHtml(rec)}</div>`)
   }
 
   // 只内联本模板实际用到的字体：全部内联会让单份 HTML 随字体库无限膨胀（实测 16MB/份）
   const usedFamilies = [...new Set([...fields.map((f) => f.fontFamily), ...designOutput.fontFamilies].filter(Boolean))]
   const fontCss = fontFaceCss(usedFamilies)
-  return [
+  const head = [
     '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n',
     `<title>${escapeHtml(template.name || '打印预览')}</title>\n<style>\n`,
     fontCss ? fontCss + '\n' : '',
@@ -489,9 +495,11 @@ function buildHtml(template, records, { withToolbar = true, preparedDesign } = {
         + '并关闭页眉页脚，否则位置会偏移。'
         + '</div>\n'
       : '',
-    pages.join(''),
-    '\n</body>\n</html>',
   ].join('')
+  return records => {
+    const body = renderPages(records).join('')
+    return { head, body, html: head + body + '\n</body>\n</html>' }
+  }
 }
 
 module.exports = {
@@ -503,5 +511,6 @@ module.exports = {
   resolveLayout,
   resolveTemplateDesign,
   prepareTemplateDesign,
+  prepareHtmlRenderer,
   buildHtml,
 }

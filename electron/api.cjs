@@ -77,6 +77,27 @@ function guardedPrintDomain(datasetId, templateId, fingerprint) {
   } }
 }
 
+// The store publishes JSON by atomic rename. Stat the inputs between images
+// and compare their scoped contents only when a store changed (or at completion).
+function imageInputGuard(datasetId, templateId) {
+  const paths = ['datasets', 'templates', 'photo-bindings', 'photo-processing',
+    'photo-processing-singles', 'photo-overrides', 'record-designs']
+    .map(name => path.join(process.env.PRINTPRESS_DATA_DIR, name + '.json'))
+  const stamp = () => paths.map(file => {
+    const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false })
+    return stat ? [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('/') : '-'
+  }).join('|')
+  let previous = stamp()
+  const original = printInputFingerprint(datasetId, templateId)
+  return (final = false) => {
+    const current = stamp()
+    if (final || current !== previous) {
+      if (printInputFingerprint(datasetId, templateId) !== original) throw new Error('出片期间名单、模板或照片发生变化，请重新预览后出片')
+      previous = current
+    }
+  }
+}
+
 /**
  * 留痕里怎么描述这次出片（契约 I-49「不静默」）。
  * 照片那一项只说**照片**——底图的分辨率是另一件事（见 buildBatchHtml 的 bgDpi），不混在一句话里。
@@ -1513,6 +1534,7 @@ const OPS = {
       outputDir: { required: false, desc: '显式输出目录；提供时无需 GUI 目录选择框' },
       field1: { required: true, desc: '图片文件名字段一' },
       field2: { required: true, desc: '图片文件名字段二' },
+      includeFiles: { required: false, desc: 'false 时仅返回摘要；缺省附上全部文件路径' },
       outputDpi: { required: false, desc: '图片分辨率 150/300/600；缺省 300' },
       format: { required: false, desc: '图片格式 png、jpg/jpeg 或 webp；缺省 png' },
       quality: { required: false, desc: 'JPEG/WebP 质量 1~100；缺省使用格式默认值' },
@@ -1557,10 +1579,9 @@ const OPS = {
         .slice(0, 100).replace(/[. ]+$/g, '') || '空值'
       const used = new Set()
       let count = 0
-      const files = []
-      const whole = printDomain.buildBatchHtml(dsId, tplId, p.rows, { outputDpi: dpi, requirePrintableFields: true })
-      const fingerprint = printInputFingerprint(dsId, tplId)
-      const guardedDomain = guardedPrintDomain(dsId, tplId, fingerprint)
+      const files = p.includeFiles === false ? null : []
+      const checkInputs = imageInputGuard(dsId, tplId)
+      const whole = printDomain.buildBatchHtml(dsId, tplId, p.rows, { outputDpi: dpi, requirePrintableFields: true, forImages: true })
       const jobBase = {
         templateId: tplId, templateName: whole.templateName,
         datasetId: dsId, datasetName: whole.datasetName, mode: 'images',
@@ -1569,20 +1590,22 @@ const OPS = {
         snapshotHtml: whole.snapshotHtml, photoAssets: whole.photoAssets,
         imageNameFields: [field1, field2], outputDpi: dpi, imageFormat: format, imageQuality: quality,
       }
+      let imageSession
       try {
+        imageSession = ctx.printer.createImageSession?.()
         for (let i = 0; i < scope.rows.length; i++) {
+          checkInputs()
           const row = scope.rows[i]
           const stem = `${safePart(row[field1])}_${safePart(row[field2])}`
           let name = stem
           let suffix = 2
           while (used.has(name.toLocaleLowerCase()) || fs.existsSync(path.join(dir, `${name}.${extension}`))) name = `${stem} (${suffix++})`
           used.add(name.toLocaleLowerCase())
-          const rowIndex = scope.rowIndexes ? scope.rowIndexes[i] : i
           const savePath = path.join(dir, `${name}.${extension}`)
-          const built = guardedDomain.buildBatchHtml(dsId, tplId, [rowIndex], { outputDpi: dpi })
-          const result = await ctx.printer.exportPng(built.html, savePath, {
+          const page = whole.renderImageRow(i)
+          const result = await ctx.printer.exportPng(page.html, savePath, {
             widthMm: spec.w, heightMm: spec.h, dpi, format, quality,
-            cropToCell: Boolean(built.layout?.enabled && !built.layout?.fold),
+            imageSession, page, cropToCell: Boolean(whole.layout.enabled && !whole.layout.fold),
           })
           const stat = fs.existsSync(savePath) ? fs.statSync(savePath) : null
           const signature = stat && stat.size >= 12 ? Buffer.alloc(12) : null
@@ -1596,7 +1619,7 @@ const OPS = {
           if (!result || path.resolve(result.path || '') !== path.resolve(savePath) || !stat || !validSignature) {
             throw new Error(`图片未成功写入磁盘：${savePath}`)
           }
-          files.push(savePath)
+          files?.push(savePath)
           count++
           try {
             ctx.emit('print:progress', {
@@ -1604,11 +1627,13 @@ const OPS = {
             })
           } catch { /* Progress notifications do not undo saved files. */ }
         }
-        if (printInputFingerprint(dsId, tplId) !== fingerprint) throw new Error('出片期间名单、模板或照片发生变化，请重新预览后出片')
+        checkInputs(true)
       } catch (err) {
         printDomain.createJob({ ...jobBase, status: 'failed', completedCount: count,
           detail: `已保存 ${count}/${whole.recordCount} 张 ${formatLabel}：${String(err.message || err)}` })
         throw err
+      } finally {
+        imageSession?.close()
       }
       let job, recordWarning = ''
       try { job = printDomain.createJob({ ...jobBase, status: 'ok', completedCount: count,
@@ -1617,7 +1642,7 @@ const OPS = {
       if (printDomain.shouldMarkPrinted(whole.scope)) {
         try { dataset.markPrinted(dsId, 'images') } catch { recordWarning = '图片已导出，但数据集打印状态未保存，请勿重复导出。' }
       }
-      return { canceled: false, count, directory: dir, files, dpi, format, quality, jobId: job?.id || '', scope: whole.scope, recordWarning }
+      return { canceled: false, count, directory: dir, ...(files && { files }), dpi, format, quality, jobId: job?.id || '', scope: whole.scope, recordWarning }
     },
   },
 
