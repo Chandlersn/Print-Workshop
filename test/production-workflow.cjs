@@ -26,8 +26,17 @@ async function main() {
   const original = dataset.getDataset(id)
   const tpl = mod('templates').saveTemplate({ name:'工作证', datasetId:id, pageSize:{ id:'a4-portrait', w:210, h:297 },
     fields:[{ column:'姓名', label:'姓名', x:20, y:20, fontSize:18, fitMode:'shrink', boxWidth:12 }] })
+  // 同一份名单分别保存全量和部分任务，比较更新后两者的补打范围。
+  function saveOriginalJob(built) {
+    return print.createJob({
+      templateId:tpl.id, datasetId:id, recordCount:built.recordCount, totalRows:original.rows.length,
+      partial:built.scope.partial, selection:built.selection, selectionIds:built.selectionIds,
+      historyRows:built.historyRows, snapshotHtml:built.snapshotHtml,
+    })
+  }
   const built = print.buildBatchHtml(id, tpl.id, null, { forBatches:true })
-  const job = print.createJob({ templateId:tpl.id, datasetId:id, recordCount:3, historyRows:built.historyRows, snapshotHtml:built.snapshotHtml })
+  const job = saveOriginalJob(built)
+  const partialJob = saveOriginalJob(print.buildBatchHtml(id, tpl.id, [0,1], { forBatches:true }))
   const xlsx = path.join(tmp,'new.xlsx'), workbook = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['仅作封面']]), '封面')
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['新表'],grid[0], ['002','阿蓝',''],['001','小青','保留'], ['004','阿甲','']]), '新表')
@@ -43,7 +52,16 @@ async function main() {
   assert.equal(changed.rows[1]['姓名'],'阿蓝')
   assert.deepEqual(changed.lastMerge.ids,[original.recordIds[1],changed.recordIds[3]])
   assert.deepEqual(print.historyScope(job.id, true), changed.lastMerge.ids)
+  assert.deepEqual(print.historyScope(partialJob.id, true), [original.recordIds[1]], '部分任务只选原范围内的修改，排除新增人员')
   const history = { ...job, selectionIds:print.historyScope(job.id, false) }
+  assert.deepEqual(history.selectionIds, original.recordIds)
+  const archiveHtml = fs.readFileSync(path.join(dataDir, job.snapshot), 'utf8')
+  assert.match(archiveHtml, /阿兰/)
+  assert.doesNotMatch(archiveHtml, /阿蓝|阿甲/)
+  const reprint = resolveReprintScope(history, changed.recordIds)
+  const currentHtml = print.buildBatchHtml(id, tpl.id, reprint.rows).html
+  assert.match(currentHtml, /阿蓝/)
+  assert.doesNotMatch(currentHtml, /阿兰|阿甲/)
   assert.deepEqual(resolveReprintScope(history, [...changed.recordIds].reverse()).rows,[1,2,3])
   assert.ok(resolveReprintScope(history,changed.recordIds.slice(1)).reason)
   assert.ok(resolveReprintScope({ partial:false,recordCount:3 },changed.recordIds).reason)

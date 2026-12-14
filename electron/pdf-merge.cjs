@@ -6,11 +6,9 @@
  * O(单个对象头部)——大 PDF 的 stream 载荷按 1MB 块边读边写。
  *
  * 合并语义：只拼对象与页树。每条 content stream、每个字体/图片 XObject 都按
- * 原字节拷贝（PDF 内表征与 Chromium 产出逐字节一致；S1 报告里「大图被降采样
- * Flate 重编码」是 Chromium 打印管线决定的，与本模块无关）。
+ * 原字节拷贝。Chromium 打印管线可能已重编码大图，合并器不再重编码图像。
  *
- * 支持范围刻意收窄到 **Chromium printToPDF 的产物形态**（探针实证，见
- * docs/S1压测基准报告.md）：经典 xref 表 + trailer + 扁平/嵌套页树 + 无对象流。
+ * 仅支持 Chromium printToPDF 产物中的经典 xref 表、trailer、扁平或嵌套页树，无对象流。
  * 遇到以下结构一律抛 UnsupportedPdfError——宁可不出片，也不产出损坏文件：
  * xref 流（/Type /XRef）、对象流（/Type /ObjStm）、加密（/Encrypt）、
  * /Prev 增量更新链、无法解析的 /Length。

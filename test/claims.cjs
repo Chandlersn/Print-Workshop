@@ -1,21 +1,6 @@
-/**
- * 对外口径与实现一致性验收（I-52）。
- *
- * 为什么必须有：README 里的「96 个操作」「48 套件」既是卖点也是承诺，却没有任何守卫——
- *  - `docs/v0.7功能建议-参照Compositor.md` 里写着「api-cli 有 90 个操作」，实测 96，漂了三个版本；
- *  - 每加一个测试套件，README 的套件数就过期一次，而只有人恰好读到那一行才发现。
- *
- * 判据（三条，都可机械判定）：
- *  1. 实测值只来自三个权威源：`api.cjs` 的 OPS 注册表、`package.json` 的 test 链、`docs/不变量契约.md`；
- *  2. **当前口径文档**（README + 两份使用说明）里的数字型宣称必须等于实测值——写错就红；
- *  3. **历史快照文档**（阶段验收报告 / 开发计划 / 审计报告）写的是「当时是什么样」，按白名单豁免；
- *     白名单必须在仓库里真实存在、且确实含宣称——不许腐烂，也不许拿来悄无声息地吞掉新文件；
- *  4. 被 `.gitignore` 归为私人资产的本地笔记不参与对外口径核对（它们只在本地，读者看不到）。
- *
- * 反向也守一条：README 与不变量契约文档**必须不被忽略**——对外可信度的前提是它拿得到。
- *
- * 纯静态检查（读文件 + 正则），不 require Electron、不碰数据目录。
- */
+// I-52 核对公开文档中的操作数、测试数量、契约条数及本地链接。
+// 历史数字仅在标注日期的行上豁免。私人笔记不参与检查。
+const { marked } = require('marked')
 const assert = require('assert/strict')
 const fs = require('fs')
 const path = require('path')
@@ -79,21 +64,6 @@ function isPrivateDoc(rel) {
   })
 }
 
-/**
- * 历史快照文档白名单：写的是「当时是什么样」的数字，停留是合法的。
- * 每一条都必须在仓库里真实存在且确实含数字型宣称（见「白名单不许腐烂」那条）。
- */
-const HISTORY_DOCS = [
-  'docs/S1分批出片验收报告.md',
-  'docs/S1压测基准报告.md',
-  'docs/v0.6.0开发计划.md',
-  'docs/v0.6后续优化开发计划.md',
-  'docs/代码审计报告.md',
-  'docs/底图图层编辑开发方案.md',
-  'docs/文件恢复与代码审查报告-2026-10-13.md',
-  'docs/名单筛选与历史删除核查报告.md',
-]
-
 /** 当前口径文档：读者拿它当「现在是什么样」，一个数字都不许错 */
 const CURRENT_DOCS = ['README.md', 'docs/使用说明.md', 'docs/底图制作使用说明.md']
 
@@ -133,12 +103,31 @@ function claimsIn(rel) {
   return found
 }
 
-/** docs/ 下的 md 清单（不含子目录；docs/推文 是 gitignored 交付物区，不在配置文件里也要排除） */
-function docsMd() {
-  return fs.readdirSync(path.join(ROOT, 'docs'), { withFileTypes: true })
-    .filter((d) => d.isFile() && d.name.endsWith('.md'))
-    .map((d) => `docs/${d.name}`)
-    .filter((rel) => !rel.startsWith('docs/推文/'))
+// 与仓库目录对应，跳过不公开的本地笔记和宣传素材。
+const publicDocs = fs.readdirSync(path.join(ROOT, 'docs'), { withFileTypes: true })
+  .filter(d => d.isFile() && d.name.endsWith('.md'))
+  .map(d => 'docs/' + d.name)
+  .filter(rel => !isPrivateDoc(rel))
+
+// 用应用内帮助使用的解析器，避免把示例代码里的链接当正文。
+function localLinks(doc) {
+  const links = []
+  marked.walkTokens(marked.lexer(read(doc)), token => {
+    if (token.type === 'link' || token.type === 'image') links.push(token.href)
+    if (token.type === 'html') {
+      for (const m of token.raw.matchAll(/(?:href|src)=["']([^"']+)["']/gi)) links.push(m[1])
+    }
+  })
+  return links.filter(href => !/^(?:[a-z][\w+.-]*:|\/\/)/i.test(href)).map(href => {
+    const [name, anchor] = href.split('#')
+    const target = name ? path.posix.normalize(path.posix.join(path.posix.dirname(doc), decodeURIComponent(name))) : doc
+    return { target, anchor: decodeURIComponent(anchor || ''), href }
+  })
+}
+
+function headingIds(doc) {
+  return marked.lexer(read(doc)).filter(t => t.type === 'heading')
+    .map(t => t.text.toLowerCase().replace(/[^\p{L}\p{M}\p{N} _-]/gu, '').replace(/ /g, '-'))
 }
 
 console.log('== 1. 唯一权威源：注册表 / test 链 / 契约文档都能实测 ==')
@@ -184,11 +173,11 @@ check('两份使用说明里的数字型宣称同样必须等于实测', () => {
   assert.deepEqual(bad.map((c) => `${c.doc}:${c.line} 写 ${c.value}，实测 ${measured[c.kind]}`), [], '使用说明与实现不一致')
 })
 
-console.log('\n== 3. 白名单之外一律不许出现陈旧数字（新文件也不能漏网） ==')
+console.log('\n== 3. 检查所有公开文档中的数字、链接与目录 ==')
 
-check('所有对外文档里的数字型宣称，要么等于实测，要么在历史快照白名单里', () => {
+check('逐行核对所有公开文档，历史实测值需在同一行注明日期', () => {
   const measured = { 操作数: measureOps().names.length, 套件数: measureSuites(), 不变量条数: measureInvariants() }
-  const audited = [...new Set([...CURRENT_DOCS, ...docsMd()])].filter((doc) => !HISTORY_DOCS.includes(doc) && !isPrivateDoc(doc))
+  const audited = ['README.md', ...publicDocs]
   const bad = []
   const dated = []
   for (const doc of audited) {
@@ -197,15 +186,27 @@ check('所有对外文档里的数字型宣称，要么等于实测，要么在�
       if (c.value !== measured[c.kind]) bad.push(`${c.doc}:${c.line} 写「${c.text}」（${c.kind} 实测 ${measured[c.kind]}）`)
     }
   }
-  assert.deepEqual(bad, [], `这些文档的数字与实现不符——改数字，把它登记进 HISTORY_DOCS，或给该行标日期（\n    ${bad.join('\n    ')}`)
+  assert.deepEqual(bad, [], `文档中的数量与实现不符，请核对数据来源或补充历史实测日期（\n    ${bad.join('\n    ')}`)
   if (dated.length) console.log(`    （行内自带日期、按当时的记录豁免：${dated.length} 处：${dated.join('、')}）`)
 })
 
-check('历史快照白名单：每条都真实存在，且确实含数字型宣称（不许腐烂）', () => {
-  const missing = HISTORY_DOCS.filter((doc) => !exists(doc))
-  assert.deepEqual(missing, [], `白名单里有仓库中不存在的文件: ${missing.join(', ')}`)
-  const empty = HISTORY_DOCS.filter((doc) => claimsIn(doc).length === 0)
-  assert.deepEqual(empty, [], `白名单里这些文件已不含任何数字型宣称，应从白名单移除（否则它会一直豁免未来的新宣称）: ${empty.join(', ')}`)
+check('项目首页和公开文档中的本地链接、图片与章节锚点有效', () => {
+  const broken = []
+  for (const doc of ['README.md', ...publicDocs]) {
+    for (const { target, anchor, href } of localLinks(doc)) {
+      if (target.startsWith('../') || isPrivateDoc(target) || !exists(target)
+          || (anchor && target.endsWith('.md') && !headingIds(target).includes(anchor))) {
+        broken.push(doc + ' → ' + href)
+      }
+    }
+  }
+  assert.deepEqual(broken, [], '失效或不公开的文档引用：' + broken.join('、'))
+})
+
+check('文档目录收录全部公开指南与报告', () => {
+  const index = 'docs/README.md'
+  const targets = new Set(localLinks(index).map(link => link.target))
+  assert.deepEqual(publicDocs.filter(doc => doc !== index && !targets.has(doc)), [])
 })
 
 console.log('\n== 4. 公开性：契约与 README 必须在仓库里，私人笔记只留本地 ==')

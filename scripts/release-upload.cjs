@@ -14,8 +14,7 @@
  * 需要 fine-grained PAT，仅授权本仓库，权限只勾 Contents: Read and write。
  * 注意 deploy key 没有 API 权限，传 Release 只能靠这个 token。
  *
- * 完整发版顺序（漏一步就会静默出问题，详见 docs/开发经验总结.md）：
- *   改 latest.json → 发版提交 → tag + push → npm run release:upload → 刷 jsDelivr 缓存
+ * 推送版本标签会由 release.yml 自动调用本脚本。发布前的核对项见 docs/架构与维护.md。
  */
 const fs = require('fs')
 const path = require('path')

@@ -9,7 +9,7 @@ const LIMITS = Object.freeze({ layers: 300, assets: 300, artboard: 2000, text: 2
  * Photoshop 全套 27 种里剩下的（linear-burn / vivid-light / pin-light / darker-color /
  * lighter-color / subtract / divide…）CSS 没有对应值，硬上要么逐像素补、要么落到
  * 不同公式的近似值。打印对色准敏感：宁可少给 12 种，也不给「画布与 PS 不一致」的
- * 假模式。要扩清单时先见 docs/v0.7功能建议-参照Compositor.md 的混合模式一节。
+ * 假模式。新增模式前核对编辑器与出片效果，参见 docs/不变量契约.md 的 I-40。
  */
 const BLEND_MODES = Object.freeze(['normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity'])
 
