@@ -256,7 +256,7 @@ function readAsset(id, claimedPath) {
   const measured = VERIFIED_IMAGES.get(match[1]) || validateImage(bytes)
   VERIFIED_IMAGES.set(match[1], measured)
   if (asset.width !== measured.width || asset.height !== measured.height || asset.mime !== measured.mime) throw new Error('底图素材尺寸记录不一致')
-  return { asset: { id, path: expected, name: String(asset.name || '图片').slice(0, 200), width: measured.width, height: measured.height, mime: measured.mime, orientation: measured.orientation || 1, source: normalizeSource(asset.source) }, bytes: size }
+  return { asset: { id, path: expected, name: String(asset.name || '图片').slice(0, 200), width: measured.width, height: measured.height, mime: measured.mime, orientation: measured.orientation || 1, source: normalizeSource(asset.source) }, bytes: size, buffer: bytes }
 }
 /**
  * 对外只读出口：给素材库（asset-library.cjs）用，避免那边再造一份原件解析。
@@ -304,8 +304,9 @@ function assetSource(id) {
 }
 function assetBytes(id) {
   const assetId = assetIdOfExport(id)
-  const { asset } = readAsset(assetId)
-  return { asset, buffer: fs.readFileSync(guardedAssetFile(asset.path)) }
+  // 直接使用通过哈希和尺寸校验的同一份字节，避免二次读取时原件被替换。
+  const { asset, buffer } = readAsset(assetId)
+  return { asset, buffer }
 }
 function assetIdOfExport(id) {
   if (typeof id !== 'string' || !/^asset_[a-f0-9]{64}$/.test(id)) throw new Error('素材标识无效')
@@ -727,7 +728,7 @@ function importImageFile(filePath, source) {
  * 只改标记会让「打开素材库文件夹」看得见临时件、备份 / 清理也没法只针对素材库。
  *
  * 搬迁顺序：复制图片 → 写新边车 → 删旧边车 → 删旧图片。中途被杀最多留一份重复
- * （`locateAsset` 取 managed 那份，另一份沦为孤儿由清理入口收），绝不会把图搬丢；
+ * （`locateAsset` 优先取 managed 那份，重复件保留供核查）；
  * 且任何中间态两个池子至少有一份完整可读。
  */
 function setAssetSource(id, source) {
@@ -737,119 +738,109 @@ function setAssetSource(id, source) {
   const pool = locateAsset(hash)
   if (!pool) throw new Error('找不到底图素材，可能已被删除或尚未同步。')
   const metaPath = assetStorage.resolveAssetPath(`${pool}/${hash}.json`)
+  migrationDirectory(assetStorage.poolDir(pool))
+  migrationFile(metaPath, 1048576)
   const asset = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
   const next = normalizeSource(source)
   if (normalizeSource(asset.source) === 'managed' && next !== 'managed') throw new Error('受管理原件不能降级为临时件')
   const targetPool = poolOfSource(next)
   if (targetPool !== pool) {
-    const ext = path.extname(String(asset.path || ''))
-    const oldImage = guardedAssetFile(asset.path)
-    const nextRelative = `${targetPool}/${hash}${ext}`
-    const targetRoot = assetStorage.poolDir(targetPool)
-    fs.mkdirSync(targetRoot, { recursive: true })
-    if (targetPool === POOL_EPHEMERAL || path.resolve(targetRoot) === path.resolve(assetStorage.legacyManagedDir())) assertRealDataPath(targetRoot)
-    fs.copyFileSync(oldImage, assetStorage.resolveAssetPath(nextRelative))
-    asset.path = nextRelative
-    asset.source = next
-    atomicFile(assetStorage.resolveAssetPath(`${targetPool}/${hash}.json`), JSON.stringify(asset, null, 2), assetStorage.poolDir(targetPool))
-    // A photo and an ordinary layer can share the same bytes; adopting a photo
-    // creates a design copy but must keep the separate photo original intact.
-    if (pool !== POOL_PHOTO) {
-      try { fs.unlinkSync(metaPath) } catch { /* 旧边车删不掉只是残留 */ }
-      try { fs.unlinkSync(oldImage) } catch { /* 旧图由清理入口回收 */ }
-    }
-    return asset
+    return transferOriginal(assetStorage.poolDir(pool), pool, hash, asset, targetPool, next)
   }
   asset.source = next
   atomicFile(metaPath, JSON.stringify(asset, null, 2), assetStorage.poolDir(pool))
   return asset
 }
 
-/**
- * 存量迁移：把 `design-assets/` 里 `source: 'ephemeral'` 的临时底图原件
- * （图片 + `.json` 边车）迁到 `ephemeral-assets/`，边车 `path` 同步改写。
- * 幂等（目标已存在即覆盖同内容）；单件失败跳过，不阻断其余与启动。
- *
- * 为什么必须做：分池只影响「新导入落哪」。不迁移的话旧临时件仍混在素材库池里，
- * 「打开素材库文件夹」依旧看得见临时底图——分池就白做了。
- *
- * 工程文档里的旧路径**不用动**：`readAsset` 的 claimedPath 容忍「同 hash、另一池」的
- * 历史声明，打开 / 保存时 `canonicalAssets` 会改写成真身（I-51）。
- *
- * @returns {{ migrated: number }}
- */
-function migrateEphemeralOriginals() {
-  const targetDir = assetStorage.poolDir(POOL_EPHEMERAL)
-  let migrated = 0
-  const roots = [...new Set([assetStorage.poolDir(POOL_MANAGED), assetStorage.legacyManagedDir()])]
+function migrationFile(file, limit) {
+  const stat = fs.lstatSync(file, { bigint: true })
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || !stat.size || stat.size > limit) throw Error('迁移文件类型或体积异常')
+  return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join('/')
+}
+
+function migrationDirectory(dir) {
+  const st = fs.lstatSync(dir)
+  if (!st.isDirectory() || st.isSymbolicLink()) throw Error('迁移目录不可用或包含链接')
+}
+
+// Publish a validated copy without replacing an existing destination. Leave
+// conflicting or incomplete pairs on disk for review, including after a crash.
+function transferOriginal(from, pool, hash, meta, targetPool, source) {
+  const ext = meta.mime === 'image/png' ? 'png' : meta.mime === 'image/jpeg' ? 'jpg' : null
+  const name = hash + '.' + ext
+  if (!ext || meta.id !== 'asset_' + hash || meta.path !== pool + '/' + name) throw Error('原件记录与文件不一致')
+  migrationDirectory(from)
+  const oldImage = path.join(from, name), oldMeta = path.join(from, hash + '.json')
+  const imageStamp = migrationFile(oldImage, MAX_BYTES), metaStamp = migrationFile(oldMeta, 1048576)
+  const checksum = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+  if (checksum(oldImage) !== hash) throw Error('迁移原件内容已变化')
+  const to = assetStorage.poolDir(targetPool)
+  fs.mkdirSync(to, { recursive: true })
+  migrationDirectory(to)
+  if (targetPool !== POOL_MANAGED || !process.env.PRINTPRESS_ASSET_DIR) assertRealDataPath(to)
+  for (const suffix of ['json', 'png', 'jpg', 'jpeg']) {
+    if (fs.lstatSync(path.join(to, hash + '.' + suffix), { throwIfNoEntry: false })) throw Error('目标位置已存在同标识文件，请先检查素材')
+  }
+  const newImage = path.join(to, name), newMeta = path.join(to, hash + '.json')
+  const result = { ...meta, source, path: targetPool + '/' + name }
+  fs.copyFileSync(oldImage, newImage, fs.constants.COPYFILE_EXCL)
+  const targetStamp = migrationFile(newImage, MAX_BYTES)
+  if (checksum(newImage) !== hash) throw Error('迁移副本校验失败')
+  const serialized = JSON.stringify(result, null, 2)
+  fs.writeFileSync(newMeta, serialized, { flag: 'wx', flush: true })
+  // Adopting a photo into the library must preserve the independent photo copy.
+  if (pool === POOL_PHOTO) return result
+  migrationDirectory(from)
+  migrationDirectory(to)
+  migrationFile(newMeta, 1048576)
+  if (migrationFile(oldImage, MAX_BYTES) !== imageStamp || migrationFile(oldMeta, 1048576) !== metaStamp ||
+      migrationFile(newImage, MAX_BYTES) !== targetStamp ||
+      fs.readFileSync(newMeta, 'utf8') !== serialized) throw Error('迁移期间文件已变化，已保留原件')
+  fs.unlinkSync(oldMeta)
+  fs.unlinkSync(oldImage)
+  return result
+}
+
+function migrateOriginals(roots, targetPool, source) {
+  let migrated = 0, failed = 0
   for (const legacy of roots) {
     let names
     try {
+      migrationDirectory(legacy)
       if (path.resolve(legacy) === path.resolve(assetStorage.legacyManagedDir())) assertRealDataPath(legacy)
       names = fs.readdirSync(legacy)
-    } catch { continue }
+    } catch (err) { if (err.code !== 'ENOENT') failed++; continue }
     for (const name of names) {
-      const m = /^([a-f0-9]{64})\.json$/.exec(name)
-      if (!m) continue
-      const hash = m[1]
-      let meta
-      try { meta = JSON.parse(fs.readFileSync(path.join(legacy, name), 'utf8')) } catch { continue }
-      if (!meta || normalizeSource(meta.source) !== 'ephemeral') continue
-      // 扩展名只信边车自己的记录：内容寻址下 ext 由 mime 决定，跟文件名无关
-      const ext = meta.mime === 'image/png' ? '.png' : (meta.mime === 'image/jpeg' ? '.jpg' : path.extname(String(meta.path || '')))
-      if (!ext) continue
+      const match = /^([a-f0-9]{64})\.json$/.exec(name)
+      if (!match) continue
       try {
-        fs.mkdirSync(targetDir, { recursive: true })
-        assertRealDataPath(targetDir)
-        const oldImage = path.join(legacy, `${hash}${ext}`)
-        if (!fs.existsSync(oldImage)) continue
-        fs.copyFileSync(oldImage, path.join(targetDir, `${hash}${ext}`))
-        meta.path = `${POOL_EPHEMERAL}/${hash}${ext}`
-        atomicFile(path.join(targetDir, `${hash}.json`), JSON.stringify(meta, null, 2))
-        try { fs.unlinkSync(path.join(legacy, `${hash}.json`)) } catch { /* 同上：残留由清理入口收 */ }
-        try { fs.unlinkSync(oldImage) } catch { /* 同上 */ }
+        const file = path.join(legacy, name)
+        migrationFile(file, 1048576)
+        const meta = JSON.parse(fs.readFileSync(file, 'utf8'))
+        if (normalizeSource(meta.source) !== source) continue
+        transferOriginal(legacy, POOL_MANAGED, match[1], meta, targetPool, source)
         migrated++
-      } catch { /* 单件搬不动就留在旧池：读得到、只是没分开，下次启动重试 */ }
+      } catch { failed++ }
     }
   }
-  return { migrated }
+  return failed ? { migrated, failed } : { migrated }
 }
 
-/** Move older managed originals into a configured repository before any readers start. */
+function migrateEphemeralOriginals() {
+  const roots = new Set([assetStorage.poolDir(POOL_MANAGED), assetStorage.legacyManagedDir()])
+  return migrateOriginals(roots, POOL_EPHEMERAL, 'ephemeral')
+}
+
 function migrateManagedOriginals() {
   const legacy = assetStorage.legacyManagedDir()
-  const target = assetStorage.poolDir(POOL_MANAGED)
-  if (path.resolve(legacy) === path.resolve(target)) return { migrated: 0 }
-  let names
-  try { assertRealDataPath(legacy); names = fs.readdirSync(legacy) } catch { return { migrated: 0 } }
-  let migrated = 0
-  for (const name of names) {
-    const match = /^([a-f0-9]{64})\.json$/.exec(name)
-    if (!match) continue
-    const hash = match[1]
-    try {
-      const meta = JSON.parse(fs.readFileSync(path.join(legacy, name), 'utf8'))
-      if (meta.id !== `asset_${hash}` || normalizeSource(meta.source) !== 'managed') continue
-      const ext = meta.mime === 'image/png' ? 'png' : meta.mime === 'image/jpeg' ? 'jpg' : null
-      if (!ext || meta.path !== `${POOL_MANAGED}/${hash}.${ext}`) continue
-      const oldImage = path.join(legacy, `${hash}.${ext}`)
-      const oldBytes = fs.readFileSync(oldImage)
-      if (crypto.createHash('sha256').update(oldBytes).digest('hex') !== hash) continue
-      const newMeta = assetStorage.resolveAssetPath(`${POOL_MANAGED}/${hash}.json`)
-      const newImage = assetStorage.resolveAssetPath(`${POOL_MANAGED}/${hash}.${ext}`)
-      atomicFile(newImage, oldBytes, target)
-      atomicFile(newMeta, JSON.stringify(meta, null, 2), target)
-      fs.unlinkSync(path.join(legacy, name))
-      fs.unlinkSync(oldImage)
-      migrated++
-    } catch { /* Keep the old pair intact for a later retry. */ }
-  }
-  return { migrated }
+  if (path.resolve(legacy) === path.resolve(assetStorage.poolDir(POOL_MANAGED))) return { migrated: 0 }
+  return migrateOriginals([legacy], POOL_MANAGED, 'managed')
 }
 function importLegacyBackground({ background, w, h, name } = {}) {
-  if (typeof background !== 'string' || !/^print-bg\/[^/\\]+\.(png|jpe?g)$/i.test(background)) throw new Error('旧底图路径无效')
+  const storedAsset = typeof background === 'string' && ASSET_ID.test(background)
+  if (!storedAsset && (typeof background !== 'string' || !/^print-bg\/[^/\\]+\.(png|jpe?g)$/i.test(background))) throw new Error('旧底图路径无效')
   const board = normalizeDesign({ name: name || '导入底图', artboard: { w, h }, layers: [], assets: {} })
-  const asset = importImageFile(guardedFile(background, 'print-bg'), 'managed')
+  const asset = storedAsset ? assetInfo(background) : importImageFile(guardedFile(background, 'print-bg'), 'managed')
   return normalizeDesign({ ...board, assets: { [asset.id]: asset }, layers: [{ id: `layer_${crypto.randomBytes(6).toString('hex')}`, type: 'image', name: '原有底图', assetId: asset.id, x: 0, y: 0, w: board.artboard.w, h: board.artboard.h, locked: true }] })
 }
 function fontUsedBy(family) {

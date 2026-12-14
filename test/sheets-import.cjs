@@ -189,6 +189,21 @@ async function main() {
     let grids = null
     try { grids = excel.readWorkbookGrids(smallFp).grids } catch (e) { readErr = e }
     ok(readErr === null && grids && grids['名单'][1][0] === '张三', '正常文件照常读取（不被闸门误拒）', readErr && readErr.message)
+    const strict = require('assert/strict')
+    strict.throws(() => excel.parseSheetGrid(smallFp, 'constructor'), /工作表不存在/)
+    await strict.rejects(dataset.importSheets(smallFp, { selections: [{ name: '名单' }, { name: '名单' }] }), /只能选择一次/)
+    const readFile = XLSX.readFile
+    const convert = XLSX.utils.sheet_to_json
+    let expanded = false
+    try {
+      XLSX.readFile = () => ({ SheetNames: ['名单'], Sheets: { 名单: { '!ref': 'A1:Z100000' } } })
+      XLSX.utils.sheet_to_json = () => { expanded = true; return [] }
+      strict.throws(() => excel.readWorkbookGrids(smallFp), /单元格上限/)
+      ok(!expanded, '在展开稀疏工作表之前检查矩形范围')
+    } finally {
+      XLSX.readFile = readFile
+      XLSX.utils.sheet_to_json = convert
+    }
 
     // 行 / 列 / 超长格：三个判据各来一发（探针上限）
     const grid3 = [['h1', 'h2'], ['a', 'b'], ['c', 'd']]

@@ -34,6 +34,17 @@ function fixture(label, options = {}) {
     const raceResult = await cleanup.run({ beforeCommit: id => { if (id === race.id) library([{ assetId: `asset_${saved.id}` }, { assetId: `asset_${race.id}` }]) } })
     assert.equal(raceResult.removed, 0)
     assert.ok(fs.existsSync(race.thumbnail), '删除前重新检查新增的素材库引用')
+    fixture('cache-a'); fixture('cache-b'); fixture('cache-c')
+    const originalRead = fs.readFileSync
+    let reads = 0
+    try {
+      fs.readFileSync = function (file, ...args) {
+        if (file === path.join(root, 'asset-library.json')) reads++
+        return originalRead(file, ...args)
+      }
+      assert.equal((await cleanup.run()).removed, 3)
+      assert.equal(reads, 1, '索引未变化时，整轮清理只读取一次素材清单')
+    } finally { fs.readFileSync = originalRead }
     const bad = fixture('bad-index')
     fs.writeFileSync(path.join(root, 'asset-library.json'), '{broken')
     assert.equal((await cleanup.run()).phase, 'skipped')

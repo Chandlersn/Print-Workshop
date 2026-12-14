@@ -44,6 +44,33 @@ function totalPagesOf(batches) {
   return batches.reduce((s, b) => s + b.pages, 0)
 }
 
+// 单批与多批均先校验页数和输入版本，再替换目标文件。失败时保留用户已有的 PDF。
+async function exportPdfSingle({ printer, html, savePath, pages, beforePublish }) {
+  const temporary = path.join(path.dirname(savePath), `.printpress-tmp-${tempStamp()}-single.pdf`)
+  try {
+    const result = await printer.exportPdf(html, temporary)
+    if (result?.ok === false) throw new Error(result.error || 'PDF 导出失败')
+    const actual = countPdfPagesFromFile(temporary)
+    if (actual !== pages) throw new Error(`PDF 页数不符：计划 ${pages} 页，实际 ${actual} 页（未产出最终文件）`)
+    const bytes = fs.statSync(temporary).size
+    beforePublish()
+    fs.renameSync(temporary, savePath)
+    return { ok: true, path: savePath, bytes, pages, batches: 1 }
+  } finally {
+    tryUnlink(temporary)
+  }
+}
+
+function renderPart(options, batch) {
+  const { prepared, domain, datasetId, templateId, rows, outputDpi } = options
+  if (prepared) {
+    options.checkInputs()
+    // 预先准备的工程统计已覆盖全部记录，只计一次。
+    return { html: prepared.renderBatch(batch), output: batch.start === 0 ? prepared.output : null, bake: prepared.bake }
+  }
+  return domain.buildBatchHtml(datasetId, templateId, rows, { range: { from: batch.start, to: batch.end }, outputDpi })
+}
+
 /**
  * 汇总各批的出片分辨率统计。
  *
@@ -79,7 +106,7 @@ function mergeOutputStats(acc, next) {
  */
 async function exportPdfBatched(o) {
   const {
-    domain, printer, datasetId, templateId, rows, savePath, outputDpi,
+    printer, savePath,
     batches, onProgress = () => {}, shouldCancel = () => false,
   } = o
   const dir = path.dirname(savePath)
@@ -96,7 +123,7 @@ async function exportPdfBatched(o) {
       if (shouldCancel()) throw canceledError('pdf')
       const b = batches[i]
       onProgress({ phase: 'batch-start', index: i + 1, batches: batches.length, start: b.start, end: b.end, rows: b.rows, pages: b.pages })
-      const built = domain.buildBatchHtml(datasetId, templateId, rows, { range: { from: b.start, to: b.end }, outputDpi })
+      const built = renderPart(o, b)
       output = mergeOutputStats(output, built.output)
       if (!bake) bake = built.bake
       // 每批一个内存 session：Chromium 复用同源渲染进程会让批间内存只累不释
@@ -122,6 +149,7 @@ async function exportPdfBatched(o) {
     }
     if (shouldCancel()) throw canceledError('pdf')
     // 发布：同目录 rename（原子覆盖）；此前任何一步失败都没碰过最终文件
+    o.checkInputs?.(true)
     fs.renameSync(mergedTmp, savePath)
     mergedTmp = ''
     onProgress({ phase: 'publish', path: savePath, bytes: merged.bytes, pages: merged.pages, rows: totalRows })
@@ -144,7 +172,7 @@ function isPrinterCancellation(result) {
  */
 async function sendToPrinterBatched(o) {
   const {
-    domain, printer, datasetId, templateId, rows, silent, outputDpi,
+    printer, silent,
     batches, onProgress = () => {}, shouldCancel = () => false,
   } = o
   let submitted = 0
@@ -155,13 +183,19 @@ async function sendToPrinterBatched(o) {
     if (shouldCancel()) throw canceledError('print', { submitted })
     const b = batches[i]
     onProgress({ phase: 'submit-start', index: i + 1, batches: batches.length, start: b.start, end: b.end, rows: b.rows, pages: b.pages })
-    const built = domain.buildBatchHtml(datasetId, templateId, rows, { range: { from: b.start, to: b.end }, outputDpi })
-    output = mergeOutputStats(output, built.output)
-    if (!bake) bake = built.bake
-    const r = await printer.sendToPrinter(built.html, {
-      silent: Boolean(silent),
-      partition: `temp:print-batch-${i + 1}-${tempStamp()}`,
-    })
+    let r
+    try {
+      const built = renderPart(o, b)
+      output = mergeOutputStats(output, built.output)
+      if (!bake) bake = built.bake
+      r = await printer.sendToPrinter(built.html, {
+        silent: Boolean(silent),
+        partition: `temp:print-batch-${i + 1}-${tempStamp()}`,
+      })
+    } catch (err) {
+      if (!submitted) throw err
+      throw new Error(`${err.message || err}（前 ${submitted} 批已提交系统队列，无法撤回）`, { cause: err })
+    }
     if (!r || !r.ok) {
       if (isPrinterCancellation(r)) throw canceledError('print', { submitted })
       throw new Error(`第 ${i + 1}/${batches.length} 批送打印失败：${(r && r.error) || '未知原因'}`
@@ -174,4 +208,4 @@ async function sendToPrinterBatched(o) {
   return { ok: true, submitted, rows: submittedRows, batches: batches.length, output, bake }
 }
 
-module.exports = { exportPdfBatched, sendToPrinterBatched, canceledError, isPrinterCancellation }
+module.exports = { exportPdfSingle, exportPdfBatched, sendToPrinterBatched, canceledError, isPrinterCancellation }

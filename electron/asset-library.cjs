@@ -46,7 +46,7 @@ function persist(all) {
 }
 function effectiveSource(entry) {
   const id = entry && entry.assetId
-  if (entry?.roles?.includes('photo')) return 'managed'
+  if (entry?.roles?.includes('photo') || entry?.roles?.includes('design')) return 'managed'
   if (typeof id !== 'string' || !ASSET_ID.test(id)) return normalizeSource(entry && entry.source)
   const originalSource = designs.assetSource(id)
   // The immutable original metadata is authoritative when it has an explicit
@@ -184,24 +184,19 @@ function originalRelative(assetId) {
  */
 function listLibrary(opts = {}) {
   const category = ['design', 'photo', 'all'].includes(opts.category) ? opts.category : 'design'
+  const { bindings, designRefs: designIds, library } = collectReferences({ catalog: true })
   const photoIds = new Set()
-  for (const binding of loadJson('photo-bindings', { expect: 'array' }) || []) {
+  for (const binding of bindings) {
     for (const file of binding.files || []) if (file.assetId) photoIds.add(file.assetId)
   }
-  const designIds = new Set()
-  for (const head of designs.listDesigns()) {
-    const doc = designs.getDesign(head.id)
-    for (const id of Object.keys(doc.assets || {})) designIds.add(id)
-  }
-  for (const id of require('./templates.cjs').listReferencedAssetIds()) designIds.add(id)
   const query = cleanText(opts.query, 80, '').toLowerCase()
   const tags = Array.isArray(opts.tags) ? opts.tags.map((t) => cleanText(t, LIMITS.tag, '').toLowerCase()).filter(Boolean) : []
   const includeArchived = opts.includeArchived === true
   const favoriteOnly = opts.favoriteOnly === true
-  const page = Math.max(1, Number.parseInt(opts.page, 10) || 1)
+  let page = Math.max(1, Number.parseInt(opts.page, 10) || 1)
   const pageSize = Math.min(LIMITS.pageSize, Math.max(1, Number.parseInt(opts.pageSize, 10) || LIMITS.defaultPageSize))
 
-  const matched = pruneEphemeralEntries().filter((entry) => {
+  const matched = pruneEphemeralEntries(library).filter((entry) => {
     const photo = entry.roles?.includes('photo') || photoIds.has(entry.assetId)
     const design = entry.roles?.includes('design') || designIds.has(entry.assetId) || !photo
     if (category === 'photo' && !photo || category === 'design' && !design) return false
@@ -228,6 +223,7 @@ function listLibrary(opts = {}) {
     else missing.push({ assetId: entry.assetId, displayName: entry.displayName })
   }
 
+  page = Math.min(page, Math.max(1, Math.ceil(alive.length / pageSize)))
   const start = (page - 1) * pageSize
   return {
     items: alive.slice(start, start + pageSize),
@@ -237,6 +233,14 @@ function listLibrary(opts = {}) {
     pageSize,
     missing,
   }
+}
+
+// 工程里的临时图没有素材库条目是正常情况。只读取一次索引，不逐个打开原图。
+function libraryIds(ids) {
+  if (!Array.isArray(ids)) throw Error('素材标识列表无效')
+  const wanted = new Set(ids.map(assetIdOf))
+  return index().filter(entry => wanted.has(entry.assetId) && effectiveSource(entry) !== 'ephemeral')
+    .map(entry => entry.assetId)
 }
 
 function getEntry(assetId) {
@@ -261,14 +265,15 @@ function restoreImportEntry(assetId, previous, removeOriginal = true) {
 /** Remove photo-only library entries after the final photo binding is removed. */
 function releasePhotoEntries(assetIds) {
   const targets = new Set(assetIds)
-  const bound = new Set((loadJson('photo-bindings', { expect: 'array' }) || []).flatMap(binding => (binding.files || []).map(file => file.assetId)))
-  const designIds = new Set(require('./templates.cjs').listReferencedAssetIds())
-  for (const head of designs.listDesigns()) for (const id of Object.keys(designs.getDesign(head.id).assets || {})) designIds.add(id)
+  const { bindings, designRefs, library } = collectReferences()
+  const bound = new Set(bindings.flatMap(binding => binding.files.map(file => file.assetId)))
   const updated = []
-  for (const entry of index()) {
+  for (const entry of library) {
     if (!targets.has(entry.assetId) || bound.has(entry.assetId) || !entry.roles?.includes('photo')) { updated.push(entry); continue }
     const roles = entry.roles.filter(role => role !== 'photo')
-    if (roles.includes('design') || designIds.has(entry.assetId)) updated.push({ ...entry, roles: [...new Set([...roles, 'design'])] })
+    if (roles.includes('design') || designRefs.has(entry.assetId) || entry.favorite || entry.archivedAt || entry.tags?.length) {
+      updated.push({ ...entry, roles: [...new Set([...roles, 'design'])] })
+    }
   }
   persist(updated)
 }
@@ -377,103 +382,23 @@ function rebuildThumbnail(assetId, options) {
 // ─────────────────────────── 清理未引用原件 ───────────────────────────
 //
 // I-32 清理未引用原件：删除前必须复核仍孤儿，绝不静默删被引用的图。
-// 内容寻址池（`design-assets/` 与 `ephemeral-assets/`，见 designs.cjs 的池定义）永不被
-// 「删图层 / 删工程 / 归档」触碰（I-31 原则③），长期会膨胀。这里只做**显式、可选**的回收：把「既不在任何工程、也不在素材库」
-// 的孤立原件列出来，用户确认后才删；删除时再算一遍引用，期间被用上的就跳过。
+const cleanup = require('./asset-cleanup.cjs')
+const { collectReferences } = require('./asset-audit-references.cjs')
 
-const HASH_RE = /^[a-f0-9]{64}$/
-/**
- * 收集「当前仍持有这份原件」的一切引用。
- * `options.exceptDesignId`：跳过指定工程（I-33 扩展）。底图制作页删除图层的瞬间，
- * 内存里的工程文档才是权威状态，磁盘上还是上次保存的旧版——若照算就会误判
- * 「仍被引用」而拒绝同步删除。其余工程 / 素材库 / 模板背景照常保护。
- */
-function referencedAssetIds(options = {}) {
-  const exceptDesignId = options && options.exceptDesignId ? options.exceptDesignId : null
-  const excludedLibraryIds = new Set(options && Array.isArray(options.excludeLibraryAssetIds) ? options.excludeLibraryAssetIds : [])
-  const refs = new Set()
-  for (const id of options.protectedIds || []) if (ASSET_ID.test(id)) refs.add(id)
-  // 素材库（含已归档）：在库里就可能被恢复，算引用
-  for (const entry of index()) {
-    if (entry.assetId && !excludedLibraryIds.has(entry.assetId) && effectiveSource(entry) !== 'ephemeral') refs.add(entry.assetId)
-  }
-  // Photo bindings are durable consumers even when a library entry is missing or archived.
-  // If this index cannot be read, fail closed: treating it as empty could delete a live photo.
-  for (const binding of loadJson('photo-bindings', { expect: 'array' }) || []) {
-    for (const file of binding.files || []) if (file.assetId) refs.add(file.assetId)
-  }
-  for (const override of loadJson('photo-overrides', { expect: 'array' }) || []) {
-    if (override.assetId) refs.add(override.assetId)
-  }
-  for (const processed of loadJson('photo-processing-cache', { expect: 'array' }) || []) {
-    if (processed.assetId) refs.add(processed.assetId)
-    if (processed.sourceAssetId) refs.add(processed.sourceAssetId)
-    if (processed.restoreAssetId) refs.add(processed.restoreAssetId)
-  }
-  for (const entry of loadJson('photo-processing-singles', { expect: 'array' }) || []) {
-    for (const id of [entry.sourceAssetId, entry.assetId, entry.restoreAssetId]) if (ASSET_ID.test(id)) refs.add(id)
-  }
-  for (const state of loadJson('photo-processing', { expect: 'array' }) || []) {
-    for (const id of Object.values(state.items || {})) if (ASSET_ID.test(id)) refs.add(id)
-  }
-  // Single-person posters pin historical revisions just like templates.
-  for (const item of loadJson('record-designs', { expect: 'array' }) || []) {
-    const ref = item.designRef
-    if (!ref?.id || !Number.isSafeInteger(ref.revision) || ref.revision < 1) throw new Error('单人底图版本引用无效，已停止素材清理')
-    const doc = designs.getDesign(ref.id, ref.revision)
-    for (const id of Object.keys(doc.assets || {})) refs.add(id)
-  }
-  const staging = resolveInsideDataDir('photo-import-staging')
-  if (fs.existsSync(staging)) {
-    const stat = fs.lstatSync(staging)
-    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('照片导入暂存目录无效，已停止资源扫描')
-    for (const name of fs.readdirSync(staging)) {
-      if (!/^[a-f0-9-]{36}$/.test(name)) continue
-      const journal = resolveInsideDataDir(`photo-import-staging/${name}/journal.json`)
-      if (!fs.existsSync(journal)) throw new Error('照片导入任务记录缺失，已停止资源扫描')
-      const info = fs.lstatSync(journal)
-      if (!info.isFile() || info.isSymbolicLink() || info.size > 16 * 1024 * 1024) throw new Error('照片导入任务记录无效，已停止资源扫描')
-      const task = JSON.parse(fs.readFileSync(journal, 'utf8'))
-      if (!Array.isArray(task.assets) || !Array.isArray(task.binding?.files)) throw new Error('照片导入任务记录无效，已停止资源扫描')
-      for (const item of [...task.assets, ...task.binding.files]) if (item.assetId) refs.add(item.assetId)
-    }
-  }
-  // 所有工程的图层引用的原件
-  for (const head of designs.listDesigns()) {
-    if (exceptDesignId && head.id === exceptDesignId) continue
-    const doc = designs.getDesign(head.id)
-    for (const assetId of Object.keys(doc.assets || {})) refs.add(assetId)
-  }
-  // 模板背景（assetId）也算引用：否则清理未引用会误删正在用的模板底图
-  const templates = require('./templates.cjs')
-  for (const assetId of templates.listReferencedAssetIds(options)) refs.add(assetId)
-  return refs
+function snapshot(options = {}, usage = false) {
+  const excluded = new Set(options.excludeLibraryAssetIds || [])
+  return collectReferences({ usage, protectedIds: options.protectedIds,
+    includeLibrary: entry => !excluded.has(entry.assetId) && effectiveSource(entry) !== 'ephemeral' })
 }
-
-/**
- * 列出两个原件池里既不被任何工程引用、也不在素材库的孤立原件（I-51：两池都扫）。
- * 返回每项：`{ hash, assetId, bytes, files: [相对路径...] }`（同一 hash 的 png/jpg 与 json 归并）。
- */
+function referencedAssetIds(options = {}) {
+  return new Set(snapshot(options).refs.keys())
+}
+function scanOrphans(options = {}) {
+  const { refs } = snapshot(options)
+  return cleanup.candidates(cleanup.inventory(), refs)
+}
 function findOrphanOriginals(options = {}) {
-  const refs = referencedAssetIds(options)
-  const byHash = new Map()
-  for (const pool of designs.ASSET_POOLS) {
-    const dir = assetStorage.poolDir(pool)
-    let names
-    try { names = fs.readdirSync(dir) } catch { continue }
-    for (const name of names) {
-      const m = /^([a-f0-9]{64})\.(json|png|jpe?g)$/i.exec(name)
-      if (!m) continue
-      const hash = m[1]
-      if (refs.has(`asset_${hash}`)) continue // 被引用 → 不是孤儿
-      if (!byHash.has(hash)) byHash.set(hash, { hash, assetId: `asset_${hash}`, bytes: 0, files: [] })
-      const full = path.join(dir, name)
-      const row = byHash.get(hash)
-      row.files.push(`${pool}/${name}`)
-      try { row.bytes += fs.statSync(full).size } catch { /* 已消失不计 */ }
-    }
-  }
-  return [...byHash.values()]
+  return scanOrphans(options).items
 }
 
 function directoryBytes(dir) {
@@ -491,35 +416,25 @@ function directoryBytes(dir) {
 }
 
 /** Read-only, hash-deduplicated usage by dataset and storage area. */
-function resourceUsage() {
-  const dataset = require('./dataset.cjs')
+function resourceUsage(options = {}) {
   const { matchPhotos } = require('./photo-match.cjs')
+  const { refs, designRefs, bindings, datasets: datasetRows } = snapshot(options, true)
+  const byId = new Map(datasetRows.map(ds => [ds.id, ds]))
+  const groups = cleanup.inventory()
   const physical = new Map()
   let originalBytes = 0
-  for (const pool of designs.ASSET_POOLS) {
-    const dir = assetStorage.poolDir(pool)
-    if (!fs.existsSync(dir)) continue
-    for (const name of fs.readdirSync(dir)) {
-      const match = /^([a-f0-9]{64})\.(png|jpe?g)$/i.exec(name)
-      if (!match) continue
-      const stat = fs.lstatSync(path.join(dir, name))
-      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('素材原件类型无效，已停止空间盘点')
-      const id = `asset_${match[1]}`
-      physical.set(id, Math.max(physical.get(id) || 0, stat.size))
-      originalBytes += stat.size
+  for (const [hash, rows] of groups) {
+    for (const { name, stat } of rows) {
+      if (/\.json$/i.test(name)) continue
+      if (!stat?.isFile() || stat.isSymbolicLink()) throw new Error('素材原件类型无效，已停止空间盘点')
+      const id = `asset_${hash}`
+      physical.set(id, Math.max(physical.get(id) || 0, Number(stat.size)))
+      originalBytes += Number(stat.size)
     }
   }
-  const designRefs = new Set()
-  for (const head of designs.listDesigns()) {
-    const doc = designs.getDesign(head.id)
-    for (const id of Object.keys(doc.assets || {})) designRefs.add(id)
-  }
-  for (const id of require('./templates.cjs').listReferencedAssetIds()) designRefs.add(id)
-  const bindings = loadJson('photo-bindings', { expect: 'array' }) || []
   const consumers = new Map()
   const datasets = bindings.map(binding => {
-    let ds
-    try { ds = dataset.getDataset(binding.datasetId) } catch { ds = null }
+    const ds = byId.get(binding.datasetId)
     const ids = [...new Set((binding.files || []).map(file => file.assetId).filter(id => ASSET_ID.test(id)))]
     for (const id of ids) consumers.set(id, (consumers.get(id) || 0) + 1)
     const result = ds && ds.photoMatchColumn === binding.column
@@ -535,109 +450,50 @@ function resourceUsage() {
     delete item.ids
   }
   const dataDir = process.env.PRINTPRESS_DATA_DIR
-  const orphan = findOrphanOriginals()
+  const { items: orphan, skipped: excludedCount } = cleanup.candidates(groups, refs)
   return {
     datasets, uniqueOriginals: physical.size, originalBytes,
     thumbnailBytes: directoryBytes(resolveInsideDataDir(THUMB_DIR)),
     archiveBytes: directoryBytes(path.join(dataDir, 'archive')),
     stagingBytes: directoryBytes(resolveInsideDataDir('photo-import-staging')),
-    orphanCount: orphan.length, orphanBytes: orphan.reduce((sum, item) => sum + item.bytes, 0),
+    excludedCount, orphanCount: orphan.length, orphanBytes: orphan.reduce((sum, item) => sum + item.bytes, 0),
   }
 }
 
-/**
- * 删除孤儿原件。入参是 64 位十六进制 hash 列表；删除前**重新**算一遍引用，
- * 期间变成被引用的（竞态）一律跳过，绝不删正在用的图。同时清掉对应缩略图。
- * 两个池子都删（I-51：临时池里的孤儿也可能是脏数据）。
- * 返回 `{ removed, kept }`（kept = 因已非孤儿而被跳过的数量）。
- */
-function purgeOrphanOriginals(hashes, options = {}) {
-  const list = Array.isArray(hashes) ? hashes : []
-  const refs = referencedAssetIds(options)
-  let removed = 0
-  let kept = 0
-  let bytes = 0
-  const failed = []
-  for (const hash of list) {
-    if (!HASH_RE.test(hash)) continue
-    if (refs.has(`asset_${hash}`)) { kept++; continue } // 复核：已非孤儿，跳过
-    let removedAny = false
-    let failedThis = false
-    for (const pool of designs.ASSET_POOLS) {
-      for (const ext of ['png', 'jpg', 'jpeg', 'json']) {
-        const fp = assetStorage.resolveAssetPath(`${pool}/${hash}.${ext}`)
-        try {
-          const size = fs.lstatSync(fp).size
-          fs.unlinkSync(fp)
-          bytes += size
-          removedAny = true
-        } catch (err) { if (err.code !== 'ENOENT') failedThis = true }
-      }
-    }
-    const thumb = resolveInsideDataDir(`${THUMB_DIR}/${hash}.png`)
-    try { const size = fs.lstatSync(thumb).size; fs.unlinkSync(thumb); bytes += size; removedAny = true }
-    catch (err) { if (err.code !== 'ENOENT') failedThis = true }
-    if (failedThis) failed.push(hash)
-    else if (removedAny) removed++
-  }
-  return { removed, kept, bytes, failed }
+function purgeOrphanOriginals(hashes, options = {}, verified) {
+  // Avoid reading metadata for every unrelated library entry on the GUI thread.
+  const targets = new Set(hashes)
+  const { refs } = collectReferences({ protectedIds: options.protectedIds, includeLibrary: entry =>
+    !targets.has(hashOf(entry.assetId)) || effectiveSource(entry) !== 'ephemeral' })
+  return cleanup.purge(hashes, refs, options, verified)
 }
 
-/** Remove one failed photo-import asset after callers have rechecked non-library references. */
+/** Drop a failed import only after checking every remaining consumer. */
 function removeImportAssetIfUnreferenced(assetId) {
   const id = assetIdOf(assetId)
-  if (referencedAssetIds({ excludeLibraryAssetIds: [id] }).has(id)) return { removed: false }
-  const all = index()
-  persist(all.filter(entry => entry.assetId !== id))
-  const result = purgeOrphanOriginals([hashOf(id)])
+  const { refs, library } = snapshot({ excludeLibraryAssetIds: [id] })
+  if (refs.has(id)) return { removed: false }
+  const result = cleanup.purge([hashOf(id)], refs)
+  if (result.removed) persist(library.filter(entry => entry.assetId !== id))
   return { removed: result.removed > 0 }
 }
 
-/**
- * 即时删除分流入口（I-33）。
- *
- * 仅当原件 `normalizeSource === 'ephemeral'`（模板页上传 / 底图制作页粘贴拖入对话框直接加入）
- * **且**已无任何引用时才删原件；其余情况（`managed` / 已归档 / 仍被引用）一律不删，
- * 只由调用方撤引用。原件生死归素材库，模板层与工程文档只持引用。
- *
- * 临时件的原件在 `ephemeral-assets/`（I-51），删的时候两个池子都清一遍——
- * 旧版本写入的临时件可能还在 `design-assets/`，漏清会让它永远占着盘。
- *
- * `options.exceptDesignId`：引用扫描跳过指定工程（正在编辑、尚未保存的那个——
- * 内存态才是权威，磁盘是旧版）。其他工程的引用照常核对，绝不误删。
- *
- * 删除走 dataDir 守卫（`resolveInsideDataDir` 已越界拦截），绝不删到目录外。
- */
+// I-33 A saved version remains a consumer until a new revision is committed.
+// Do not let the currently open editor exempt its own last saved document.
 function discardIfEphemeral(assetId, options = {}) {
   const id = assetIdOf(assetId)
-  let info
-  try { info = designs.assetInfo(id) } catch { return { removed: false } }
-  const source = normalizeSource(info.source)
-  if (source !== 'ephemeral') return { removed: false } // 受管理原件不即时删
-  // Old builds could leave ephemeral originals in the library index without a
-  // source marker. Remove those stale rows before checking references so they
-  // neither appear in the library nor pin a temporary original on disk.
-  const all = index()
-  const filtered = all.filter(entry => entry.assetId !== id)
-  if (filtered.length !== all.length) persist(filtered)
-  const refs = referencedAssetIds(options)
-  if (refs.has(id)) return { removed: false } // 仍被引用 → 不删
-  const hash = hashOf(id)
-  let removed = false
-  for (const pool of designs.ASSET_POOLS) {
-    for (const ext of ['png', 'jpg', 'jpeg', 'json']) {
-      const fp = assetStorage.resolveAssetPath(`${pool}/${hash}.${ext}`)
-      try { fs.unlinkSync(fp); removed = true } catch (err) { if (err.code !== 'ENOENT') throw err }
-    }
-  }
-  const thumb = resolveInsideDataDir(`${THUMB_DIR}/${hash}.png`)
-  try { if (fs.existsSync(thumb)) fs.unlinkSync(thumb) } catch { /* 缩略图可有可无 */ }
-  return { removed }
+  if (designs.assetSource(id) !== 'ephemeral') return { removed: false }
+  const { refs, library } = snapshot({ protectedIds: options.protectedIds })
+  const filtered = library.filter(entry => entry.assetId !== id || effectiveSource(entry) !== 'ephemeral')
+  if (filtered.length !== library.length) persist(filtered)
+  if (refs.has(id)) return { removed: false }
+  const result = cleanup.purge([hashOf(id)], refs, { temporary: true })
+  return { removed: result.removed > 0 }
 }
 
 module.exports = {
-  listLibrary, getEntry, snapshotImportEntry, restoreImportEntry, listTags, upsert, adopt, updateMetadata, archive, restore, rebuildThumbnail,
+  listLibrary, libraryIds, getEntry, snapshotImportEntry, restoreImportEntry, listTags, upsert, adopt, updateMetadata, archive, restore, rebuildThumbnail,
   referencedAssetIds, findOrphanOriginals, purgeOrphanOriginals, removeImportAssetIfUnreferenced, discardIfEphemeral, originalsDir, releasePhotoEntries,
-  resourceUsage,
+  resourceUsage, scanOrphans,
   THUMB_MAX_SIDE, LIMITS,
 }

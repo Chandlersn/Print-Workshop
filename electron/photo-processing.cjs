@@ -344,4 +344,4 @@ async function review({ datasetId, templateId, previewRows }) {
   }
   return { rows, counts: { total: rows.length, problems: rows.filter(row => row.issues.length).length, blocking: rows.filter(row => row.issues.some(issue => issue.blocking)).length, individual: rows.filter(row => row.individual).length }, previews }
 }
-module.exports = { inspect, render, apply, cancel, clear, resolver, revision, normalizeRecipe, current, setOptions, listPresets, savePreset, deletePreset, setSingle, clearSingle, scheduleAutomatic, startAutomaticOnImport, singles, details, review, assertPhotoChangeIdle, forgetRemovedPhotos }
+module.exports = { isProcessing: () => datasetTasks.size > 0 || autoQueue.size > 0, inspect, render, apply, cancel, clear, resolver, revision, normalizeRecipe, current, setOptions, listPresets, savePreset, deletePreset, setSingle, clearSingle, scheduleAutomatic, startAutomaticOnImport, singles, details, review, assertPhotoChangeIdle, forgetRemovedPhotos }

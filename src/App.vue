@@ -1,15 +1,6 @@
 <script setup>
-/**
- * 应用外壳：顶部品牌栏 + 三页导航。
- * 三页规模足够小，用组件切换而非 vue-router，少一层依赖。
- */
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, defineAsyncComponent, h } from 'vue'
 import DatasetView from './views/DatasetView.vue'
-import PhotoLibraryView from './views/PhotoLibraryView.vue'
-import TemplateView from './views/TemplateView.vue'
-import PrintCenterView from './views/PrintCenterView.vue'
-import BackgroundDesignerView from './views/BackgroundDesignerView.vue'
-import GuideDialog from './components/GuideDialog.vue'
 import AppIcon from './components/AppIcon.vue'
 import BrandLogo from './components/BrandLogo.vue'
 import { ACCENT_PRESETS, readAccentPreference, saveAccentPreference, resolveAccent, accentVariables } from './lib/accent.js'
@@ -17,6 +8,21 @@ import { toUserMessage } from '../electron/user-error.cjs'
 import { cellNav } from './lib/cell-nav.js'
 import { designerNav } from './lib/designer-nav.js'
 import { photoNav } from './lib/photo-nav.js'
+
+// 首屏只加载数据页。保留各视图的组件名，让 KeepAlive 继续缓存编辑现场。
+function lazyView(loader) {
+  return defineAsyncComponent({
+    loader,
+    loadingComponent: () => h('p', { role: 'status' }, '正在加载…'),
+    errorComponent: () => h('p', { role: 'alert' }, '页面加载失败，请保存当前工作后重新启动批印坊。'),
+    onError(_error, retry, fail, attempts) { attempts === 1 ? retry() : fail() },
+  })
+}
+const PhotoLibraryView = lazyView(() => import('./views/PhotoLibraryView.vue'))
+const TemplateView = lazyView(() => import('./views/TemplateView.vue'))
+const BackgroundDesignerView = lazyView(() => import('./views/BackgroundDesignerView.vue'))
+const PrintCenterView = lazyView(() => import('./views/PrintCenterView.vue'))
+const GuideDialog = lazyView(() => import('./components/GuideDialog.vue'))
 
 const TABS = [
   { id: 'dataset', label: '数据', hint: '导入名单' },
@@ -142,20 +148,25 @@ function applyTheme(t) {
   document.documentElement.dataset.theme = t === 'dark' ? 'dark' : ''
 }
 
+let themeChanged = false
 function toggleTheme() {
+  themeChanged = true
   const next = theme.value === 'dark' ? 'light' : 'dark'
   applyTheme(next)
   persistSettings({ theme: next })
 }
 
-async function persistSettings(patch) {
-  try {
+// 连续切换主题和关闭引导时按操作顺序合并，避免两次读取同一旧值后相互覆盖。
+let pendingSettings = Promise.resolve()
+function persistSettings(patch) {
+  pendingSettings = pendingSettings.then(async () => {
     const cur = await window.printpress.loadData('settings') || {}
     // license 为对外产品化预留的授权字段位，当前仅占位
     await window.printpress.saveData('settings', {
       ...cur, license: cur.license || null, ...patch,
     })
-  } catch { /* 设置持久化失败不阻塞交互 */ }
+  }).catch(() => { accentSaveError.value = '设置未能保存，重启后可能恢复默认。' })
+  return pendingSettings
 }
 
 function nextOnboardStep() {
@@ -386,9 +397,9 @@ onMounted(async () => {
   } catch { /* 元信息失败不阻塞 */ }
   try {
     const settings = await window.printpress.loadData('settings') || {}
-    applyTheme(settings.theme === 'dark' ? 'dark' : 'light')
+    if (!themeChanged) applyTheme(settings.theme === 'dark' ? 'dark' : 'light')
     if (!settings.onboarded) showOnboarding.value = true
-  } catch { applyTheme('light') }
+  } catch { if (!themeChanged) applyTheme('light') }
   try {
     env.value = await window.printpress.getEnv()
   } catch (err) {
@@ -537,7 +548,7 @@ onMounted(async () => {
         </div>
         <h3 class="onboard-title">{{ ONBOARD_STEPS[onboardStep].title }}</h3>
         <p class="onboard-desc">{{ ONBOARD_STEPS[onboardStep].desc }}</p>
-        <p class="onboard-note">已为你准备了 7 套示例模板和示例名单，可直接体验</p>
+        <p class="onboard-note">已为你准备了 5 套内置模板和示例名单，可直接体验</p>
         <div class="onboard-actions">
           <button class="onboard-skip" @click="skipOnboarding">跳过</button>
           <button class="onboard-next" @click="nextOnboardStep">

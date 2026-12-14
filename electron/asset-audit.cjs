@@ -12,10 +12,10 @@ function status(options = {}) {
   }
   return { phase: state.phase, maintenance, report: { ...summary, groupCount: groups.length, groups: pageFor(groups, options.groupsPage), issueCount: issues.length, issues: pageFor(issues, options.issuesPage), assets: pageFor(assets, options.assetsPage) } }
 }
-function start() {
+function start(fullCheck = true) {
   if (worker) return status()
   state = { phase: 'starting', report: null }
-  const current = new Worker(path.join(__dirname, 'asset-audit-worker.cjs'), { workerData: { audit: true } })
+  const current = new Worker(path.join(__dirname, 'asset-audit-worker.cjs'), { workerData: { audit: true, fullCheck } })
   worker = current
   current.on('message', message => {
     if (worker !== current) return
@@ -31,4 +31,12 @@ async function cancel() {
   if (worker) { const current = worker; worker = null; state = { phase: 'canceled', report: null }; await current.terminate() }
   return status()
 }
-module.exports = { status, start, cancel }
+function inspect(operation, options) {
+  return new Promise((resolve, reject) => {
+    const task = new Worker(path.join(__dirname, 'asset-audit-worker.cjs'), { workerData: { operation, options } })
+    task.once('message', message => message.error ? reject(Error(message.error)) : resolve(message.value))
+    task.once('error', reject)
+    task.once('exit', () => reject(Error('素材检查中断，请重试')))
+  })
+}
+module.exports = { status, start, cancel, inspect }

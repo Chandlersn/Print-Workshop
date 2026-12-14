@@ -64,7 +64,7 @@ function seed() {
   // 阻止首启种子：目录全新时 seedIfFirstRun 会种入示例数据，干扰确定性断言。
   // 必须写 seedVersion —— ver = seedVersion || (demoSeeded ? 1 : 0)，
   // 只写 demoSeeded 会被判成 ver=1 而走「迁移」分支，照样种进示例数据。
-  fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({ demoSeeded: true, seedVersion: 2 }))
+  fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({ demoSeeded: true, seedVersion: 3 }))
 }
 
 async function main() {

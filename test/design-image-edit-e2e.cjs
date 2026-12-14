@@ -106,7 +106,7 @@ async function main() {
   await wait(`!document.querySelector('[data-testid="designer-board-settings"]').open && Boolean(document.querySelector('[data-testid="design-layer-x"]'))`, '选中图层时优先显示图层属性')
   assert.ok(await evaluate(`(() => {const panel=document.querySelector('.inspector').getBoundingClientRect(), control=document.querySelector('[data-testid="design-layer-x"]').getBoundingClientRect();return control.top >= panel.top && control.bottom <= panel.bottom})()`), '常用位置控件在属性栏视野内')
   await click('[data-testid="designer-board-settings"] summary')
-  assert.ok(await evaluate(`document.querySelector('[data-testid="designer-board-settings"]').open && document.querySelector('[data-testid="design-name"]').getBoundingClientRect().width > 0`), '选中图层时仍能展开画布设置')
+  assert.ok(await evaluate(`document.querySelector('[data-testid="designer-board-settings"]').open && document.querySelector('[data-testid="designer-board-settings"] input[type="number"]').getBoundingClientRect().width > 0`), '选中图层时仍能展开画布设置')
   await click('.guide-panel summary')
   assert.ok(await evaluate(`document.querySelector('.guide-panel').open && document.querySelector('[data-testid="design-guide-axis"]').getBoundingClientRect().width > 0`), '标尺网格设置可以展开')
   await click('.guide-panel summary')

@@ -7,6 +7,7 @@ const path = require('path')
 const fs = require('fs')
 const os = require('os')
 const { execSync } = require('child_process')
+const { builtinFonts, isBuiltin } = require('./builtin-fonts.cjs')
 
 const FONT_EXTS = new Set(['.ttf', '.otf', '.ttc', '.woff', '.woff2'])
 const FONT_DIR_SYS = path.join(process.env.WINDIR || 'C:\\Windows', 'Fonts')
@@ -50,7 +51,7 @@ function queryRegistryFontMap() {
   ]
   for (const key of keys) {
     try {
-      const out = execSync(`reg query "${key}"`, { encoding: 'utf-8', timeout: 5000 })
+      const out = execSync(`reg query "${key}"`, { encoding: 'utf-8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
       for (const line of out.split(/\r?\n/)) {
         const m = line.match(/^(.+?)\s{2,}REG_SZ\s+(.+)$/)
         if (!m) continue
@@ -112,6 +113,7 @@ function fontUploadDir() {
 /** 上传：复制进数据目录，返回 { family, file } */
 function uploadFont(srcPath) {
   const base = path.basename(srcPath)
+  if (isBuiltin(normalizeFamily(path.parse(base).name))) throw new Error('该字体名由内置字体使用，请更名后上传')
   if (!FONT_EXTS.has(path.extname(base).toLowerCase())) {
     throw new Error('仅支持 ttf / otf / ttc / woff / woff2 字体文件')
   }
@@ -142,4 +144,4 @@ function deleteFont(fileName) {
   return { ok: true }
 }
 
-module.exports = { systemFonts, uploadedFonts, uploadFont, deleteFont, fontUploadDir, FONT_EXTS, normalizeFamily }
+module.exports = { builtinFonts, systemFonts, uploadedFonts, uploadFont, deleteFont, fontUploadDir, FONT_EXTS, normalizeFamily }

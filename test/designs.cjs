@@ -261,6 +261,8 @@ try {
     const converted = designs.importLegacyBackground({ background: 'print-bg/legacy.png', w: 200, h: 100, name: '旧模板' })
     assert.equal(converted.layers[0].locked, true)
     assert.equal(converted.revision, 0)
+    const existing = designs.importLegacyBackground({ background: converted.layers[0].assetId, w: 200, h: 100 })
+    assert.equal(existing.layers[0].assetId, converted.layers[0].assetId, '素材库底图复用原件')
     fs.unlinkSync(path.join(tmp, 'print-bg/legacy.png'))
     assert.equal(designs.saveDesign(converted).layers[0].w, 200)
     assert.throws(() => designs.importLegacyBackground({ background: '../x.png', w: 100, h: 100 }), /路径/)

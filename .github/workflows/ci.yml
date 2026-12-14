@@ -110,6 +110,18 @@ jobs:
       - name: 缓存统计与清理界面
         shell: bash
         run: mkdir -p e2e-logs && npm run test:about-cache-e2e 2>&1 | tee e2e-logs/07-about-cache-e2e.log
+      - name: 逐条图片导出、取消、重打及离线加载
+        shell: bash
+        run: mkdir -p e2e-logs && npm run test:print-images-e2e 2>&1 | tee e2e-logs/08-print-images-e2e.log
+      - name: 素材完整检查、取消与删除前复核
+        shell: bash
+        run: mkdir -p e2e-logs && npm run test:asset-audit-e2e 2>&1 | tee e2e-logs/09-asset-audit-e2e.log
+      - name: 内置字体、打印与归档一致性
+        shell: bash
+        run: mkdir -p e2e-logs && npm run test:builtin-fonts-e2e 2>&1 | tee e2e-logs/10-builtin-fonts-e2e.log
+      - name: 内置模板预览、图层转换与 PDF 输出
+        shell: bash
+        run: mkdir -p e2e-logs && npm run test:builtin-templates-e2e 2>&1 | tee e2e-logs/11-builtin-templates-e2e.log
       # 测试自己会往 .workbuddy-ai/tmp/<…> 写失败截图与量测（design-e2e 失败时存 failure.png）。
       # 那是**隐藏目录**，而 upload-artifact 默认不收隐藏文件，所以先搬到非隐藏的 e2e-logs/ 再传。
       - name: 收拢失败现场

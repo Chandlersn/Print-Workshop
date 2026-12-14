@@ -6,6 +6,7 @@ defineProps({
 
 <template>
   <header v-if="$slots.actions" class="page-header" :aria-label="title">
+    <slot name="leading" />
     <div class="page-header__actions">
       <slot name="actions" />
     </div>

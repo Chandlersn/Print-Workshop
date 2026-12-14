@@ -61,7 +61,7 @@ function seed() {
   }]
   fs.writeFileSync(path.join(DATA, 'datasets.json'), JSON.stringify(datasets))
   fs.writeFileSync(path.join(DATA, 'templates.json'), JSON.stringify(templates))
-  fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({ demoSeeded: true, seedVersion: 2 }))
+  fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({ demoSeeded: true, seedVersion: 3 }))
 }
 
 async function main() {

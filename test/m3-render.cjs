@@ -101,6 +101,28 @@ ok(html.includes('width: 297mm; height: 210mm;'), '页面物理尺寸')
 ok(html.includes('window.print()') && html.includes('缩放 = 100%'), '浏览器回看工具条（withToolbar）')
 const htmlSilent = engine.buildHtml(tpl, ds.rows, { withToolbar: false })
 ok(!htmlSilent.includes('window.print()'), 'Electron 内部通道无工具条')
+{
+  const { builtinFonts, fontPath } = require('../electron/builtin-fonts.cjs')
+  const manifest = fs.readFileSync(path.join(__dirname, '../electron/builtin-fonts/README.md'), 'utf8')
+  assert.equal(new Set(builtinFonts.map(font => font.family)).size, 5)
+  for (const font of builtinFonts) {
+    const file = fontPath(font.file)
+    const bytes = fs.readFileSync(file)
+    assert.equal(bytes.readUInt32BE(), 0x00010000)
+    const digest = require('crypto').createHash('sha256').update(bytes).digest('hex')
+    ok(manifest.includes(digest + '  ' + font.file), font.label + ' 字体文件完整')
+    assert.match(fs.readFileSync(file.replace('.ttf', '-OFL.txt'), 'utf8'), /SIL OPEN FONT LICENSE/i)
+    assert.ok(!htmlSilent.includes(font.url), '默认模板无需加载内置字体')
+  }
+  const first = builtinFonts[0]
+  const template = { ...tpl, background: null, fields: [{ column: '姓名', fontFamily: first.family }] }
+  const live = engine.buildHtml(template, ds.rows, { withToolbar: false })
+  assert.equal(live.split(first.url).length, 2)
+  assert.ok(builtinFonts.slice(1).every(f => !live.includes(f.url)))
+  const offline = engine.buildHtml(template, ds.rows, { withToolbar: true })
+  ok(offline.includes('data:font/ttf;base64,') && !offline.includes('pp://') && offline.length < 250000,
+    '归档只嵌入已用内置字体的字形子集')
+}
 
 // ---------- 4. 空值兜底：空值渲染为空白（不报错） ----------
 console.log('== 4. 空值兜底 ==')

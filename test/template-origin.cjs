@@ -38,14 +38,33 @@ fs.writeFileSync(templateFile, JSON.stringify(
   JSON.parse(fs.readFileSync(templateFile, 'utf8')).filter((item) => item.id !== legacyTemplate.id),
 ), 'utf8')
 
-// A real seed run tags the seven packaged templates; legacy records are tagged at seedVersion 2 too.
+// The packaged set is a replacement, including when a user happens to use the same name.
+const catalog = require('../electron/builtin-templates.cjs')
+const sameName = templates.saveTemplate({ name: catalog[0].name, datasetId: ds.id, fields: [] })
 const seedDir = path.join(ROOT, 'build', 'seed')
 const seeded = seed.seedIfFirstRun(seedDir)
 assert.equal(seeded.seeded, true)
-const packagedBuiltins = templates.listTemplates().filter((item) => item.origin === 'builtin' && item.name.startsWith('常用·'))
-assert.equal(packagedBuiltins.length, 7, 'all seven packaged templates are marked built-in')
+const packagedBuiltins = templates.listTemplates().filter((item) => item.origin === 'builtin')
+assert.equal(packagedBuiltins.length, 5, 'all five packaged templates are marked built-in')
 assert.equal(templates.listTemplates().find((item) => item.id === userTemplate.id).origin, 'user')
 
+assert.equal(templates.getTemplate(sameName.id).origin, 'user')
+assert.deepEqual(fs.readdirSync(path.join(seedDir, 'print-bg')).sort(), catalog.map(t => path.basename(t.background)).sort())
+const renderer = require('../electron/render-engine.cjs')
+const print = require('../electron/print.cjs')
+const fontSet = new Set()
+for (const entry of packagedBuiltins) {
+  const tpl = templates.getTemplate(entry.id)
+  const layout = renderer.resolveLayout(tpl.layout, tpl.pageSize)
+  const ratio = layout.enabled ? layout.itemW / layout.itemH : tpl.pageSize.w / tpl.pageSize.h
+  assert.equal(tpl.bgSize.width / tpl.bgSize.height, ratio, tpl.name)
+  assert.deepEqual(print.validateBatch(tpl.datasetId, tpl.id, null).issues, [], tpl.name)
+  const preview = print.buildBatchHtml(tpl.datasetId, tpl.id, [0])
+  assert.equal(preview.bgDpi, null, 'a vector background has no fixed pixel density')
+  assert.ok(entry.preview && fs.existsSync(path.join(process.env.PRINTPRESS_DATA_DIR, entry.preview)))
+  tpl.fields.forEach(f => fontSet.add(f.fontFamily))
+}
+assert.deepEqual(fontSet, new Set(require('../electron/builtin-fonts.cjs').builtinFonts.map(f => f.family)))
 const builtin = templates.getTemplate(packagedBuiltins[0].id)
 const builtinSnapshot = JSON.stringify(builtin)
 assert.throws(() => templates.saveTemplate({ ...builtin, name: '被覆盖的内置模板' }), /内置模板不能覆盖/,
@@ -82,7 +101,7 @@ assert.match(view, />常用<\/button>/, 'the template list shows the short user-
 assert.match(view, /v-for="t in visibleTemplates"/, 'the list renders only the selected category')
 
 // Simulate installations where the sample dataset was renamed and an older build persisted
-// the built-in category as "user". The seven fixed names must still be restored on startup.
+// the built-in category as "user". The five reserved ids must still be restored on startup.
 const datasetFile = path.join(process.env.PRINTPRESS_DATA_DIR, 'datasets.json')
 const datasetStore = JSON.parse(fs.readFileSync(datasetFile, 'utf8'))
 const builtInDataset = datasetStore.find((item) => item.id === packagedBuiltins[0].datasetId)
@@ -102,10 +121,52 @@ assert.equal(templates.listTemplates().find((item) => item.id === legacyBuiltin.
   'existing seed templates are recognized without relying on the dataset name')
 assert.equal(templates.listTemplates().find((item) => item.id === misclassifiedBuiltin.id).origin, 'builtin',
   'a previously misclassified built-in is restored to the built-in category')
-assert.equal(templates.listTemplates().filter((item) => item.origin === 'builtin').length, 7,
-  'the built-in category remains exactly seven templates')
+assert.equal(templates.listTemplates().filter((item) => item.origin === 'builtin').length, 5,
+  'the built-in category remains exactly five templates')
 assert.equal(templates.listTemplates().find((item) => item.id === userTemplate.id).origin, 'user',
   'new user templates remain in Common')
+
+// Upgrade from 2.x. A failed resource load must leave the entire old list untouched.
+const settingsFile = path.join(process.env.PRINTPRESS_DATA_DIR, 'settings.json')
+const previous = [
+  { id: 'old-1', origin: 'builtin', name: '常用·奖状（横版 A4）', background: 'print-bg/demo-award-landscape.svg' },
+  { id: 'old-2', name: '常用·会议桌牌（台签 200×100，A4 两联）', layout: { mode: 'grid', itemW: 200, itemH: 100 } },
+  { id: 'old-3', name: '示例·邀请函（横版 A4）', background: 'print-bg/demo-invite-landscape.svg' },
+  ...[4,5,6,7].map(i => ({ id: 'old-' + i, origin: 'builtin', name: '旧版 ' + i })),
+]
+const personal = [
+  templates.getTemplate(sameName.id), templates.getTemplate(userTemplate.id),
+  { ...previous[0], id: 'copy', origin: 'user', fields: [] },
+  { ...previous[1], id: 'edited', createdAt: '2024', updatedAt: '2025', fields: [] },
+]
+const prevList = [...previous, ...personal]
+const oldSettings = { seedVersion: 2, onboarded: true, theme: 'dark' }
+fs.writeFileSync(settingsFile, JSON.stringify(oldSettings))
+fs.writeFileSync(templateFile, JSON.stringify(prevList))
+const oldBg = path.join(process.env.PRINTPRESS_DATA_DIR, previous[0].background)
+fs.writeFileSync(oldBg, 'customized')
+const renamedDemo = datasetStore.find(d => d.id === seeded.datasetId)
+renamedDemo.source = { type: 'csv', fileName: '示例名单.csv' }
+fs.writeFileSync(datasetFile, JSON.stringify(datasetStore))
+assert.equal(seed.seedIfFirstRun(path.join(seedDir, 'missing')).seeded, false)
+assert.deepEqual(JSON.parse(fs.readFileSync(templateFile)), prevList)
+assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile)), oldSettings)
+const occupied = path.join(process.env.PRINTPRESS_DATA_DIR, catalog[0].background)
+fs.writeFileSync(occupied, 'personal artwork')
+const upgraded = seed.seedIfFirstRun(seedDir)
+assert.equal(upgraded.migrated, true, upgraded.reason)
+assert.equal(upgraded.datasetId, seeded.datasetId, 'reuses the renamed sample')
+assert.equal(fs.readFileSync(occupied, 'utf8'), 'personal artwork')
+const actualBg = templates.getTemplate(catalog[0].id).background
+assert.notEqual(actualBg, catalog[0].background)
+assert.deepEqual(fs.readFileSync(path.join(process.env.PRINTPRESS_DATA_DIR, actualBg)), fs.readFileSync(path.join(seedDir, catalog[0].background)))
+assert.deepEqual(templates.listTemplates().filter(t => t.origin === 'builtin').map(t => t.id), catalog.map(t => t.id))
+for (const t of personal) assert.deepEqual(templates.getTemplate(t.id), t)
+for (const t of previous) assert.throws(() => templates.getTemplate(t.id), /已不存在/)
+assert.equal(fs.readFileSync(oldBg, 'utf8'), 'customized')
+assert.equal(JSON.parse(fs.readFileSync(settingsFile)).theme, 'dark')
+assert.equal(seed.seedIfFirstRun(seedDir).reason, 'already')
+assert.equal(templates.listTemplates().length, 5 + personal.length)
 
 assert.match(view, /class="field-dock"/, 'field palette and selection properties share a floating panel')
 const dockStart = view.indexOf('class="field-dock"')

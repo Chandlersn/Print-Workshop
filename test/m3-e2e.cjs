@@ -68,8 +68,8 @@ async function main() {
   saveJson('datasets', [{
     id: 'ds_e2e', name: '百人名单.xlsx',
     columns: [
-      { key: '姓名', alias: '姓名', type: 'text' },
-      { key: '奖项', alias: '奖项', type: 'text' },
+      { key: '姓名', alias: '姓名', type: 'text', printOn: true },
+      { key: '奖项', alias: '奖项', type: 'text', printOn: true },
     ],
     rows,
   }])
@@ -104,7 +104,12 @@ async function main() {
     )
     if (bgLoaded !== 'ok') throw new Error('pp:// 底图加载失败')
 
-    await printer.exportPdf(built.html, pdfPath)
+    const result = await require('../electron/api.cjs').call('print:exportPdf', {
+      datasetId: 'ds_e2e', templateId: 'tpl_e2e', savePath: pdfPath, batchRows: 120,
+    }, { allowWrite: true, printer })
+    assert.equal(result.pages, 120)
+    assert.equal(result.path, pdfPath)
+    assert.equal(result.recordWarning, '')
     const buf = fs.readFileSync(pdfPath)
     const filesBefore = fs.readdirSync(out).sort()
     const write = fs.writeFileSync

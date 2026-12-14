@@ -57,6 +57,13 @@ const outputDpi = require('./output-dpi.cjs')
 // 这一条必须对界面诚实：见 print:progress 的阶段事件）。
 // ---------------------------------------------------------------------------
 const printTasks = new Map()
+const assetAudit = require('./asset-audit.cjs')
+let cleaningOriginals = false
+function assertCleanupIdle() {
+  if (printTasks.size || photoLibrary.isImporting() || require('./photo-processing.cjs').isProcessing()) {
+    throw Error('正在出片、导入或处理照片，请等待完成后再清理原件')
+  }
+}
 
 function registerPrintTask(jobKey) {
   if (printTasks.has(jobKey)) throw new Error('同一出片任务正在执行，请等待完成')
@@ -68,18 +75,19 @@ function registerPrintTask(jobKey) {
 function printInputFingerprint(datasetId, templateId) {
   const photos = loadJson('photo-bindings', { expect: 'array' }) || []
   const ds = dataset.getDataset(datasetId)
-  return JSON.stringify({ dataset: ds, template: templates.getTemplate(templateId), photos: photos.filter(b => b.datasetId === datasetId), photoProcessing: require('./photo-processing.cjs').revision(datasetId), photoOverrides: require('./photo-overrides.cjs').revisionFor(datasetId,templateId,ds.recordIds), recordDesigns: require('./record-designs.cjs').revisionFor(datasetId,templateId,ds.recordIds) })
-}
-function guardedPrintDomain(datasetId, templateId, fingerprint) {
-  return { ...printDomain, buildBatchHtml(...args) {
-    if (printInputFingerprint(datasetId, templateId) !== fingerprint) throw new Error('出片期间名单、模板或照片发生变化，请重新预览后出片')
-    return printDomain.buildBatchHtml(...args)
-  } }
+  // 其他任务只更新了累计打印次数时，无需中断这次出片。
+  return crypto.createHash('sha256').update(JSON.stringify({
+    dataset: [ds.id, ds.name, ds.columns, ds.rows, ds.recordIds, ds.photoMatchColumn],
+    template: templates.getTemplate(templateId),
+    photos: photos.filter(b => b.datasetId === datasetId),
+    photoProcessing: require('./photo-processing.cjs').revision(datasetId),
+    photoOverrides: require('./photo-overrides.cjs').revisionFor(datasetId, templateId, ds.recordIds),
+    recordDesigns: require('./record-designs.cjs').revisionFor(datasetId, templateId, ds.recordIds),
+  })).digest('hex')
 }
 
-// The store publishes JSON by atomic rename. Stat the inputs between images
-// and compare their scoped contents only when a store changed (or at completion).
-function imageInputGuard(datasetId, templateId) {
+// 读写都在主进程，异步预检、对话框与离屏渲染期间仍可编辑。各出口共享同一版本检查。
+function printInputGuard(datasetId, templateId) {
   const paths = ['datasets', 'templates', 'photo-bindings', 'photo-processing',
     'photo-processing-singles', 'photo-overrides', 'record-designs']
     .map(name => path.join(process.env.PRINTPRESS_DATA_DIR, name + '.json'))
@@ -87,14 +95,35 @@ function imageInputGuard(datasetId, templateId) {
     const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false })
     return stat ? [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('/') : '-'
   }).join('|')
-  let previous = stamp()
   const original = printInputFingerprint(datasetId, templateId)
+  let previous = stamp()
   return (final = false) => {
     const current = stamp()
     if (final || current !== previous) {
       if (printInputFingerprint(datasetId, templateId) !== original) throw new Error('出片期间名单、模板或照片发生变化，请重新预览后出片')
       previous = current
     }
+  }
+}
+
+async function preparePrintInputs(p, dpi) {
+  const datasetId = String(p.datasetId), templateId = String(p.templateId)
+  const checkInputs = printInputGuard(datasetId, templateId)
+  const checked = await printDomain.assertPhotoPreflight(datasetId, templateId, p.rows, p.preflightFingerprint)
+  if (!checked.recordCount) throw new Error('名单没有可出片的记录，请先添加数据')
+  checkInputs()
+  await printDomain.warmBatchBakes(templateId, dpi)
+  checkInputs()
+  return checkInputs
+}
+
+function recordFailedJob(job, originalError) {
+  try {
+    printDomain.createJob(job)
+  } catch (error) {
+    // 归档失败不能盖掉首个异常，特别是已经提交给打印机的批数。
+    console.warn('[print] 保存失败记录时出错', error)
+    if (originalError instanceof Error) originalError.message += '（任务记录未能保存）'
   }
 }
 
@@ -127,7 +156,7 @@ function describeOutput(stats, bake) {
  */
 function assertFieldsFilled(scope, tpl, field1, field2) {
   const required = [...new Set([
-    ...(tpl.fields || []).map(f => f.column).filter(Boolean),
+    ...(tpl.fields || []).map(f => f.column || f.key).filter(Boolean),
     String(field1), String(field2),
   ])]
   fieldCheck.assertFieldsFilled(
@@ -819,9 +848,10 @@ const OPS = {
     params: {
       assetId: { required: false, desc: '要丢弃的底图原件标识（asset_<sha256>）' },
       path: { required: false, desc: '兼容旧数据：print-bg/ 路径副本' },
-      exceptTemplateId: { required: false, desc: '正在编辑且已在内存中移除该底图的模板 id' },
+      exceptTemplateId: { required: false, desc: '兼容旧请求，已保存的模板仍保留原图' },
+      protectedIds: { required: false },
     },
-    run: (p) => templates.discardBackground(p.assetId || p.path, { exceptTemplateId: p.exceptTemplateId }),
+    run: (p) => templates.discardBackground(p.assetId || p.path, { protectedIds: p.protectedIds }),
   },
 
   // ==================== 可编辑底图 ====================
@@ -951,7 +981,7 @@ const OPS = {
 
   'design:importBackground': {
     write: true,
-    params: { background: { required: true, desc: '现有 print-bg 相对路径' }, w: { required: true, desc: '成品宽度 mm' }, h: { required: true, desc: '成品高度 mm' }, name: { required: false, desc: '工程名称' } },
+    params: { background: { required: true, desc: '已有图片素材 ID 或旧版 print-bg 图片路径' }, w: { required: true, desc: '成品宽度 mm' }, h: { required: true, desc: '成品高度 mm' }, name: { required: false, desc: '工程名称' } },
     run: (p) => designs.importLegacyBackground(p),
   },
 
@@ -1147,6 +1177,11 @@ const OPS = {
     run: () => assetLibrary.listTags(),
   },
 
+  'asset:libraryIds': {
+    params: { ids: { required: true, desc: '待查询的素材标识数组，返回已入库的标识' } },
+    run: (p) => assetLibrary.libraryIds(p.ids),
+  },
+
   'asset:get': {
     params: { id: { required: true, desc: '素材标识 asset_<sha256>' } },
     fromIpc: (id) => ({ id }),
@@ -1255,48 +1290,52 @@ const OPS = {
     run: (p, ctx) => assetLibrary.rebuildThumbnail(p.id, { makeThumbnail: ctx.thumbs && ctx.thumbs.makeThumbnail }),
   },
 
-  /**
-   * 即时删除临时原件（I-33 分流）：仅 `source === 'ephemeral'` 且再无引用时删，
-   * `managed`（已加入素材库）一律保留。`exceptDesignId` 用于底图制作页删除图层：
-   * 正在编辑的工程磁盘上还是旧版，引用扫描要跳过它，以内存文档为准。
-   * 路径只由 hash 推导，绝不接受任意路径（同 I-32 守卫口径）。
-   */
+  // I-33 已保存的版本始终持有原件，未保存的删除不能豁免该版本。
   'asset:discardEphemeral': {
     write: true,
     params: {
-      assetId: { required: true, desc: 'asset_<sha256> 或 64 位十六进制 hash' },
-      exceptDesignId: { required: false, desc: '引用扫描时跳过的工程 id（正在编辑未保存的当前工程）' },
+      assetId: { required: true, desc: 'asset_<sha256>' },
+      exceptDesignId: { required: false, desc: '兼容旧请求，已保存的工程仍保留原图' },
+      protectedIds: { required: false },
     },
-    run: (p) => assetLibrary.discardIfEphemeral(p.assetId, { exceptDesignId: p.exceptDesignId }),
+    run: p => assetLibrary.discardIfEphemeral(p.assetId, { protectedIds: p.protectedIds }),
   },
 
-  /**
-   * 列出「既不在任何工程、也不在素材库」的孤立原件（I-32 清理未引用原件的预览）。
-   * 只读、纯展示，不入任何库。
-   */
   'asset:listOrphans': {
-    params: { protectedIds: { required: false, desc: '当前未保存草稿持有的素材标识列表' } },
-    run: p => assetLibrary.findOrphanOriginals({ protectedIds: p.protectedIds }),
+    params: { protectedIds: { required: false }, withSummary: { required: false } },
+    run: async p => {
+      const result = await assetAudit.inspect('orphans', { protectedIds: p.protectedIds })
+      return p.withSummary ? result : result.items
+    },
   },
 
-  /**
-   * 删除孤立原件；删除前**再次**核对仍孤儿，期间被引用的（竞态）一律跳过（I-32）。
-   * 入参是 64 位十六进制 hash 列表，路径只由本函数按 hash 拼两个原件池
-   * （`design-assets/`、`ephemeral-assets/`，I-51）与 `design-thumbnails/`，
-   * 绝不接受任意文件路径，避免越界删文件。
-   */
+  // Revalidate selected content in a worker, then re-read references and compare
+  // file identities synchronously at commit. Never take file paths from IPC.
   'asset:purgeOrphans': {
     write: true,
-    params: { hashes: { required: true, desc: '要清理的孤立原件 hash 列表（64 位十六进制）' }, protectedIds: { required: false, desc: '当前未保存草稿持有的素材标识列表' } },
-    run: (p) => assetLibrary.purgeOrphanOriginals(p.hashes, { protectedIds: p.protectedIds }),
+    params: {
+      hashes: { required: true, desc: '要清理的孤立原件 hash 列表（64 位十六进制）' },
+      fingerprints: { required: false, desc: '扫描时各原件及素材记录的文件指纹' },
+      protectedIds: { required: false, desc: '当前未保存草稿持有的素材标识列表' },
+    },
+    run: async ({ hashes, fingerprints, protectedIds }) => {
+      if (cleaningOriginals) throw Error('原件清理正在进行中')
+      assertCleanupIdle()
+      cleaningOriginals = true
+      try {
+        const verified = await assetAudit.inspect('verify', { hashes, fingerprints })
+        assertCleanupIdle()
+        return assetLibrary.purgeOrphanOriginals(hashes, { protectedIds, fingerprints }, verified)
+      } finally { cleaningOriginals = false }
+    },
   },
   'asset:usage': {
-    params: {},
-    run: () => assetLibrary.resourceUsage(),
+    params: { protectedIds: { required: false } },
+    run: p => assetAudit.inspect('usage', { protectedIds: p.protectedIds }),
   },
-  'asset:auditStatus': { params: { groupsPage: { required: false }, assetsPage: { required: false }, issuesPage: { required: false } }, run: p => require('./asset-audit.cjs').status(p) },
-  'asset:auditStart': { params: {}, run: () => require('./asset-audit.cjs').start() },
-  'asset:auditCancel': { params: {}, run: () => require('./asset-audit.cjs').cancel() },
+  'asset:auditStatus': { params: { groupsPage: { required: false }, assetsPage: { required: false }, issuesPage: { required: false } }, run: p => assetAudit.status(p) },
+  'asset:auditStart': { params: {}, run: () => assetAudit.start() },
+  'asset:auditCancel': { params: {}, run: () => assetAudit.cancel() },
 
   /**
    * 在系统文件管理器里打开**素材库原件文件夹**（`design-assets/`）。
@@ -1321,6 +1360,7 @@ const OPS = {
   'font:list': {
     params: {},
     run: () => ({
+      builtin: fonts.builtinFonts,
       system: fonts.systemFonts(),
       uploaded: fonts.uploadedFonts(),
     }),
@@ -1386,10 +1426,12 @@ const OPS = {
       templateId: { required: true, desc: '模板 id' },
       rows: { required: false, desc: '行级勾选索引集合（0 基）；缺省 = 全量' },
       previewPage: { required: false, desc: '仅生成指定物理纸张的预览，0 基；保留全作业统计' },
+      previewOnly: { required: false, desc: '仅需预览时省略归档 HTML' },
       outputDpi: { required: false, desc: '出片分辨率 150/300/600 或 original；缺省 300。仅用于体积预估' },
     },
     run: (p) => printDomain.buildBatchHtml(String(p.datasetId), String(p.templateId), p.rows, {
       previewPage: p.previewPage,
+      previewOnly: p.previewOnly === true,
       requirePrintableFields: true,
       outputDpi: p.outputDpi,
       encodeDerivatives: false,
@@ -1422,12 +1464,10 @@ const OPS = {
       preflightFingerprint: { required: false, desc: '页面预检快照；数据、模板或照片关联变化时拒绝使用旧结果' },
     },
     run: async (p, ctx) => {
-      await printDomain.assertPhotoPreflight(String(p.datasetId), String(p.templateId), p.rows, p.preflightFingerprint)
-      // 固定图片烘焙（I-50）：必须在同步的 buildBatchHtml **之前** await——它要拉离屏窗口截图。
-      // 放在保存/打印对话框之前是有意的：烘出来的是内容寻址的缓存件，用户取消也只是白热一次缓存。
-      await printDomain.warmBatchBakes(String(p.templateId), p.outputDpi)
-      const built = printDomain.buildBatchHtml(String(p.datasetId), String(p.templateId), p.rows, { outputDpi: p.outputDpi, requirePrintableFields: true })
-      const fingerprint = printInputFingerprint(String(p.datasetId), String(p.templateId))
+      const checkInputs = await preparePrintInputs(p, p.outputDpi)
+      const built = printDomain.buildBatchHtml(String(p.datasetId), String(p.templateId), p.rows, {
+        outputDpi: p.outputDpi, requirePrintableFields: true, forBatches: true,
+      })
 
       let savePath = p.savePath ? String(p.savePath) : ''
       if (!savePath) {
@@ -1450,22 +1490,22 @@ const OPS = {
       const jobKey = p.jobKey ? String(p.jobKey) : newJobKey()
       const task = registerPrintTask(jobKey)
       const onProgress = (x) => {
+        if (x.phase === 'single' || x.phase === 'publish') task.cancelable = false
         try { ctx.emit('print:progress', { jobKey, ...x }) } catch { /* 进度事件异常不阻断出片 */ }
       }
       const batches = printDomain.planBatches(built.recordCount, built.layout, p.batchRows ?? (built.photoAssets.length ? 25 : 100))
       try {
         let r
+        checkInputs()
         if (batches.length <= 1) {
           onProgress({ phase: 'single', batches: 1 })
-          // 单批无需合并，生成完整 PDF 后原子替换目标文件。
-          r = await ctx.printer.exportPdf(built.html, savePath)
+          r = await printBatch.exportPdfSingle({
+            printer: ctx.printer, html: built.renderBatch(batches[0]), savePath,
+            pages: built.pageCount, beforePublish: () => checkInputs(true),
+          })
         } else {
           r = await printBatch.exportPdfBatched({
-            domain: guardedPrintDomain(String(p.datasetId), String(p.templateId), fingerprint),
-            printer: ctx.printer,
-            datasetId: String(p.datasetId),
-            templateId: String(p.templateId),
-            rows: p.rows,
+            prepared: built, checkInputs, printer: ctx.printer,
             savePath,
             batches,
             outputDpi: p.outputDpi,
@@ -1501,7 +1541,7 @@ const OPS = {
         return { canceled: false, ...r, output: r.output || built.output, jobId: job?.id || '', jobKey, scope: built.scope, recordWarning }
       } catch (err) {
         // 取消与失败都留痕，但状态不同：取消 = 用户主动叫停（无半成品、无最终文件）
-        printDomain.createJob({
+        recordFailedJob({
           templateId: String(p.templateId),
           templateName: built.templateName,
           datasetId: String(p.datasetId),
@@ -1516,7 +1556,7 @@ const OPS = {
           photoAssets: built.photoAssets,
           status: err && err.canceled ? 'canceled' : 'failed',
           detail: String(err.message || err),
-        })
+        }, err)
         throw err
       } finally {
         printTasks.delete(jobKey)
@@ -1543,10 +1583,9 @@ const OPS = {
       jobKey: { required: false, desc: '进度关联任务键' },
     },
     run: async (p, ctx) => {
-      const { FORMATS, normalizeFormat, normalizeQuality } = require('./export-formats.cjs')
+      const { normalizeFormat, normalizeQuality } = require('./export-formats.cjs')
       const format = normalizeFormat(p.format)
       const quality = normalizeQuality(p.quality, format)
-      const extension = FORMATS[format].exts[0]
       const formatLabel = format === 'jpeg' ? 'JPG' : format.toUpperCase()
       let dir
       if (p.outputDir !== undefined && p.outputDir !== null && String(p.outputDir).trim()) {
@@ -1561,8 +1600,7 @@ const OPS = {
       const tplId = String(p.templateId)
       const dpi = Number(p.outputDpi || 300)
       if (![150, 300, 600].includes(dpi)) throw new Error('图片分辨率必须是 150、300 或 600 dpi')
-      await printDomain.assertPhotoPreflight(dsId, tplId, p.rows, p.preflightFingerprint)
-      await printDomain.warmBatchBakes(tplId, dpi)
+      const checkInputs = await preparePrintInputs(p, dpi)
       const ds = dataset.getDataset(dsId)
       const keys = new Set((ds.columns || []).map(column => column.key))
       const field1 = String(p.field1)
@@ -1571,16 +1609,12 @@ const OPS = {
       const scope = printDomain.resolveScope(ds, { rows: p.rows })
       if (!scope.rows.length) throw new Error('没有可导出的记录')
       const tpl = templates.getTemplate(tplId)
-      if (!p.allowIncomplete) assertFieldsFilled(scope, tpl, field1, field2)
+      if (p.allowIncomplete !== true) assertFieldsFilled(scope, tpl, field1, field2)
       fs.mkdirSync(dir, { recursive: true })
       const spec = require('./render-engine.cjs').pageSpec(tpl.pageSize)
-      const safePart = value => String(value ?? '').trim()
-        .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
-        .slice(0, 100).replace(/[. ]+$/g, '') || '空值'
-      const used = new Set()
+      const writeImage = require('./print-image-files.cjs').createImageWriter(dir, format)
       let count = 0
       const files = p.includeFiles === false ? null : []
-      const checkInputs = imageInputGuard(dsId, tplId)
       const whole = printDomain.buildBatchHtml(dsId, tplId, p.rows, { outputDpi: dpi, requirePrintableFields: true, forImages: true })
       const jobBase = {
         templateId: tplId, templateName: whole.templateName,
@@ -1590,59 +1624,50 @@ const OPS = {
         snapshotHtml: whole.snapshotHtml, photoAssets: whole.photoAssets,
         imageNameFields: [field1, field2], outputDpi: dpi, imageFormat: format, imageQuality: quality,
       }
+      const jobKey = p.jobKey ? String(p.jobKey) : newJobKey()
+      const task = registerPrintTask(jobKey)
+      const progress = phase => {
+        try {
+          ctx.emit('print:progress', { jobKey, phase, index: count, total: scope.rows.length })
+        } catch { /* 进度事件异常不影响已保存的成品 */ }
+      }
       let imageSession
       try {
         imageSession = ctx.printer.createImageSession?.()
+        task.cancelable = scope.rows.length > 1
+        if (p.jobKey) progress('image-start')
         for (let i = 0; i < scope.rows.length; i++) {
+          if (task.canceled) break
+          task.cancelable = i < scope.rows.length - 1
           checkInputs()
           const row = scope.rows[i]
-          const stem = `${safePart(row[field1])}_${safePart(row[field2])}`
-          let name = stem
-          let suffix = 2
-          while (used.has(name.toLocaleLowerCase()) || fs.existsSync(path.join(dir, `${name}.${extension}`))) name = `${stem} (${suffix++})`
-          used.add(name.toLocaleLowerCase())
-          const savePath = path.join(dir, `${name}.${extension}`)
           const page = whole.renderImageRow(i)
-          const result = await ctx.printer.exportPng(page.html, savePath, {
+          const savePath = await writeImage(row[field1], row[field2], temp => ctx.printer.exportPng(page.html, temp, {
             widthMm: spec.w, heightMm: spec.h, dpi, format, quality,
             imageSession, page, cropToCell: Boolean(whole.layout.enabled && !whole.layout.fold),
-          })
-          const stat = fs.existsSync(savePath) ? fs.statSync(savePath) : null
-          const signature = stat && stat.size >= 12 ? Buffer.alloc(12) : null
-          if (signature) {
-            const fd = fs.openSync(savePath, 'r')
-            try { fs.readSync(fd, signature, 0, 12, 0) } finally { fs.closeSync(fd) }
-          }
-          const validSignature = signature && (format === 'png' ? signature.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-            : format === 'jpeg' ? signature[0] === 0xff && signature[1] === 0xd8 && signature[2] === 0xff
-              : signature.toString('ascii', 0, 4) === 'RIFF' && signature.toString('ascii', 8, 12) === 'WEBP')
-          if (!result || path.resolve(result.path || '') !== path.resolve(savePath) || !stat || !validSignature) {
-            throw new Error(`图片未成功写入磁盘：${savePath}`)
-          }
+          }))
           files?.push(savePath)
           count++
-          try {
-            ctx.emit('print:progress', {
-              jobKey: String(p.jobKey || ''), phase: 'image-done', index: count, total: scope.rows.length,
-            })
-          } catch { /* Progress notifications do not undo saved files. */ }
+          progress('image-done')
         }
-        checkInputs(true)
+        if (!task.canceled) checkInputs(true)
       } catch (err) {
-        printDomain.createJob({ ...jobBase, status: 'failed', completedCount: count,
-          detail: `已保存 ${count}/${whole.recordCount} 张 ${formatLabel}：${String(err.message || err)}` })
+        recordFailedJob({ ...jobBase, status: 'failed', completedCount: count,
+          detail: `已保存 ${count}/${whole.recordCount} 张 ${formatLabel}：${String(err.message || err)}` }, err)
         throw err
       } finally {
-        imageSession?.close()
+        printTasks.delete(jobKey)
+        try { imageSession?.close() } catch (err) { console.warn('[print] 关闭出图窗口失败', err) }
       }
       let job, recordWarning = ''
-      try { job = printDomain.createJob({ ...jobBase, status: 'ok', completedCount: count,
-        detail: `${count} 张 ${formatLabel}（${dpi} dpi）→ ${dir}` }) }
-      catch { recordWarning = '图片已导出，但打印记录未完整保存，请勿重复导出。' }
-      if (printDomain.shouldMarkPrinted(whole.scope)) {
+      const canceled = task.canceled
+      try { job = printDomain.createJob({ ...jobBase, status: canceled ? 'canceled' : 'ok', completedCount: count,
+        detail: `${canceled ? '已取消，保留 ' + count + '/' + whole.recordCount : count} 张 ${formatLabel}（${dpi} dpi）→ ${dir}` }) }
+      catch { recordWarning = canceled ? '已取消图片导出，但未能保存任务记录。' : '图片已导出，但打印记录未完整保存，请勿重复导出。' }
+      if (!canceled && printDomain.shouldMarkPrinted(whole.scope)) {
         try { dataset.markPrinted(dsId, 'images') } catch { recordWarning = '图片已导出，但数据集打印状态未保存，请勿重复导出。' }
       }
-      return { canceled: false, count, directory: dir, ...(files && { files }), dpi, format, quality, jobId: job?.id || '', scope: whole.scope, recordWarning }
+      return { canceled, count, directory: dir, ...(files && { files }), dpi, format, quality, jobId: job?.id || '', jobKey, scope: whole.scope, recordWarning }
     },
   },
 
@@ -1669,12 +1694,10 @@ const OPS = {
       preflightFingerprint: { required: false, desc: '页面预检快照；数据、模板或照片关联变化时拒绝使用旧结果' },
     },
     run: async (p, ctx) => {
-      await printDomain.assertPhotoPreflight(String(p.datasetId), String(p.templateId), p.rows, p.preflightFingerprint)
-      // 固定图片烘焙（I-50）：必须在同步的 buildBatchHtml **之前** await——它要拉离屏窗口截图。
-      // 放在保存/打印对话框之前是有意的：烘出来的是内容寻址的缓存件，用户取消也只是白热一次缓存。
-      await printDomain.warmBatchBakes(String(p.templateId), p.outputDpi)
-      const built = printDomain.buildBatchHtml(String(p.datasetId), String(p.templateId), p.rows, { outputDpi: p.outputDpi, requirePrintableFields: true })
-      const fingerprint = printInputFingerprint(String(p.datasetId), String(p.templateId))
+      const checkInputs = await preparePrintInputs(p, p.outputDpi)
+      const built = printDomain.buildBatchHtml(String(p.datasetId), String(p.templateId), p.rows, {
+        outputDpi: p.outputDpi, requirePrintableFields: true, forBatches: true,
+      })
       const silent = Boolean(p && p.silent)
       const jobKey = p.jobKey ? String(p.jobKey) : newJobKey()
       const task = registerPrintTask(jobKey)
@@ -1691,13 +1714,9 @@ const OPS = {
       try {
         if (batches.length <= 1) onProgress({ phase: 'single', batches: 1 })
         r = batches.length <= 1
-          ? await ctx.printer.sendToPrinter(built.html, { silent })
+          ? await ctx.printer.sendToPrinter(built.renderBatch(batches[0]), { silent })
           : await printBatch.sendToPrinterBatched({
-            domain: guardedPrintDomain(String(p.datasetId), String(p.templateId), fingerprint),
-            printer: ctx.printer,
-            datasetId: String(p.datasetId),
-            templateId: String(p.templateId),
-            rows: p.rows,
+            prepared: built, checkInputs, printer: ctx.printer,
             silent,
             batches,
             outputDpi: p.outputDpi,
@@ -1705,7 +1724,7 @@ const OPS = {
             shouldCancel: () => task.canceled,
           })
       } catch (err) {
-        printDomain.createJob({
+        recordFailedJob({
           templateId: String(p.templateId),
           templateName: built.templateName,
           datasetId: String(p.datasetId),
@@ -1720,7 +1739,7 @@ const OPS = {
           photoAssets: built.photoAssets,
           status: err && err.canceled ? 'canceled' : 'failed',
           detail: String(err.message || err),
-        })
+        }, err)
         throw err
       } finally {
         printTasks.delete(jobKey)
@@ -1728,7 +1747,12 @@ const OPS = {
       // 真正送达「且为全量出片」才回写（部分出片留痕但不改数据集状态）；取消不标
       let recordWarning = ''
       if (r.ok && printDomain.shouldMarkPrinted(built.scope)) {
-        try { dataset.markPrinted(String(p.datasetId), 'print') } catch { recordWarning = '打印任务已发送，但数据集打印状态未保存，请勿重复打印。' }
+        try {
+          checkInputs(true)
+          dataset.markPrinted(String(p.datasetId), 'print')
+        } catch {
+          recordWarning = '打印任务已发送，但名单已变化或状态保存失败，未标记为已打印，请勿重复打印。'
+        }
       }
       const status = r.ok ? 'ok' : printBatch.isPrinterCancellation(r) ? 'canceled' : 'failed'
       try { printDomain.createJob({
@@ -1759,7 +1783,7 @@ const OPS = {
    * batch-done 之后再无事件，随后整体以「已取消」收尾。
    */
   'print:cancel': {
-    params: { jobKey: { required: true, desc: 'print:exportPdf / print:send 返回的任务键' } },
+    params: { jobKey: { required: true, desc: 'PDF、逐条图片或打印任务的进度关联键' } },
     run: (p) => cancelPrintTask(p.jobKey),
   },
 

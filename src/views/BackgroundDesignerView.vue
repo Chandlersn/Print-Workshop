@@ -1,4 +1,6 @@
 <script setup>
+import { draftAssetIds, registerAssetDraft } from '../lib/asset-drafts.js'
+import { registerBuiltinFonts } from '../lib/builtin-fonts.js'
 import { ref, reactive, computed, watch, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
 import PageHeader from '../components/PageHeader.vue'
 import DesignSurface from '../components/DesignSurface.vue'
@@ -158,6 +160,11 @@ function fingerprint(value) {
 const design = ref(normalizeDesign(blank()))
 const savedFingerprint = ref(fingerprint(design.value))
 const dirty = computed(() => fingerprint(design.value) !== savedFingerprint.value)
+const boardOrientation = computed(() => {
+  const { w, h } = design.value.artboard
+  return w === h ? '方形' : w > h ? '横版' : '竖版'
+})
+const saveState = computed(() => dirty.value ? '未保存' : design.value.id ? `已保存 · v${design.value.revision}` : '空白工程')
 const projects = ref([])
 const sharedProjects = computed(() => projects.value.filter(project => !project.recordOwner))
 const individualProjects = computed(() => projects.value.filter(project => project.recordOwner))
@@ -262,6 +269,8 @@ function leaveLayerList(event) {
 }
 const history = ref([])
 const future = ref([])
+registerAssetDraft('designer', () => [design.value, ...history.value, ...future.value]
+  .flatMap(doc => Object.keys(doc.assets || {})))
 const error = ref('')
 const message = ref('')
 const busy = ref(false)
@@ -275,11 +284,12 @@ function openImageMenu(event, layer) {
   imageMenu.value = { id: layer.id, x: Math.max(8, Math.min(event.clientX, window.innerWidth - 220)), y: Math.max(8, Math.min(event.clientY, window.innerHeight - 120)) }
   nextTick(() => document.querySelector('[data-testid="design-image-menu"] button:not(:disabled)')?.focus())
 }
-async function editReferenceSample() {
+async function editReferenceSample(refresh = false) {
   const layer = single.value?.referenceFor ? design.value.layers.find(item => item.id === single.value.referenceFor) : single.value
   if (!layer?.variable || singleBlocked.value || busy.value || modalOpen.value) return false
   const existing = design.value.layers.find(item => item.referenceFor === layer.id)
-  if (existing) { selectedIds.value = [existing.id]; return true }
+  if (existing && !refresh) { selectedIds.value = [existing.id]; return true }
+  if (refresh && (!existing || !editableSelection(design.value, [existing.id]).includes(existing.id))) return false
   if (!editableSelection(design.value, [layer.id]).includes(layer.id)) { fail('请先解锁变量框。'); return false }
   const source = variablePhotoSample.value, session = sessionToken.value
   if (!source) { fail('请先到变量照片页导入并选择样板照片。'); return false }
@@ -294,15 +304,21 @@ async function editReferenceSample() {
     if (!active || session !== sessionToken.value || source !== variablePhotoSample.value) return false
     const current = design.value.layers.find(item => item.id === layer.id)
     if (!current?.variable || !editableSelection(design.value, [layer.id]).includes(layer.id)) throw new Error('变量图已变化或锁定，请重新选择。')
-    const id = uid('reference')
+    const id = existing?.id || uid('reference')
     if (!commit(doc => {
       doc.assets[asset.id] = asset
       const index = doc.layers.findIndex(item => item.id === layer.id)
       const sample = referenceImageLayer(doc.layers[index], asset, id)
-      doc.layers.splice(index + 1, 0, sample)
+      if (refresh) {
+        const position = doc.layers.findIndex(item => item.id === id && item.referenceFor === layer.id)
+        if (position < 0) throw new Error('参考样图已变化，请重新选择')
+        const previousId = doc.layers[position].assetId
+        doc.layers.splice(position, 1, sample)
+        if (!doc.layers.some(item => item.assetId === previousId)) delete doc.assets[previousId]
+      } else doc.layers.splice(index + 1, 0, sample)
     })) return false
     selectedIds.value = [id]
-    message.value = '已打开参考样图，可使用普通图片的全部编辑工具；修改仅供排版参考，不影响批量照片。'
+    message.value = refresh ? '已从名单重新取样，可撤销本次重置。' : '已打开参考样图，可使用普通图片的全部编辑工具。修改仅供排版参考。'
     return true
   } catch (err) { fail(err); return false }
   finally { busy.value = false }
@@ -342,25 +358,24 @@ async function applyImageEdit(result) {
 // 素材库侧栏显隐 + 插入会话保护：每次切换/新建/另存工程都换令牌，
 // 异步拉取素材期间若切换了工程，插入请求作废，绝不写进新画板（计划 §3.3）。
 const showAssets = ref(false)
-// 属性面板（工程与画布 / 检查器）是右侧常驻浮层：不占网格列，画布满宽。
-// 工程级设置（名称/画布/参考线）是「文档」属性，不随选中态消失；
+// 属性面板（画布设置 / 检查器）是右侧常驻浮层：不占网格列，画布满宽。
+// 工程级设置（画布/参考线）是「文档」属性，不随选中态消失；
 // 图层属性部分随选中自动出现/收起（见模板 selected.length 门控）。
 // 左栏宽度可拖拽调节，记忆在 localStorage（150–420px）。
 const TOOLS_W_KEY = 'printpress-designer-tools-width'
 const toolsWidth = ref(clampNumber(Number((() => { try { return localStorage.getItem(TOOLS_W_KEY) } catch { return null } })()) || 176, 150, 420))
 const resizingTools = ref(false)
 const sessionToken = ref(0)
-// 已加入素材库的原图 id 集合：图层行的 ★/＋ 状态以此为准（getAsset 有 entry = 已收藏）
+// 图层行的 ★/＋ 状态。换工程时丢弃上一次异步查询的结果。
 const adoptedIds = ref(new Set())
+let membershipRequest = 0
 async function refreshAdopted() {
-  const ids = new Set()
-  for (const id of Object.keys(design.value.assets || {})) {
-    try {
-      const res = await window.printpress.getAsset(id)
-      if (res && res.entry) ids.add(id)
-    } catch { /* 读不到按未收藏处理 */ }
-  }
-  adoptedIds.value = ids
+  const request = ++membershipRequest
+  const ids = Object.keys(design.value.assets || {})
+  try {
+    const result = ids.length ? await window.printpress.assetLibraryIds(ids) : []
+    if (request === membershipRequest) adoptedIds.value = new Set(result)
+  } catch { if (request === membershipRequest) adoptedIds.value = new Set() }
 }
 /** 图层行「＋ 加入素材库」：升级为 library 受管理件（I-33 单向升级唯一出口） */
 async function adoptLayerAsset(layer) {
@@ -368,6 +383,7 @@ async function adoptLayerAsset(layer) {
   busy.value = true
   try {
     await window.printpress.adoptAsset(layer.assetId, {})
+    membershipRequest++
     adoptedIds.value = new Set([...adoptedIds.value, layer.assetId])
     // 同步文档里的 source：升为受管理后，「删图层会不会清原图」的判定才准确
     // （commit 内部会 clearFeedback，所以提示必须写在它之后）
@@ -376,7 +392,7 @@ async function adoptLayerAsset(layer) {
   } catch (err) { fail(err) }
   finally { busy.value = false }
 }
-const fonts = ref({ system: [], uploaded: [] })
+const fonts = ref({ builtin: [], system: [], uploaded: [] })
 const context = ref(null)
 watch([() => context.value?.datasetId, activeDataset], () => {
   if (active) { portraitPicker.value = false; refreshPortraitAvailability() }
@@ -784,6 +800,7 @@ function pickPreset(event) {
 }
 async function refreshFonts() {
   fonts.value = await window.printpress.listFonts()
+  registerBuiltinFonts(fonts.value.builtin)
   for (const font of fonts.value.uploaded) {
     if (loadedFontFiles.has(font.file)) continue
     loadedFontFiles.add(font.file)
@@ -903,6 +920,26 @@ function deleteProject(project) {
     },
   }
 }
+// 只在明确选择转图层时生成栅格副本。模板预览和批量输出仍然使用 SVG 原件。
+async function importTemplateBackground({ background, artboard: { w, h }, name }) {
+  if (/^print-bg\/(?:v3|demo)-[a-z0-9-]+\.svg$/.test(background)) {
+    const width = Math.ceil(w * 300 / 25.4), height = Math.ceil(h * 300 / 25.4)
+    if (width > 24000 || height > 24000 || width * height > 80000000) throw Error('成品尺寸过大，请缩小后再转换图层')
+    const image = new Image()
+    image.crossOrigin = 'anonymous'
+    image.src = 'pp://media/' + background
+    await image.decode()
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    canvas.getContext('2d').drawImage(image, 0, 0, width, height)
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'))
+    if (!blob) throw Error('底图转换失败，请缩小成品尺寸后重试')
+    const asset = await window.printpress.uploadDesignImageBytes({ name: (name || '模板底图') + '.png', base64: await fileToBase64(blob) })
+    background = asset.id
+  }
+  return window.printpress.importDesignBackground({ background, w, h, name: name || '模板底图' })
+}
 async function consumeRequest(request) {
   if (!request || busy.value) return
   designerNav.request = null
@@ -911,7 +948,7 @@ async function consumeRequest(request) {
     try {
       let value
       if (request.designRef) value = await window.printpress.getDesign(request.designRef.id, request.designRef.revision)
-      else if (request.background) value = await window.printpress.importDesignBackground({ background: request.background, w: request.artboard.w, h: request.artboard.h, name: request.name || '模板底图' })
+      else if (request.background) value = await importTemplateBackground(request)
       else value = { ...blank(request.artboard.w, request.artboard.h), name: request.name || '模板底图' }
       if (request.origin === 'print') {
         value = clone(value)
@@ -931,7 +968,7 @@ async function consumeRequest(request) {
 watch(() => designerNav.request, (request) => { if (initialized) consumeRequest(request) })
 watch(busy, (value) => { if (!value && initialized && designerNav.request) consumeRequest(designerNav.request) })
 // 切换 / 新建 / 另存工程后重算「已加入素材库」集合（图层行 ★/＋ 状态）
-watch(() => design.value.id, () => { refreshAdopted() })
+watch([sessionToken, () => Object.keys(design.value.assets).join(',')], refreshAdopted)
 /**
  * 顶部提示条 5 秒后自动消失（「已恢复上次未保存的底图草稿。」这类）。
  * 只作用于 `message`（成功 / 信息）：`error` 是 `role="alert"`，还可能带「采用模板尺寸」
@@ -1399,8 +1436,19 @@ function onDrop(event) {
   // 从网页里拖图只有 URL、没有文件内容，暂不支持（也避免去下载外链资源）
   fail(new Error('请把图片文件直接拖进来（暂不支持拖入网页图片链接）'))
 }
-function setDoc(key, value) {
-  commit((doc) => { doc[key] = value })
+function renameDesign(input) {
+  const name = input.value.trim()
+  if (name && name !== design.value.name) commit(doc => { doc.name = name })
+  input.value = design.value.name
+}
+function projectNameKey(event) {
+  if (event.isComposing) return
+  if (event.key === 'Escape') event.target.value = design.value.name
+  if (event.key === 'Enter' || event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    event.target.blur()
+  }
 }
 function setArtboard(key, value) {
   commit((doc) => { doc.artboard[key] = key === 'background' ? value : Number(value) })
@@ -1766,14 +1814,14 @@ async function discardOrphanedEphemeral(ids) {
   let failed = false
   for (const id of safeIds) {
     try {
-      const res = await window.printpress.discardEphemeralAsset(id, design.value.id || undefined)
+      const res = await window.printpress.discardEphemeralAsset(id, draftAssetIds('designer'))
       if (res && res.removed) removedIds.push(id)
     } catch { failed = true }
   }
   if (!removedIds.length) {
     message.value = failed
       ? '图层已删除，但原图清理失败；请稍后检查未引用原件。'
-      : '图层已删除；原图仍被其他工程引用或已加入素材库，因此保留。'
+      : '图层已删除。原图已保留，已保存的版本仍可使用。'
     return
   }
   const stale = (snapshot) => {
@@ -2268,13 +2316,40 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
         <button class="primary" :disabled="busy || portraitInserting || !portraitColumn" @click="addPortrait">插入变量图</button> <button @click="portraitPicker = false">取消</button>
       </section>
     </div>
-    <PageHeader class="designer-page-header" title="底图制作">
+    <PageHeader class="designer-page-header" :class="{ 'with-apply': context }" title="底图制作">
+      <template #leading>
+        <div class="project-heading">
+          <svg class="project-mark" viewBox="0 0 44 44" aria-hidden="true">
+            <rect x="1" y="1" width="42" height="42" rx="10" fill="var(--cinnabar-soft)" />
+            <g stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.7" fill="none">
+              <path d="M9 17v-6h6m14 0h6v6M9 27v6h6m14 0h6v-6" />
+              <path d="m13 28 7-9 5 6 3-3 4 6z" fill="currentColor" fill-opacity=".16" />
+              <circle cx="27" cy="16.5" r="2" fill="currentColor" stroke="none"/>
+            </g>
+          </svg>
+          <div class="project-info">
+            <div class="project-title">
+              <label class="project-name" :title="design.name + ' · 点击重命名'">
+                <span aria-hidden="true">{{ design.name }}</span>
+                <input data-testid="design-name" aria-label="工程名称" :value="design.name" size="1" maxlength="120"
+                  :disabled="busy" @focus="$event.target.select()" @change="renameDesign($event.target)" @keydown="projectNameKey" />
+                <AppIcon name="brush" :size="14" />
+              </label>
+              <span class="project-state" :class="{ changed: dirty, saved: !dirty && design.id }">{{ saveState }}</span>
+            </div>
+            <div class="project-meta">
+              <span>{{ design.artboard.w }} × {{ design.artboard.h }} mm</span>
+              <span>{{ boardOrientation }}</span>
+              <span>{{ design.layers.length }} 个图层</span>
+            </div>
+          </div>
+        </div>
+      </template>
       <template #actions>
-        <button data-testid="design-new" class="primary" :disabled="busy" @click="newDesign"><AppIcon name="add" /> 新建底图</button>
+        <button data-testid="design-new" :disabled="busy" @click="newDesign"><AppIcon name="add" /> 新建底图</button>
         <label class="preset-picker" title="内置版面与常用工程：选「内置模板」是「已有就打开、没有才新建」——不会每点一次就多一个同名工程；「常用」里只列你自己保存过的工程，选中直接打开那份（也不会复制）">
-          <span>常用模板</span>
-          <select data-testid="design-preset" :disabled="busy || (!presets.length && !recentDesigns.length)" @change="pickPreset">
-            <option value="">选择…</option>
+          <select data-testid="design-preset" aria-label="常用模板" :disabled="busy || (!presets.length && !recentDesigns.length)" @change="pickPreset">
+            <option value="">常用模板</option>
             <optgroup label="内置模板">
               <option v-for="preset in presets" :key="preset.id" :value="`preset:${preset.id}`" :title="preset.summary">{{ preset.name }}（打开或新建）</option>
             </optgroup>
@@ -2293,7 +2368,7 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
             <button data-testid="design-import-package" :disabled="busy" title="导入批印坊工程包或 Photoshop 文件" @click="importPackage(); $event.currentTarget.closest('details').open = false"><AppIcon name="upload" /> 导入工程 / PSD</button>
           </div>
         </details>
-        <button data-testid="design-save" class="primary" :disabled="busy" @click="save()"><AppIcon name="save" /> {{ busy ? '处理中…' : '保存工程' }}</button>
+        <button data-testid="design-save" :class="{ primary: !context }" :disabled="busy" @click="save()"><AppIcon name="save" /> {{ busy ? '处理中…' : '保存工程' }}</button>
         <button v-if="context" data-testid="design-apply" class="primary" :disabled="busy || dimensionMismatch" @click="save(false, true)">{{ context.origin === 'print' ? '保存并应用到此人' : '保存并应用到模板' }}</button>
       </template>
     </PageHeader>
@@ -2311,7 +2386,10 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
       <button data-testid="design-export-done-close" title="只关掉这条提示，不影响已导出的文件" @click="lastExport = null">关闭</button>
     </div>
     <div v-if="context" class="notice context-note">
-      <template v-if="context.origin === 'print'">正在编辑第 {{ context.rowIndex + 1 }} 行的独立底图，只应用于此人；名单字段仅供参考，在模板页调整<span v-if="context.stale">；共用底图已更新，请仔细核对</span></template><template v-else>正在编辑模板“{{ context.name || '当前模板' }}”的底图 · 成品 {{ context.artboard.w }} × {{ context.artboard.h }} mm</template>
+      <span v-if="context.origin === 'print'">第 {{ context.rowIndex + 1 }} 行的独立底图，仅应用于此人。名单字段请在模板页调整。<b v-if="context.stale">共用底图已更新，请仔细核对。</b></span>
+      <span v-else class="context-target" :title="context.templateName || context.name">
+        <AppIcon name="layout" :size="15" /> 关联模板 · {{ context.templateName || context.name || '当前模板' }}
+      </span>
       <button :disabled="busy" @click="returnToTemplate()">{{ context.origin === 'print' ? '返回打印中心（不应用）' : '返回模板（不应用）' }}</button>
       <button @click="context = null">转为独立制作</button>
     </div>
@@ -2386,7 +2464,7 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
         <p v-if="design.groups?.length" class="muted">点组名或画布选择整组；点列表中的成员可单独编辑属性。</p>
       </aside>
       <div class="workspace-resizer" title="拖动调节左栏宽度" aria-label="调节左侧面板宽度" @pointerdown="startToolsResize"></div>
-      <AssetLibrarySidebar v-if="showAssets && !focusCanvas" :draft-asset-ids="Object.keys(design.assets || {})" @insert="insertLibraryAsset" />
+      <AssetLibrarySidebar v-if="showAssets && !focusCanvas" @insert="insertLibraryAsset" />
       <div class="canvas-column" :class="{ 'inspector-open': !focusCanvas }">
         <div class="canvas-toolbar">
           <!-- 撤销/重做只有快捷键（Ctrl+Z / Ctrl+Shift+Z 或 Ctrl+Y），工具栏不放按钮：
@@ -2462,13 +2540,12 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
           <DesignSurface :design="surfaceDesign" :width="navigator.width" :height="navigator.height" :photos="variablePhotoUrls" :show-editor-only="true" @error="fail" />
           <div class="navigator-viewport" :style="{ left: `${navigator.left}px`, top: `${navigator.top}px`, width: `${navigator.boxWidth}px`, height: `${navigator.boxHeight}px` }"></div>
         </div>
-        <div class="canvas-status"><span>{{ design.artboard.w }} × {{ design.artboard.h }} mm · {{ selected.length ? `已选 ${selected.length} 个图层` : '未选中图层' }}</span><span :class="{ unsaved: dirty }">{{ dirty ? '未保存' : design.id ? `已保存 · v${design.revision}` : '空白工程' }}</span></div>
+        <div class="canvas-status"><span>{{ design.artboard.w }} × {{ design.artboard.h }} mm · {{ selected.length ? `已选 ${selected.length} 个图层` : '未选中图层' }}</span><span :class="{ unsaved: dirty }">{{ saveState }}</span></div>
         <p class="shortcut-note">Ctrl+V 粘贴截图 / 拖入图片即加图层 · 双击文字直接改字 · Shift / Ctrl 点击多选 · 方向键移动 0.1 mm，Shift 加速 · Alt 拖动暂停吸附 · Ctrl+S 保存</p>
       </div>
       <aside v-if="!focusCanvas" ref="inspectorPanel" class="designer-panel inspector">
         <details class="board-settings" data-testid="designer-board-settings" :open="!selected.length">
-        <summary><span><AppIcon name="layout" :size="16" /> 工程与画布</span></summary>
-        <label>工程名称<input data-testid="design-name" :value="design.name" maxlength="120" @change="setDoc('name', $event.target.value)"></label>
+        <summary><span><AppIcon name="layout" :size="16" /> 画布设置</span></summary>
         <div class="property-grid">
           <label>宽度 mm<input type="number" min="1" step="0.1" :value="design.artboard.w" :disabled="!!context" @change="setArtboard('w', $event.target.value)"></label>
           <label>高度 mm<input type="number" min="1" step="0.1" :value="design.artboard.h" :disabled="!!context" @change="setArtboard('h', $event.target.value)"></label>
@@ -2544,7 +2621,12 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
           <fieldset :key="`${single.id}-${inputEpoch}`" :disabled="singleBlocked">
             <label>图层名称<input :value="single.name" maxlength="120" @change="setLayer('name', $event.target.value)"></label>
             <label class="inline"><input data-testid="design-layer-editor-only" type="checkbox" :checked="single.editorOnly" :disabled="!!single.referenceFor" @change="setLayer('editorOnly', $event.target.checked)"> 仅编辑可见（不打印）</label>
-            <p v-if="single.editorOnly" class="muted">对齐用的参考框勾上它：编辑时看得见、能选中能拖动，打印、导出 PDF 和 PNG 里都不会出现。</p>
+            <p v-if="single.referenceFor" class="muted" data-testid="design-reference-note">这是排版参考样图。裁剪和调整只在编辑器中可见，出片仍使用名单照片。</p>
+            <p v-else-if="single.editorOnly" class="muted">对齐用的参考框勾上它：编辑时看得见、能选中能拖动，打印、导出 PDF 和 PNG 里都不会出现。</p>
+            <div v-if="single.referenceFor" class="tool-grid">
+              <button data-testid="design-reference-frame" :disabled="busy" @click="selectedIds = [single.referenceFor]">选中变量框</button>
+              <button data-testid="design-reference-refresh" :disabled="busy || singleBlocked || !variablePhotoSample" title="用当前名单样图重置参考图的编辑，可撤销" @click="editReferenceSample(true)">重新取样</button>
+            </div>
             <div class="property-grid">
               <label v-for="[key, label] in [['x','X mm'],['y','Y mm'],['w','宽度 mm'],['h','高度 mm']]" :key="key">{{ label }}<input type="number" step="0.1" :value="single[key]" :data-testid="`design-layer-${key}`" @change="setLayer(key, $event.target.value, true)"></label>
               <label>旋转 °<input type="number" step="1" :value="single.rotation" @change="setLayer('rotation', $event.target.value, true)"></label>
@@ -2567,7 +2649,18 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
             </details>
             <template v-if="single.type === 'text'">
               <label>固定文字<textarea data-testid="design-text" rows="4" :value="single.text" @change="setLayer('text', $event.target.value)"></textarea></label>
-              <label>字体<select :value="single.fontFamily" @change="setLayer('fontFamily', $event.target.value)"><option value="">默认字体</option><option v-for="name in fontNames" :key="name" :value="name">{{ name }}</option><option v-if="single.fontFamily && !fontNames.includes(single.fontFamily)" :value="single.fontFamily">{{ single.fontFamily }}（当前未找到）</option></select></label>
+              <label>字体
+                <select data-testid="design-font" :value="single.fontFamily" @change="setLayer('fontFamily', $event.target.value)">
+                  <option value="">默认字体</option>
+                  <optgroup label="内置字体">
+                    <option v-for="f in fonts.builtin" :key="f.family" :value="f.family" :style="{ fontFamily: f.family }">{{ f.label }} · {{ f.usage }}</option>
+                  </optgroup>
+                  <optgroup v-if="fontNames.length" label="系统与上传字体">
+                    <option v-for="name in fontNames" :key="name" :value="name">{{ name }}</option>
+                  </optgroup>
+                  <option v-if="single.fontFamily && !fontNames.includes(single.fontFamily) && !fonts.builtin?.some(f => f.family === single.fontFamily)" :value="single.fontFamily">{{ single.fontFamily }}（当前未找到）</option>
+                </select>
+              </label>
               <div class="property-grid">
                 <label>字号 pt<input type="number" min="1" step="1" :value="single.fontSize" @change="setLayer('fontSize', $event.target.value, true)"></label>
                 <DesignTextColorPicker :key="single.id" class="text-color-property" :model-value="single.color" :picking="pickingTextColor" :disabled="singleBlocked" @input="colorInput('color', $event)" @change="colorChange('color', $event)" @pick="startTextColorPick" />
@@ -2793,18 +2886,99 @@ button.primary:active:not(:disabled) { color: var(--on-accent-active); backgroun
 /* 「素材库」开关的选中态（`on` 只此一处用）。布局与间距由 PageHeader 的
    `.page-header__actions` 统一负责，这里只管这一个按钮自己的态。 */
 button.on { border-color: var(--cinnabar); color: var(--accent-ink); background: var(--paper-card); }
-/* 工具栏整排下移：这排按钮（新建底图 / 常用模板 / 素材库 / 导出图片 / 更多 / 保存工程）
-   与顶栏贴得太紧，读起来像顶栏的一部分。只在本页加顶部留白——PageHeader 是全局组件，
-   改它的 margin 会连带其他四页。 */
-.designer-page-header { margin-top: 14px; }
-/* 下拉里塞了「名称 — 说明」，收起来时按固定宽度截断；展开的列表仍是完整文案 */
-.preset-picker { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--ink-2); }
-.preset-picker select { max-width: 230px; font-size: 12px; }
+.designer-page-header {
+  margin: 0;
+  padding: 13px 0;
+  gap: 12px;
+  flex-wrap: nowrap;
+  align-items: center;
+}
+.project-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.project-mark { flex: none; width: 42px; color: var(--accent-ink); }
+.project-info { min-width: 0; flex: 1; }
+.project-title, .project-meta, .project-state { display: flex; align-items: center; }
+.project-title { gap: 12px; }
+.project-name {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 14px;
+  align-items: center;
+  min-width: 0;
+  max-width: 36ch;
+  gap: 6px;
+  cursor: text;
+  color: var(--ink-2);
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 24px;
+}
+.project-name:focus-within { flex: 1; }
+/* 用实际字形撑开标题，短名称的编辑图标始终紧跟文字。 */
+.project-name > span { visibility: hidden; grid-area: 1 / 1; white-space: pre; overflow: hidden; padding-right: 2px; }
+.project-name:hover, .project-name:focus-within { color: var(--accent-ink); }
+.project-name input {
+  grid-area: 1 / 1;
+  contain: inline-size;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  font: inherit;
+  text-overflow: ellipsis;
+}
+.project-name input:hover { color: var(--accent-ink); }
+.project-name input:focus {
+  background: var(--input-bg);
+  outline: 2px solid var(--cinnabar);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.project-name :deep(svg) { flex: none; }
+.project-state { flex: none; gap: 5px; color: var(--ink-2); font-size: 11px; }
+.project-state::before { content: ''; width: 6px; height: 6px; background: var(--stone); border-radius: 50%; }
+.project-state.changed::before { background: var(--warn); }
+.project-state.saved::before { background: var(--ok); }
+.project-meta { margin-top: 2px; color: var(--ink-2); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.project-meta span + span::before { content: '·'; margin: 0 7px; }
+.designer-page-header :deep(.page-header__actions) { flex: none; gap: 8px; }
+.designer-page-header :deep(.page-header__actions) > button,
+.designer-more summary, .preset-picker select {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.preset-picker { display: flex; }
+.preset-picker select { width: clamp(112px, 12vw, 180px); }
+@media (max-width: 1180px) {
+  .designer-page-header { padding: 10px 0; }
+  .designer-page-header :deep(.page-header__actions) { gap: 6px; }
+  .designer-page-header :deep(.page-header__actions) > button, .designer-more summary { padding: 5px 7px; }
+  .designer-page-header.with-apply .project-mark { display: none; }
+  .designer-page-header.with-apply .project-meta span:nth-child(2) { display: none; }
+}
+@media (max-width: 1040px) {
+  .designer-page-header.with-apply .project-state { display: none; }
+  .designer-page-header.with-apply :deep(.page-header__actions > button:not(.primary) .app-icon) { display: none; }
+}
 .notice { padding: 10px 12px; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 6px; display: flex; align-items: center; gap: 12px; font-size: 12px; }
 .notice button { margin-left: auto; flex-shrink: 0; }
 .notice.error { background: var(--danger-soft); color: var(--danger); border-color: var(--danger); }
 .notice.success { background: var(--ok-soft); color: var(--ok); }
-.context-note { background: var(--paper-card); color: var(--ink-2); }
+.context-note { background: var(--paper-card); color: var(--ink-2); padding: 5px 10px; gap: 8px; }
+.context-note button + button { margin-left: 0; }
+.context-target { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.context-target :deep(.app-icon) { vertical-align: -3px; margin-right: 4px; }
 /* 导出完成条：文字占满一行（路径可能很长），按钮在第二行靠右 */
 .export-done { flex-wrap: wrap; }
 .export-done-text { flex: 1 1 100%; }
@@ -2832,7 +3006,7 @@ button.on { border-color: var(--cinnabar); color: var(--accent-ink); background:
    工具条与状态栏让出面板宽度，避免缩放和保存状态被遮挡。 */
 .designer-panel.inspector { position: absolute; top: 0; bottom: 0; right: 0; width: 264px; z-index: 40; box-shadow: 0 6px 24px rgba(43, 38, 34, 0.22); }
 .canvas-column.inspector-open .canvas-toolbar,
-.canvas-column.inspector-open .canvas-status { padding-right: 276px; }
+.canvas-column.inspector-open .canvas-status { margin-right: var(--inspector-reserve); }
 .designer-panel { border: 1px solid var(--line); border-radius: 8px; background: var(--paper-card); padding: 12px; min-width: 0; max-height: calc(100vh - 200px); overflow: auto; }
 h3 { font-size: 13px; margin: 4px 0 10px; display: flex; align-items: center; justify-content: space-between; }
 h3:not(:first-child) { margin-top: 20px; padding-top: 13px; border-top: 1px solid var(--line); }
@@ -3022,5 +3196,11 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; } fieldset:disabled {
 .package-font-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; padding: 6px 0; border-top: 1px solid var(--line); }
 .package-font-name { font-weight: 600; }
 .package-font-missing { color: var(--warn); }
-@media (max-width: 1180px) { .designer-workspace { --actual-tools-w: min(260px, var(--tools-w, 176px)); grid-template-columns: var(--actual-tools-w) minmax(0, 1fr); gap: 8px; } .designer-panel.asset-library { width: 230px; left: calc(var(--actual-tools-w) + 8px); } .designer-panel.inspector { width: 236px; } .canvas-column { --inspector-reserve: 248px; } .canvas-column.inspector-open .canvas-toolbar, .canvas-column.inspector-open .canvas-status { padding-right: 248px; } .designer-panel { padding: 9px; } .order-button span { display: none; } .page-header { align-items: flex-start; } }
+@media (max-width: 1180px) { .designer-workspace { --actual-tools-w: min(260px, var(--tools-w, 176px)); grid-template-columns: var(--actual-tools-w) minmax(0, 1fr); gap: 8px; } .designer-panel.asset-library { width: 230px; left: calc(var(--actual-tools-w) + 8px); } .designer-panel.inspector { width: 236px; } .canvas-column { --inspector-reserve: 248px; } .designer-panel { padding: 9px; } .order-button span { display: none; } }
+@media (max-width: 1050px) {
+  .canvas-toolbar { gap: 4px; padding: 8px 5px; }
+  .canvas-toolbar > button { padding: 6px 5px; }
+  .canvas-toolbar label.inline { gap: 1px; font-size: 11px; }
+  .canvas-toolbar label.inline input { margin: 2px; }
+}
 </style>

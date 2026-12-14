@@ -15,6 +15,7 @@ const codePreviews = require('./code-preview-cache.cjs')
 const { loadJson, saveJson } = require('./store.cjs')
 const { buildColumns, isReservedKey } = require('./keys.cjs')
 const { importGrid } = require('./importer/index.cjs')
+const { assertDimensions } = require('./importer/limits.cjs')
 const { listSheets, readWorkbookGrids, detectHeaderRow, sliceFromHeader } = require('./importer/excel.cjs')
 
 const STORE_NAME = 'datasets'
@@ -125,6 +126,18 @@ function gridToDataset(grid, name, sourceMeta) {
   return summary(ds)
 }
 
+// 示例与文件导入共用建档逻辑，列开关和名单一次落盘，不需要写临时 CSV。
+function createDemoDataset(grid, name, printKeys) {
+  const ds = buildDataset(grid, name, {
+    type: 'demo', fileName: name, importedAt: new Date().toISOString(), batchId: newId('imp'),
+  })
+  for (const column of ds.columns) column.printOn = printKeys.has(column.key)
+  const list = loadAll()
+  list.push(ds)
+  persistAll(list)
+  return summary(ds)
+}
+
 /**
  * 导入主流程：文件 → 网格 → 数据集建档入库（CSV / 单表 Excel 快捷路径）。
  * 同一次导入调用共享同一个 batchId（导入会话）：数据页按它分组，
@@ -172,6 +185,9 @@ const yieldUi = () => new Promise((r) => setImmediate(r))
 async function importSheets(filePath, { selections, mode, onProgress = () => {} }) {
   if (!Array.isArray(selections) || !selections.length) {
     throw new Error('未选择任何工作表')
+  }
+  if (new Set(selections.map(sel => String(sel.name))).size !== selections.length) {
+    throw new Error('同一工作表只能选择一次，请检查导入范围。')
   }
   const report = (p) => { try { onProgress(p) } catch { /* 进度回调异常不阻断导入 */ } }
   const base = path.basename(filePath, path.extname(filePath))
@@ -241,6 +257,8 @@ async function importSheets(filePath, { selections, mode, onProgress = () => {} 
     let sourceName = '来源工作表'
     for (let suffix = 2; positionsByName.has(sourceName); suffix++) sourceName = `来源工作表_${suffix}`
     unionHeads.push(sourceName)
+    const totalRows = parsed.reduce((total, p) => total + p.sliced.length - 1, 1)
+    assertDimensions('合并后的名单', totalRows, unionHeads.length)
     const rows2d = [unionHeads]
     for (const [sheetIndex, p] of parsed.entries()) {
       const positions = mappings[sheetIndex]
@@ -543,6 +561,7 @@ function markPrinted(id, mode) {
 
 module.exports = {
   importFromFile,
+  createDemoDataset,
   inspectFile,
   importSheets,
   listDatasets,

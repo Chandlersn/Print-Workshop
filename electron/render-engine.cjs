@@ -168,10 +168,10 @@ function fontFaceCss(onlyFamilies) {
   const want = Array.isArray(onlyFamilies)
     ? new Set(onlyFamilies.map(normalizeFamily).filter(Boolean))
     : null
-  const rules = []
+  const rules = require('./builtin-fonts.cjs').fontRules(want)
   for (const f of fonts.uploadedFonts()) {
     const fam = normalizeFamily(f.family)
-    if (!fam) continue
+    if (!fam || require('./builtin-fonts.cjs').isBuiltin(fam)) continue
     if (want && !want.has(fam)) continue
     const ext = f.file.split('.').pop().toLowerCase()
     const fmt = FONT_FORMATS[ext]
@@ -399,15 +399,15 @@ function prepareHtmlRenderer(template, { withToolbar = true, preparedDesign } = 
   const bg = bgRel ? inlineUrl(bgRel) : ''
   const fields = (template.fields || [])
     .filter((f) => f.column || f.key) // column 为权威属性，key 是旧版 UI 的存法（兼容读取）
+    .map(f => ({ key: f.column || f.key, fontFamily: f.fontFamily, direction: fieldDirection(f), style: fieldStyle(f) }))
   const layout = resolveLayout(template.layout, spec)
   const designOutput = preparedDesign || prepareTemplateDesign(template)
 
   const fieldsHtml = (rec) => (designOutput.renderInstance ? designOutput.renderInstance(rec) : designOutput.html) + fields
-    .map((f) => {
-      const value = rec[f.column || f.key]
-      const direction = fieldDirection(f)
+    .map(({ key, direction, style }) => {
+      const value = rec[key]
       const content = direction === 'horizontal' ? escapeHtml(value) : `<span class="field-vertical">${graphemes(value).map(char => `<span class="field-glyph"><span class="${direction}">${escapeHtml(char)}</span></span>`).join('')}</span>`
-      return `<div class="pf" style="${fieldStyle(f)}">${content}</div>`
+      return `<div class="pf" style="${style}">${content}</div>`
     })
     .join('')
 
@@ -496,9 +496,11 @@ function prepareHtmlRenderer(template, { withToolbar = true, preparedDesign } = 
         + '</div>\n'
       : '',
   ].join('')
+  const archiveFonts = withToolbar && fontCss.includes('pp://media/builtin-fonts/')
   return records => {
     const body = renderPages(records).join('')
-    return { head, body, html: head + body + '\n</body>\n</html>' }
+    const pageHead = archiveFonts ? require('./builtin-fonts.cjs').embedArchiveFonts(head, body) : head
+    return { head: pageHead, body, html: pageHead + body + '\n</body>\n</html>' }
   }
 }
 

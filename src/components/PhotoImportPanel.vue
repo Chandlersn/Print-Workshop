@@ -1,4 +1,5 @@
 <script setup>
+import { draftAssetIds } from '../lib/asset-drafts.js'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { toUserMessage } from '../../electron/user-error.cjs'
 import ConfirmDialog from './ConfirmDialog.vue'
@@ -133,9 +134,7 @@ async function confirmDelete() {
   if (!selection || busy.value) return
   pendingDelete.value = null; busy.value = true; error.value = ''; notice.value = ''
   try {
-    let protectedIds = []
-    const draft = localStorage.getItem('printpress-background-designer-draft-v1')
-    if (draft) protectedIds = Object.keys(JSON.parse(draft)?.design?.assets || {})
+    const protectedIds = draftAssetIds()
     const response = await window.printpress.deletePhotos({ datasetId: props.datasetId, column: column.value, all:selection.all, names:[...selection.names], protectedIds })
     selectedPhotos.value = new Set()
     photoProcessingChanged()

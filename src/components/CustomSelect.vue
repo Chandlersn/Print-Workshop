@@ -75,7 +75,7 @@ onBeforeUnmount(() => {
 <template>
   <div ref="rootEl" class="custom-select" :style="{ width }">
     <button type="button" class="cs-trigger" :disabled="disabled" :class="{ open, badged: selectedOption?.badge }" :title="selectedLabel" @click="toggle">
-      <span class="cs-label" :class="{ placeholder: selectedLabel === placeholder }">{{ selectedLabel }}</span>
+      <span class="cs-label" :style="{ fontFamily: selectedOption?.previewFont }" :class="{ placeholder: selectedLabel === placeholder }">{{ selectedLabel }}</span>
       <span v-if="selectedOption?.badge" class="cs-badge">{{ selectedOption.badge }}</span>
       <span class="cs-arrow" :class="{ open }"></span>
     </button>
@@ -90,7 +90,8 @@ onBeforeUnmount(() => {
           :disabled="row.disabled"
           @click="pick(row)"
         >
-          <span class="cs-option-label">{{ row.label }}</span>
+          <span class="cs-option-label" :class="{ 'cs-font-preview': row.previewFont }" :style="{ fontFamily: row.previewFont }">{{ row.label }}</span>
+          <span v-if="row.hint" class="cs-option-hint">{{ row.hint }}</span>
           <span v-if="row.badge" class="cs-badge">{{ row.badge }}</span>
         </button>
       </template>
@@ -187,6 +188,9 @@ onBeforeUnmount(() => {
   box-shadow: var(--shadow);
   z-index: 50;
 }
+.cs-menu:has(.cs-font-preview) { left: auto; right: 0; min-width: 194px; }
+.cs-font-preview { font-size: 16px; line-height: 1.5; font-weight: 400; }
+.cs-option-hint { margin-left: auto; padding-left: 8px; font-size: 11px; color: var(--stone); }
 
 .cs-group-title {
   padding: 6px 10px 4px;
@@ -208,6 +212,7 @@ onBeforeUnmount(() => {
   font-size: 13px;
   color: var(--ink);
 }
+.cs-option:has(.cs-font-preview) { display: flex; align-items: center; }
 
 .cs-option:hover {
   background: var(--cinnabar-soft);

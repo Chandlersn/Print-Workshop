@@ -88,6 +88,7 @@ const CONTRACT = [
   { id: 'I-53', file: 'test/sheets-import.cjs', anchor: '== 8. I-53 导入闸门：体积 / 行 / 列 / 超长格 / 原型污染 ==' },
   { id: 'I-54', file: 'test/data-dir-lock.cjs', anchor: '== 5. 用户可见文案与接线（I-48 / I-54）==' },
   { id: 'I-55', file: 'test/photos.cjs', anchor: '任务历史溢出改归档，不再静默销毁（I-55）' },
+  { id: 'I-56', file: 'test/print-integrity.cjs', anchor: 'I-56 出片期间输入变化、文件冲突、写入中断及取消' },
 ]
 
 console.log('== 1. 文档与契约清单必须一一对应 ==')

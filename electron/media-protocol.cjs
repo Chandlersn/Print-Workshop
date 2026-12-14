@@ -15,6 +15,14 @@ function registerMediaProtocol(targetSession) {
       if (!rel || rel.split('/').includes('..')) {
         return new Response('bad path', { status: 403 })
       }
+      if (rel.startsWith('builtin-fonts/')) {
+        const file = require('./builtin-fonts.cjs').fontPath(rel.slice('builtin-fonts/'.length))
+        const response = await net.fetch(pathToFileURL(file).toString())
+        return new Response(response.body, {
+          status: response.status,
+          headers: { 'Content-Type': 'font/ttf', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'private, max-age=86400' },
+        })
+      }
       // 素材库原件标识 asset_<sha256>：解析成两个原件池（design-assets / ephemeral-assets，
       // I-51）之一的真实文件后再服务，这样模板页底图（存 assetId）与旧 print-bg 路径
       // 都能用同一协议访问。

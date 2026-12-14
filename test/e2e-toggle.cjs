@@ -35,8 +35,8 @@ function seed() {
   fs.writeFileSync(path.join(DATA, 'templates.json'), '[]')
   // 阻止首启种子：目录全新时 seedIfFirstRun 会种入 demo.csv 示例数据，干扰确定性断言。
   // 必须写 seedVersion —— seedIfFirstRun 算 ver = seedVersion || (demoSeeded ? 1 : 0)，
-  // 只写 demoSeeded 会被判成 ver=1 而走「迁移」分支，照样种进「示例名单·扩展」。
-  fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({ demoSeeded: true, seedVersion: 2 }))
+  // 只写 demoSeeded 会被判成 ver=1 而走「迁移」分支，照样种进「示例名单」。
+  fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({ demoSeeded: true, seedVersion: 3 }))
 }
 
 let pass = 0, fail = 0

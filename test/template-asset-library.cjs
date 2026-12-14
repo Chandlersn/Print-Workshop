@@ -9,7 +9,7 @@
  *   5. 列表只来源于 managed（normalizeSource !== 'ephemeral' 过滤）；
  *   6. 存量 print-bg 背景 migrateBackgrounds 迁为 assetId；
  *   7. 底图制作页直接加图（粘贴/拖入/对话框）= ephemeral 临时件：通道层强制 source，
- *      删图层后 exceptDesignId 跳过未保存的当前工程再同步清理；领域层缺省 managed；
+ *      未提交的图层删除仍保护上次保存的工程；领域层缺省 managed；
  *   8. 旧值兼容：磁盘上存量 template/library 读时归一为 ephemeral/managed（无需迁移）。
  *
  * 缩略图不注入（纯 Node），领域层只在有 makeThumbnail 回调时才缩，没有就降级——与本文件无关。
@@ -245,8 +245,8 @@ check('design:importBytes 通道强制 source=ephemeral；领域层缺省 manage
   assert.ok(library.listLibrary({}).items.some(item => item.assetId === pasted.id), '用户明确保存到素材库的图仍会显示')
 })
 
-// 10. 工程文档引用保护 + exceptDesignId（正在编辑未保存的工程，磁盘是旧版，内存态才是权威）
-check('工程引用保护：磁盘引用不删；exceptDesignId 跳过当前工程后同步删；adopt 后保留', () => {
+// 10. An old client cannot bypass the latest committed revision.
+check('工程引用保护：未保存的删除不能破坏上次保存的版本，提交后才可回收', () => {
   // 粘贴图 A：登记进工程文档（图层 + assets），磁盘上「仍被引用」
   const pngP = makePng(8, 8, [88, 8, 188])
   const pasted = designs.importImageBytes({ name: 'paste-a.png', base64: pngP.toString('base64'), source: 'ephemeral' })
@@ -257,9 +257,11 @@ check('工程引用保护：磁盘引用不删；exceptDesignId 跳过当前工�
     layers: [{ id: 'img1', type: 'image', assetId: pasted.id, x: 5, y: 5, w: 20, h: 20 }],
   })
   assert.equal(library.discardIfEphemeral(pasted.id).removed, false, '磁盘工程仍引用 → 不删（不传 exceptDesignId 的保守口径）')
-  // 视图删图层后：撤引用 + exceptDesignId 跳过当前工程 → 同步删
   const res = library.discardIfEphemeral(pasted.id, { exceptDesignId: saved.id })
-  assert.equal(res.removed, true, '当前工程内存态已不引用（视图已撤）→ 同步删')
+  assert.equal(res.removed, false, '当前编辑中的工程仍有磁盘引用')
+  assert.equal(designs.getDesign(saved.id).layers[0].assetId, pasted.id)
+  designs.saveDesign({ ...saved, layers: [], assets: {} })
+  assert.equal(library.discardIfEphemeral(pasted.id).removed, true)
   assert.ok(!existsAny(shaOf(pasted.id)), '原件应被删除')
 
   // 粘贴图 B：先「加入素材库」（adopt 升 managed）再删图层 → 保留
@@ -269,8 +271,6 @@ check('工程引用保护：磁盘引用不删；exceptDesignId 跳过当前工�
   const res2 = library.discardIfEphemeral(adopted.id, { exceptDesignId: saved.id })
   assert.equal(res2.removed, false, '已加入素材库 → 保留')
   assert.ok(fs.existsSync(path.join(assetsDir, `${shaOf(adopted.id)}.png`)), '受管理原件应保留')
-  // 删除临时图后当前保存版本会暂时含有悬空引用；清理工程索引，避免后续
-  // 对其他资源做 fail-closed 引用扫描时把这个刻意构造的损坏夹具带入测试。
   designs.deleteDesign(saved.id)
 })
 
@@ -309,8 +309,11 @@ console.log(`\n通过 ${passed} 项（I-33 模板底图并入素材库）`)
   assert.equal(templates.discardBackground(uploaded.background).removed, false)
   assert.ok(existsAny(hash), 'a saved template reference must retain its background')
   assert.ok(!JSON.parse(fs.readFileSync(libraryIndexPath, 'utf8')).some(row => row.assetId === uploaded.background), '已引用的临时模板底图会从素材库索引中移除')
-  assert.equal(templates.discardBackground(uploaded.background, { exceptTemplateId: template.id }).removed, true)
-  assert.ok(!existsAny(hash), 'removing the background from the active template must reclaim the original')
-  console.log('  ok - deleting the active template background ignores its stale saved reference')
+  assert.equal(templates.discardBackground(uploaded.background, { exceptTemplateId: template.id }).removed, false)
+  assert.ok(existsAny(hash), '未保存的移除不能破坏磁盘模板')
+  templates.saveTemplate({ ...template, background: '' })
+  assert.equal(templates.discardBackground(uploaded.background).removed, true)
+  assert.ok(!existsAny(hash))
+  console.log('  ok - 模板移除底图后，仅在保存后允许清理原件')
 }
 rmDeep(tmp)

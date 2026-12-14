@@ -250,7 +250,9 @@ async function main() {
   ok(await evaluate(`[...document.querySelectorAll('[data-testid="design-preset"] optgroup')].map(g=>g.label).join('|') === '内置模板|常用'`), '「常用模板」下拉分成「内置模板」与「常用」两组')
   await click('[data-testid="design-new"]')
   await waitFor(`Boolean(document.querySelector('[data-testid="design-name"]'))`, '新建工程')
+  ok(await evaluate(`document.querySelector('.project-heading [data-testid="design-name"]')?.value === '未命名底图' && document.querySelector('.project-meta')?.textContent.includes('297 × 210 mm')`), '页头显示工程名称、画布尺寸')
   await fill('[data-testid="design-name"]', '真实界面保存验收')
+  ok(await evaluate(`document.querySelector('.project-state')?.textContent === '未保存'`), '页头改名同步提示未保存')
   await click('[data-testid="design-add-text"]')
   await waitFor(`Boolean(document.querySelector('[data-testid="design-text"]'))`, '文字属性')
   // 双击画布上的文字图层 → 在画布上原位出现编辑框（像改 PPT 的文本框）。
@@ -334,6 +336,8 @@ async function main() {
   ok(await evaluate(`!document.querySelector('.pixel-picking') && ${draftTextColor}==='#0f7a3d'`), 'Escape cancels pixel picking without changing color')
   await evaluate(`(() => {const stage=document.querySelector('[data-testid="design-stage"]'), scroll=document.querySelector('.canvas-scroll').getBoundingClientRect();const el=document.createElement('div');el.id='pixel-sample-fixture';el.style.cssText='position:fixed;width:32px;height:32px;background:#e04b71;z-index:1000;left:'+(scroll.left+30)+'px;top:'+(scroll.top+30)+'px';stage.append(el)})()`)
   await click('[data-testid="text-pixel-pick"]')
+  // Wait for the injected swatch to reach Chromium's compositor before sampling it.
+  await evaluate(`new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))`)
   await realClickPoint(`(() => {const r=document.querySelector('#pixel-sample-fixture').getBoundingClientRect();return {x:Math.round(r.left+16),y:Math.round(r.top+16)}})()`)
   await waitFor(`${draftTextColor}==='#e04b71'`, 'actual captured pixel updates text color')
   ok(await evaluate(`!document.querySelector('.pixel-picking') && Boolean(document.querySelector('[data-testid="text-color-toggle"]'))`), 'Sampling exits pick mode and preserves the selected text layer')
@@ -1084,6 +1088,7 @@ async function main() {
 
   // Round trip through the template UI, followed by actual print rendering of its fixed revision.
   await evaluate(`[...document.querySelectorAll('.nav-item')].find(el=>el.textContent.includes('模板')).click()`)
+  await waitFor(`Boolean(document.querySelector('.tpl-tabs button'))`, '等待模板页挂载')
   await clickText('.tpl-tabs button', '常用')
   await waitFor(`Boolean([...document.querySelectorAll('.tpl-name')].find(el=>el.textContent==='图层single'))`, '模板工程清单')
   await clickText('.tpl-name', '图层single')

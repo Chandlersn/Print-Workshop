@@ -223,6 +223,12 @@ async function main() {
   }
   await ui.loadURL(pathToFileURL(path.join(CODE, 'dist/index.html')).href)
   await waitFor(`document.querySelectorAll('.nav-label').length===5`, 'app tabs')
+  await evaluate(`document.querySelector('[data-testid="header-help"]').click()`)
+  await waitFor(`!!document.querySelector('[data-testid="header-guide"]')`, 'help menu')
+  await evaluate(`document.querySelector('[data-testid="header-guide"]').click()`)
+  await waitFor(`document.querySelector('.gd-body')?.textContent.includes('批量输出')`, 'offline guide')
+  await evaluate(`document.querySelector('[data-testid="guide-close"]').click()`)
+  check(true, 'file:// loads the user guide on demand')
   await evaluate(`document.querySelectorAll('.nav-label')[4].click()`)
   await waitFor(`!!document.querySelector('.history-trigger')`, 'history button')
   check(await evaluate(`!document.querySelector('.history-modal') && !document.querySelector('.job-table')`), 'history list absent from print center document flow by default')
@@ -281,6 +287,17 @@ async function main() {
     await evaluate(`document.querySelector('.toolbar-row-output .toolbar-control .cs-trigger').click()`)
     await waitFor(`!!document.querySelector('.toolbar-row-output .cs-option')`, 'output DPI menu')
     await evaluate(`Array.from(document.querySelectorAll('.toolbar-row-output .cs-option')).find(el=>el.textContent.includes('150')).click()`)
+    const canceledDir = path.join(output, 'ui-canceled')
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [canceledDir] })
+    await evaluate(`document.querySelector('.toolbar-actions button').click()`)
+    await waitFor(`!!document.querySelector('[data-testid="print-cancel"]:enabled')`, 'image cancellation enabled')
+    await evaluate(`document.querySelector('[data-testid="print-cancel"]').click()`)
+    await waitFor(`document.querySelector('.toast')?.textContent.includes('已取消导出，保留')`, 'image cancellation complete')
+    const interruptedUi = print.listJobs()[0]
+    check(interruptedUi.status === 'canceled' && interruptedUi.completedCount > 0 && interruptedUi.completedCount < 20 &&
+      interruptedUi.completedCount === fs.readdirSync(canceledDir).length &&
+      dataset.getDataset(ds.id).printCount === countBeforeUi, 'cancel keeps completed files and leaves full print status unchanged')
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path.join(output, 'ui-full')] })
     await evaluate(`document.querySelector('.toolbar-actions button').click()`)
     await waitFor(`document.querySelector('.toast')?.textContent.includes('已导出 20 张 PNG')`, 'PNG button exports all rows')
     await waitFor(`document.querySelector('[data-testid="print-dataset-stats"]')?.textContent.includes('已打印/导出')`, 'live dataset statistics refreshed')

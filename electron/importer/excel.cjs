@@ -24,14 +24,7 @@ const XLSX = require('xlsx')
  *
  * 上限可注入（`limits` 参数）是为了**能测**：测试不必真造一个 64 MB 的文件。
  */
-const LIMITS = {
-  bytes: 64 * 1024 * 1024,
-  sheets: 64,
-  rows: 200000,
-  cols: 1024,
-  cells: 2000000,
-  cellChars: 30000,
-}
+const { LIMITS, assertDimensions } = require('./limits.cjs')
 
 /** 体积闸门：stat 读不到就交给 XLSX.readFile 报它自己的错（不在这里假装文件不存在） */
 function assertFileSize(filePath, limits = LIMITS) {
@@ -86,28 +79,41 @@ function readWorkbookGrids(filePath) {
   assertFileSize(filePath)
   const before = prototypeSnapshot()
   // sheetRows 让解析器在超行时提前收手，不把整张巨表读进内存
-  const wb = XLSX.readFile(filePath, { dense: false, sheetRows: LIMITS.rows + 1 })
-  assertNoPrototypePollution(before)
+  let wb
+  try {
+    wb = XLSX.readFile(filePath, { dense: false, sheetRows: LIMITS.rows + 1 })
+  } finally {
+    assertNoPrototypePollution(before)
+  }
   if (!wb.SheetNames.length) {
     throw new Error('Excel 文件不含任何工作表')
   }
   if (wb.SheetNames.length > LIMITS.sheets) {
     throw new Error(`工作簿含 ${wb.SheetNames.length} 张工作表，超过 ${LIMITS.sheets} 张上限，请先拆分。`)
   }
-  const grids = {}
+  const grids = Object.create(null)
   let cells = 0
   for (const name of wb.SheetNames) {
-    const grid = XLSX.utils.sheet_to_json(wb.Sheets[name], {
+    const sheet = wb.Sheets[name]
+    // defval 会把空格也展开成字符串。先检查原始范围，避免截断行或先分配巨型数组。
+    const ref = sheet['!fullref'] || sheet['!ref']
+    if (ref) {
+      const { s, e } = XLSX.utils.decode_range(ref)
+      assertDimensions(`工作表「${name}」`, e.r - s.r + 1, e.c - s.c + 1, cells)
+    }
+    const grid = XLSX.utils.sheet_to_json(sheet, {
       header: 1,
       raw: false, // 取显示值（日期等格式化文本，适合打印场景）
       defval: '',
     })
-    const normalized = grid.map((r) => r.map((c) => (c === null || c === undefined ? '' : String(c))))
-    cells += assertGridLimits(name, normalized)
+    cells += assertGridLimits(name, grid)
     if (cells > LIMITS.cells) {
       throw new Error(`工作簿合计超过 ${LIMITS.cells} 个单元格上限，请先在表格软件里拆分。`)
     }
-    grids[name] = normalized
+    for (const row of grid) {
+      for (let i = 0; i < row.length; i++) row[i] = String(row[i] ?? '')
+    }
+    grids[name] = grid
   }
   return { wb, grids }
 }

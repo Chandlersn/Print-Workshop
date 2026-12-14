@@ -406,7 +406,7 @@ async function warmBatchBakes(templateId, outputDpi) {
  * `encodeDerivatives` 缺省 true（出片）。预览传 false：只规划、不生成派生件，
  * 整批预估为其他页读取尺寸元数据，不读取所有照片字节，也不为预览生成派生件。
  */
-function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outputDpi, encodeDerivatives, requirePrintableFields, forImages = false } = {}) {
+function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outputDpi, encodeDerivatives, requirePrintableFields, forImages = false, forBatches = false, previewOnly = false } = {}) {
   const ds = dataset.getDataset(String(datasetId))
   const tpl = templates.getTemplate(String(templateId))
   if (requirePrintableFields) templates.assertPrintableFields(tpl, ds)
@@ -438,7 +438,8 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
   // 不解码或哈希所有照片；出片时仍逐张验证原件。缺失信息时不显示不完整的体积数字。
   let output = preparedDesign.output
   const fullIndexes = fullScope.rowIndexes || fullScope.rows.map((_, index) => index)
-  let outputEstimateIncomplete = require('./record-designs.cjs').hasForRows(ds.id, tpl.id, fullIndexes.map(index => ds.recordIds[index]))
+  let outputEstimateIncomplete = shownPage === null ? variants.size > 0
+    : require('./record-designs.cjs').hasForRows(ds.id, tpl.id, fullIndexes.map(index => ds.recordIds[index]))
   if (shownPage !== null && doc && !outputEstimateIncomplete) {
     const allPhotos = require('./photo-library.cjs').prepareRows(ds.id, photoColumns, fullScope.rows, fullScope.rowIndexes,
       { estimateOnly: true, knownGeometry: photos.geometry, templateId: tpl.id })
@@ -447,7 +448,7 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
   }
   // 归档快照显式按「原图 + 不烘焙」再准备一次，不复用出片用的那份。
   // 出片档位本来就是「原图」、且没有烘焙件时两者等价，直接复用，不白做一遍。
-  const canReuseForArchive = !variants.size && preparedDesign.output?.dpi == null && !(preparedDesign.bake?.baked > 0)
+  const canReuseForArchive = previewOnly || (!variants.size && preparedDesign.output?.dpi == null && !(preparedDesign.bake?.baked > 0))
   const archiveDesign = canReuseForArchive
     ? preparedDesign
     : prepareRecordDesigns(tpl, ds, renderedIndexes, list, photos, variants, renderEngine.prepareTemplateDesign(tpl, photos, { outputDpi:null, encodeDerivatives:false, bake:false }), { outputDpi:null, encodeDerivatives:false, bake:false })
@@ -455,7 +456,8 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
   // 成品口径与渲染一致——多联是单格、对折是半页、单页是整张纸。
   const itemW = layout.enabled ? layout.itemW : spec.w
   const itemH = layout.enabled ? layout.itemH : spec.h
-  const bgDpi = (!tpl.backgroundDesign && tpl.bgSize && tpl.bgSize.width > 0 && tpl.bgSize.height > 0 && itemW > 0 && itemH > 0)
+  // SVG 的 viewBox 是矢量画板坐标，没有固定的栅格分辨率。
+  const bgDpi = (!tpl.backgroundDesign && !tpl.background?.endsWith('.svg') && tpl.bgSize && tpl.bgSize.width > 0 && tpl.bgSize.height > 0 && itemW > 0 && itemH > 0)
     ? {
       // 与模板页一致：取宽、高两轴中较低的有效 dpi，避免拉伸时误报清晰。
       dpi: Math.min(tpl.bgSize.width / (itemW / 25.4), tpl.bgSize.height / (itemH / 25.4)),
@@ -466,7 +468,11 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
     : null
   // A grid image is one record in its first cell. Keep the original row object
   // for photo bindings and use only that record's own styles for individual designs.
-  const baseRenderer = forImages && renderEngine.prepareHtmlRenderer(tpl, { withToolbar: false, preparedDesign: baseDesign })
+  const baseRenderer = (forImages || forBatches) && renderEngine.prepareHtmlRenderer(tpl, { withToolbar: false, preparedDesign })
+  // 基于同一份已校验的行对象分页，保留照片绑定。每批只生成该批的正文，归档只做一次。
+  function renderBatch({ start, end }) {
+    return baseRenderer(list.slice(start, end)).html
+  }
   function renderImageRow(i) {
     const row = list[i], index = renderedIndexes[i]
     let renderer = baseRenderer
@@ -477,9 +483,12 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
     return renderer([row])
   }
   return {
-    ...(forImages ? { renderImageRow } : { html: renderEngine.buildHtml(tpl, list, { withToolbar: false, preparedDesign }) }),
+    ...(forImages ? { renderImageRow } : forBatches ? { renderBatch }
+      : { html: renderEngine.buildHtml(tpl, list, { withToolbar: false, preparedDesign }) }),
     // 归档快照用 archiveDesign（原件），与出片用的 preparedDesign 分开——见函数头注释
-    snapshotHtml: renderEngine.buildHtml(tpl, list, { withToolbar: true, preparedDesign: archiveDesign }),
+    ...(!previewOnly && {
+      snapshotHtml: renderEngine.buildHtml(tpl, list, { withToolbar: true, preparedDesign: archiveDesign }),
+    }),
     recordCount: shownPage === null ? list.length : fullCount,
     photoAssets: photos.assets,
     pageCount: shownPage === null ? pageCount : fullPages,
@@ -524,15 +533,15 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
  * - 结尾的点与空格——被系统悄悄截掉，用户以为存成了 A.pdf 其实是 A
  * 所以这两类也要处理，不然「导出成功」和「文件在哪」对不上。
  */
-const WIN_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
+const WIN_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?= *\.|$)/i
 
 function sanitizeFilename(name) {
   const s = String(name ?? '')
-    .replace(/[\\/:*?"<>|\r\n\t]+/g, '_')   // 路径非法字符与控制字符
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_')   // 路径非法字符与控制字符
     .replace(/[. ]+$/, '')// 结尾的点/空格会被系统截断
     .trim()
-  const base = (s || '未命名').slice(0, 80).replace(/[. ]+$/, '')
-  return WIN_RESERVED.test(base) ? `_${base}` : base
+  const safe = WIN_RESERVED.test(s) ? `_${s}` : s
+  return safe.slice(0, 80).replace(/[\ud800-\udbff]$/, '').replace(/[. ]+$/, '') || '未命名'
 }
 
 function archiveDirectoryForJob(job) {
@@ -578,14 +587,7 @@ function createJob({ templateId, templateName, datasetId, datasetName, mode, rec
   // 取消态（点了打印又取消）不落盘快照：无意义且占空间，仅留历史痕迹（状态标「取消」）。
   // 仅 ok / failed 这类「真正出片过」的历史才产出可回看的归档快照。
   const isCanceled = status === 'canceled'
-  let snapshotRel = null
-  if (!isCanceled) {
-    const jobDir = path.join(ARCHIVE_ROOT, month, jobId)
-    fs.mkdirSync(jobDir, { recursive: true })
-    snapshotRel = `archive/${month}/${jobId}/snapshot.html`
-    const snapshot = require('./photo-output.cjs').archivePhotos(jobDir, snapshotHtml || '', photoAssets)
-    fs.writeFileSync(path.join(DATA_DIR, snapshotRel), snapshot, 'utf-8')
-  }
+  const snapshotRel = isCanceled ? null : `archive/${month}/${jobId}/snapshot.html`
 
   const isPartial = Boolean(partial)
   const job = {
@@ -618,7 +620,24 @@ function createJob({ templateId, templateName, datasetId, datasetName, mode, rec
   // 达到留存上限时，在新索引与恢复备份同步后清理已淘汰任务的归档目录。
   const next = [job, ...prev].slice(0, 200)
   const evicted = [job, ...prev].slice(200)
-  saveJson(JOBS_STORE, next)
+  // 先读通索引，再独占创建本次目录。写照片、快照或索引失败时只回收本次创建的文件。
+  const jobDir = archiveDirectoryForJob(job)
+  let owned = false
+  try {
+    if (jobDir) {
+      fs.mkdirSync(path.dirname(jobDir), { recursive: true })
+      fs.mkdirSync(jobDir)
+      owned = true
+      const snapshot = require('./photo-output.cjs').archivePhotos(jobDir, snapshotHtml || '', photoAssets)
+      fs.writeFileSync(path.join(jobDir, 'snapshot.html'), snapshot, { flag: 'wx' })
+    }
+    saveJson(JOBS_STORE, next)
+  } catch (err) {
+    if (owned) {
+      try { removeArchiveDirectory(job) } catch (cleanupError) { console.warn('[print] 未完成的归档清理失败', cleanupError) }
+    }
+    throw err
+  }
   const retentionCleanup = { evicted: evicted.length, removedArchives: 0, retainedArchives: 0, backupUpdated: null }
   if (evicted.length) {
     try {
@@ -656,8 +675,10 @@ function resolveSnapshot(jobId) {
   const job = listJobs().find((j) => j.id === String(jobId))
   if (!job) throw new Error(`打印记录已不存在（可能已被删除）`)
   if (!job.snapshot) throw new Error('该记录没有归档快照（取消的打印不落盘）')
-  const abs = resolveInsideDataDir(job.snapshot)
-  if (!fs.existsSync(abs)) throw new Error(`归档快照文件已丢失（可能被手动清理），无法查看`)
+  const abs = path.join(archiveDirectoryForJob(job), 'snapshot.html')
+  const stat = fs.lstatSync(abs, { throwIfNoEntry: false })
+  if (!stat) throw new Error('归档快照文件已丢失（可能被手动清理），无法查看')
+  if (!stat.isFile()) throw new Error('归档快照文件异常，无法查看')
   return abs
 }
 
@@ -678,22 +699,7 @@ function deleteJob(jobId) {
   for (const job of matched) {
     // 取消态没有归档快照（snapshot 为 null），仅删元数据即可
     if (!job.snapshot) continue
-    const parts = typeof job.snapshot === 'string' ? job.snapshot.split('/') : []
-    if (!/^job_[a-zA-Z0-9_-]+$/.test(String(job.id))
-      || parts.length !== 4 || parts[0] !== 'archive'
-      || !/^\d{4}-(0[1-9]|1[0-2])$/.test(parts[1])
-      || parts[2] !== job.id || parts[3] !== 'snapshot.html') {
-      throw new Error('归档路径异常，未删除记录；请检查该任务的快照路径')
-    }
-    const jobDir = resolveInsideDataDir(parts.slice(0, 3).join('/'))
-    // 中间目录的链接/junction 也不能绕过守卫到数据目录外或其他任务。
-    for (let i = 1; i <= 3; i++) {
-      const dir = resolveInsideDataDir(parts.slice(0, i).join('/'))
-      let stat
-      try { stat = fs.lstatSync(dir) } catch (err) { if (err.code === 'ENOENT') continue; throw err }
-      if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('归档目录异常，未删除记录')
-    }
-    dirs.add(jobDir)
+    dirs.add(archiveDirectoryForJob(job))
   }
   for (const jobDir of dirs) {
     try {

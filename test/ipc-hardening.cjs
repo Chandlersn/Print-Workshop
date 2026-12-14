@@ -401,12 +401,9 @@ console.log('== 6. 0 份出片不得计「已打」 ==')
 
 console.log('== 7. 种子幂等 + 文案口径 ==')
 {
-  const seed = src('electron/seed-demo.cjs')
-  ok(/listDatasets\(\)\.find\(\(d\) => d\.name === dsName\)/.test(seed),
-    '示例数据集按名字去重（迁移中途崩溃重启不留同名副本）')
-  ok(/templateNames\(\)/.test(seed), '模板去重仍在')
-
-  ok(/7 套示例模板/.test(src('src/App.vue')), '首启文案改为 7 套（实际种子是 7 套）')
+  const catalog = require('../electron/builtin-templates.cjs')
+  ok(catalog.length === 5 && new Set(catalog.map(t => t.id)).size === 5, '五款新版内置模板的固定标识唯一')
+  ok(src('src/App.vue').includes(catalog.length + ' 套内置模板'), '首启文案和当前模板数量一致')
   ok(/docs\/使用说明\.md\?raw/.test(src('src/components/GuideDialog.vue')), '引导弹窗直接使用同一份说明文档')
   ok(!/4 套示例模板|4 套模板/.test(src('src/App.vue') + src('src/components/GuideDialog.vue')),
     '不再有「4 套」残留')
@@ -433,14 +430,9 @@ console.log('== 7. 种子幂等 + 文案口径 ==')
 
 console.log('== 7b. 种子迁移：临时文件删不掉也必须走完（可重试自愈） ==')
 {
-  // 回归：importDemoDataset 里「建数据集 → 删临时CSV → 激活列」的顺序，
-  // 只要删CSV抛错，激活列就被跳过，数据集以「列全关」的半途状态落库；
-  // 重试时按名字去重提前返回 → 建模板永远校验失败 → 迁移再也走不完。
-  // 触发条件真实存在：杀软锁文件、只读盘、权限、宿主删除守卫。
+  // 旧版首启已完成，迁移不再依赖可写的系统临时目录。
   const seed = require('../electron/seed-demo.cjs')
-  const seedDir = path.join(TMP, 'seed-src')
-  fs.mkdirSync(seedDir, { recursive: true })
-  // ver=1（旧版已种子）→ 走迁移分支，不依赖 print-bg 资源
+  const seedDir = path.join(__dirname, '..', 'build', 'seed')
   fs.writeFileSync(path.join(TMP, 'settings.json'), JSON.stringify({ theme: 'dark', demoSeeded: true, onboarded: true }))
 
   const tplBefore = templates.listTemplates().length
@@ -451,12 +443,12 @@ console.log('== 7b. 种子迁移：临时文件删不掉也必须走完（可重
   try { r1 = seed.seedIfFirstRun(seedDir) } finally { fs.unlinkSync = origUnlink }
 
   ok(r1.seeded === true && r1.migrated === true, '删不掉临时文件时迁移仍走完', r1)
-  const ext = dataset.listDatasets().find((d) => d.name === '示例名单·扩展')
-  ok(!!ext, '扩展示例名单已导入')
+  const ext = dataset.listDatasets().find((d) => d.name === '示例名单')
+  ok(!!ext, '示例名单已导入')
   ok(ext && dataset.fieldCatalog(ext.id).filter((c) => c.printOn).length >= 6,
     '模板用到的列已激活（没有停在半途）')
-  ok(templates.listTemplates().length > tplBefore, '会务证卡模板已补种')
-  ok(JSON.parse(fs.readFileSync(path.join(TMP, 'settings.json'), 'utf-8')).seedVersion === 2,
+  ok(templates.listTemplates().length === tplBefore + 5, '五款新版模板一次安装完成')
+  ok(JSON.parse(fs.readFileSync(path.join(TMP, 'settings.json'), 'utf-8')).seedVersion === seed.SEED_VERSION,
     'seedVersion 已写（不会每次启动重试）')
   ok(seed.seedIfFirstRun(seedDir).reason === 'already', '再次启动直接 already（幂等）')
   ok(fs.readdirSync(seedDir).filter((f) => f.endsWith('.csv')).length === 0,
@@ -464,12 +456,13 @@ console.log('== 7b. 种子迁移：临时文件删不掉也必须走完（可重
 
   // 半途状态自愈：数据集在、列却全关时，去重命中也要补激活
   const list = JSON.parse(fs.readFileSync(path.join(TMP, 'datasets.json'), 'utf-8'))
-  const target = list.find((d) => d.name === '示例名单·扩展')
+  const target = list.find((d) => d.name === '示例名单')
   target.columns.forEach((c) => { delete c.printOn })
   fs.writeFileSync(path.join(TMP, 'datasets.json'), JSON.stringify(list), 'utf-8')
   fs.writeFileSync(path.join(TMP, 'settings.json'), JSON.stringify({ theme: 'dark', demoSeeded: true, onboarded: true }))
-  seed.seedIfFirstRun(seedDir)
-  const healed = dataset.listDatasets().find((d) => d.name === '示例名单·扩展')
+  const retried = seed.seedIfFirstRun(seedDir)
+  ok(retried.datasetId === ext.id && templates.listTemplates().length === tplBefore + 5, '迁移重试不重复创建模板与示例名单')
+  const healed = dataset.listDatasets().find((d) => d.name === '示例名单')
   ok(dataset.fieldCatalog(healed.id).filter((c) => c.printOn).length >= 6,
     '列全关的半途状态能被重试自愈（去重命中时补激活）')
 }
@@ -545,7 +538,7 @@ console.log('== 8c. 「关于」不再挂使用说明入口（顶栏「帮助」
   // 删干净 ≠ 把功能删了：入口与弹窗必须都还在，否则是误删
   ok(/showGuide = true/.test(app), '顶栏「帮助」里的使用说明入口还在')
   ok(/<GuideDialog v-if="showGuide"/.test(app), '使用说明弹窗还在挂载')
-  ok(/import GuideDialog from '\.\/components\/GuideDialog\.vue'/.test(app), 'GuideDialog 组件仍被引用')
+  ok(/const GuideDialog = lazyView\(\(\) => import\('\.\/components\/GuideDialog\.vue'\)\)/.test(app), '使用说明按需加载，仍引用 GuideDialog 组件')
   // 说明文档本身不许被顺手删掉
   ok(fs.existsSync(path.join(__dirname, '..', 'src', 'components', 'GuideDialog.vue')), 'GuideDialog.vue 还在')
   ok(fs.existsSync(path.join(__dirname, '..', 'docs', '使用说明.md')), 'docs/使用说明.md 还在')

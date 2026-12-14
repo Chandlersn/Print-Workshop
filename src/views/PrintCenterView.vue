@@ -101,16 +101,19 @@ const cancelRequested = ref(false)
 const cancelable = computed(() => {
   const progress = taskProgress.value
   const lastSubmission = progress?.phase.startsWith('submit-') && progress.index === progress.batches
-  return activeJobKey.value && !activeJobKey.value.startsWith('images-') && !cancelRequested.value &&
-    !lastSubmission && !['single', 'merge', 'publish', 'finished'].includes(progress?.phase)
+  if (!activeJobKey.value || !progress || cancelRequested.value) return false
+  if (progress.phase.startsWith('image-')) return progress.index + 1 < progress.total
+  return !lastSubmission && !['single', 'merge', 'publish', 'finished'].includes(progress.phase)
 })
 const progressText = computed(() => {
   const p = taskProgress.value
-  if (cancelRequested.value) return '正在取消，等待当前批次结束；已提交的打印内容无法撤回。'
+  if (cancelRequested.value) return activeJobKey.value.startsWith('images-')
+    ? '正在取消，当前图片完成后停止，已保存的图片会保留。'
+    : '正在取消，等待当前批次结束。已提交的打印内容无法撤回。'
   if (!p) return '正在准备出片…'
   if (p.phase === 'merge') return '正在合并 PDF…'
   if (p.phase === 'publish') return 'PDF 已生成，正在保存归档…'
-  if (p.phase === 'image-done') return `已导出 ${p.index} / ${p.total} 张图片`
+  if (p.phase === 'image-start' || p.phase === 'image-done') return `已导出 ${p.index} / ${p.total} 张图片`
   if (p.phase === 'single') return '正在输出当前批次…'
   if (p.phase === 'batch-start') return `正在导出第 ${p.index} / ${p.batches} 批`
   if (p.phase === 'batch-done') return `已完成 ${p.index} / ${p.batches} 批`
@@ -125,8 +128,11 @@ onBeforeUnmount(offPrintProgress)
 async function cancelOutput() {
   if (!cancelable.value) return
   try {
-    const r = await window.printpress.printCancel(activeJobKey.value)
+    const key = activeJobKey.value
+    const r = await window.printpress.printCancel(key)
+    if (key !== activeJobKey.value) return
     if (r.ok) cancelRequested.value = true
+    else say(r.reason || '任务即将完成，无法取消')
   } catch (err) { say(`取消失败：${toUserMessage(err)}`) }
 }
 const toast = ref('')
@@ -250,11 +256,11 @@ const pageRecordIndexes = computed(() => {
   return rows.slice(previewPage.value * perPage, (previewPage.value + 1) * perPage)
 })
 watch(pageRecordIndexes, indexes => { if (dsDetail.value && !indexes.includes(recordDesignRow.value)) recordDesignRow.value = indexes[0] ?? null })
-watch([recordDesignRow, selDs, selTpl, dsDetail], async () => {
+watch([recordDesignRow, selDs, selTpl, dsDetail, scopeNeedsReview], async () => {
   const seq = ++recordDesignSeq
   recordDesignInfo.value = null
   const rowId = dsDetail.value?.recordIds?.[recordDesignRow.value]
-  if (!rowId || !selDs.value || !selTpl.value) return
+  if (scopeNeedsReview.value || dsDetail.value?.id !== selDs.value || !rowId || !selDs.value || !selTpl.value) return
   try { const info = await window.printpress.getRecordDesign({ datasetId:selDs.value, templateId:selTpl.value, rowId }); if (seq === recordDesignSeq) recordDesignInfo.value = info } catch { /* template or preview will explain unavailable input */ }
 })
 async function editRecordDesign() {
@@ -475,7 +481,7 @@ async function rebuildPreview() {
   // 同文件 matchDataset 的 mismatchSeq 是同一范式。
   previewLoading.value = true
   try {
-    const built = await window.printpress.printGenerate({ ...buildPayload(), previewPage: previewPage.value })
+    const built = await window.printpress.printGenerate({ ...buildPayload(), previewPage: previewPage.value, previewOnly: true })
     if (seq !== previewSeq) return
     previewHtml.value = built.html
     previewInfo.value = built
@@ -937,13 +943,15 @@ async function exportIndividualImages() {
       preflightFingerprint: photo.fingerprint, jobKey,
     })
     outputRecordWarning.value = r.recordWarning || ''
-    if (r.canceled) say('已取消选择保存文件夹')
+    if (r.canceled && r.directory) say(`已取消导出，保留 ${r.count} / ${r.scope.selected} 张图片，保存到：${r.directory}`, true)
+    else if (r.canceled) say('已取消选择保存文件夹')
     else say(`已导出 ${r.count} 张 ${r.format === 'jpeg' ? 'JPG' : String(r.format || 'png').toUpperCase()} 图片（${r.dpi} dpi），保存到：${r.directory}`, true)
   } catch (err) {
     say(`图片导出失败：${toUserMessage(err)}`, true)
   } finally {
     activeJobKey.value = ''
     taskProgress.value = null
+    cancelRequested.value = false
     busy.value = false
   }
   try {
@@ -1151,7 +1159,8 @@ async function confirmDelete() {
 }
 
 async function reprint(job) {
-  if (busy.value) return
+  if (busy.value || photoEditBusy.value) return
+  if (photoEditDirty.value) { say('请先保存或撤销当前照片调整'); return }
   if (!templates.value.some((t) => t.id === job.templateId)) {
     say('原模板已删除，无法重打')
     return
@@ -1166,25 +1175,22 @@ async function reprint(job) {
     say('原模板已换绑到其他名单，无法安全补打这条历史记录')
     return
   }
-  let rows = null
-  if (job.partial) {
-    try {
-      const current = await window.printpress.getDataset(datasetId)
-      const resolved = resolveReprintScope(job, current.recordIds)
-      if (resolved.reason) { say(resolved.reason); return }
-      rows = resolved.rows
-    } catch (err) {
-      say(`读取原名单失败：${toUserMessage(err)}`)
-      return
-    }
-  }
   historyOpen.value = false
   selTpl.value = job.templateId
   selDs.value = datasetId
   await nextTick()
   await loadDetail()
-  // 部分历史按稳定 ID 解析；旧记录缺少 ID 或名单有人被删除时已在上面拦下。
-  setScope(rows)
+  if (selTpl.value !== job.templateId || selDs.value !== datasetId) return
+  if (dsDetail.value?.id !== datasetId) { say('无法读取原名单，请重新选择'); return }
+  // Resolve against the exact same record IDs that setScope will capture.
+  const resolved = resolveReprintScope(job, dsDetail.value.recordIds)
+  if (resolved.reason) {
+    setScope(null)
+    scopeNeedsReview.value = true
+    say(resolved.reason)
+    return
+  }
+  setScope(resolved.rows)
   if (job.mode === 'images') {
     if (job.imageNameFields?.length === 2) {
       imageNameField1.value = job.imageNameFields[0]
@@ -1388,7 +1394,7 @@ onDeactivated(() => {
     <div v-else class="preview-wrap">
       <div v-if="activeJobKey" class="output-progress" role="status" data-testid="print-progress">
         <span>{{ progressText }}</span>
-        <button v-if="!activeJobKey.startsWith('images-')" class="btn" :disabled="!cancelable" data-testid="print-cancel" @click="cancelOutput">{{ cancelRequested ? '正在取消…' : '取消出片' }}</button>
+        <button class="btn" :disabled="!cancelable" data-testid="print-cancel" @click="cancelOutput">{{ cancelRequested ? '正在取消…' : '取消出片' }}</button>
       </div>
       <div class="preview-bar">
         <span v-if="previewInfo" class="preview-meta">
@@ -1488,8 +1494,8 @@ onDeactivated(() => {
                   {{ j.mode === 'images' ? `导出 ${j.imageFormat === 'jpeg' ? 'JPG' : String(j.imageFormat || 'png').toUpperCase()}` : (modeLabel[j.mode] || j.mode) }}
                   <span v-if="j.partial" class="partial-tag" :title="`仅出片 ${j.recordCount} 行，数据集共 ${j.totalRows} 行；不影响「已打」状态`">部分 {{ j.recordCount }}/{{ j.totalRows }}</span>
                 </td>
-                <td :title="j.mode === 'images' && j.status === 'failed' ? `已保存 ${j.completedCount || 0} 张，计划 ${j.recordCount} 张` : ''">
-                  <template v-if="j.mode === 'images' && j.status === 'failed'">{{ j.completedCount || 0 }}/{{ j.recordCount }}</template>
+                <td :title="j.mode === 'images' && j.status !== 'ok' ? `已保存 ${j.completedCount || 0} 张，计划 ${j.recordCount} 张` : ''">
+                  <template v-if="j.mode === 'images' && j.status !== 'ok'">{{ j.completedCount || 0 }}/{{ j.recordCount }}</template>
                   <template v-else>{{ j.recordCount }}</template>
                 </td>
                 <td><span class="det-flag" :class="'st-' + j.status">{{ statusLabel[j.status] || j.status }}</span></td>

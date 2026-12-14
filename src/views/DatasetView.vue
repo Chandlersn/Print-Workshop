@@ -719,7 +719,9 @@ function onViewportChange(e) {
 }
 
 onMounted(() => {
-  refreshList()
+  // The immediate navigation watcher loads the requested dataset itself.
+  // A second load here would invalidate its request before beginEdit().
+  if (!cellNav.req) refreshList().catch(err => { errorMsg.value = extractError(err) })
   // 落盘偏好的读取已在 setup 阶段发起（见 prefsReady），这里不再重复读
   unbindImportProgress = window.printpress.onImportProgress((p) => {
     importProgress.value = p
@@ -748,12 +750,19 @@ watch(() => cellNav.req, async (req) => {
     // 隐藏状态来自落盘，必须先读到再判断「目标列是不是被藏了」——
     // 读盘是 setup 阶段发起的，这里等它落地（详见 prefsReady）
     await prefsReady
+    if (cellNav.req !== req) return
     printStatus.value = 'all'
     dsSearch.value = ''
-    if (activeId.value !== req.datasetId || !detail.value) {
+    if (!datasets.value.length) {
+      await refreshList(req.datasetId)
+    } else if (activeId.value !== req.datasetId || !detail.value) {
       await selectDataset(req.datasetId)
     }
-    if (!detail.value) return
+    if (cellNav.req !== req || !detail.value) return
+    if (detail.value.id !== req.datasetId) {
+      errorMsg.value = '目标名单已变化，请重新校验'
+      return
+    }
     if (!detail.value.columns.some((c) => c.key === req.key) || !detail.value.rows[req.rowIndex]) {
       errorMsg.value = '该单元格不存在（数据可能已变动），请重新校验'
       return
@@ -765,6 +774,7 @@ watch(() => cellNav.req, async (req) => {
     }
     page.value = Math.floor(req.rowIndex / PAGE_SIZE)
     await nextTick()
+    if (cellNav.req !== req || detail.value?.id !== req.datasetId) return
     const el = document.querySelector(`[data-ri="${req.rowIndex}"][data-ck="${CSS.escape(req.key)}"]`)
     if (el) el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' })
     beginEdit(req.rowIndex, req.key, detail.value.rows[req.rowIndex][req.key])

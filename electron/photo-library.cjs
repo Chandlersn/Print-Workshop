@@ -583,22 +583,10 @@ function deletePhotos({ datasetId, column, names, all = false, protectedIds = []
   let reclaimed = 0, cleanupWarning = ''
   try {
     library.releasePhotoEntries(removedIds)
-    const refs = library.referencedAssetIds({ protectedIds }), storage = require('./asset-storage.cjs'), root = storage.poolDir(storage.PHOTO_POOL)
-    if (fs.existsSync(root)) {
-      const rootStat = fs.lstatSync(root), realBase = fs.realpathSync(process.env.PRINTPRESS_DATA_DIR), realRoot = fs.realpathSync(root)
-      const rel = path.relative(realBase, realRoot)
-      if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || !rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('照片目录不安全，已保留文件')
-      for (const id of candidates) {
-        if (!/^asset_[a-f0-9]{64}$/.test(id) || refs.has(id)) continue
-        let changed = false
-        for (const ext of ['png', 'jpg', 'jpeg', 'json']) {
-          const target = storage.resolveAssetPath(`photo-assets/${id.slice(6)}.${ext}`)
-          try { const stat = fs.lstatSync(target); if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('照片文件类型无效'); fs.unlinkSync(target); changed = true }
-          catch (error) { if (error.code !== 'ENOENT') throw error }
-        }
-        if (changed) reclaimed++
-      }
-    }
+    const hashes = [...candidates].filter(id => /^asset_[a-f0-9]{64}$/.test(id)).map(id => id.slice(6))
+    const result = library.purgeOrphanOriginals(hashes, { protectedIds, onlyPool: 'photo-assets' })
+    reclaimed = result.removed
+    if (result.failed.length) cleanupWarning = `${result.failed.length} 个文件未能完整清理，请在素材整理中检查`
   } catch (error) { cleanupWarning = error.message }
   return { removed: removed.length, affectedRows: rowIds.length, reclaimed, cleanupWarning }
 }
@@ -838,4 +826,4 @@ function prepareRows(datasetId, columns, records, rowIndexes = null, { estimateO
   return { byRecord, assets: [...assets], geometry, overrides, unresolved }
 }
 
-module.exports = { importFolder, previewImport, cancelImport, deletePhotos, migrateLegacyPhotoAssets, report, preflightRows, exportIssues, scanFolder, prepareRows, recoverPendingImports, listTasks, saveTask, TASK_HISTORY, TASK_HISTORY_ARCHIVE, TASK_HISTORY_LIMIT, TASK_HISTORY_ARCHIVE_LIMIT, LIMITS }
+module.exports = { isImporting: () => importing, importFolder, previewImport, cancelImport, deletePhotos, migrateLegacyPhotoAssets, report, preflightRows, exportIssues, scanFolder, prepareRows, recoverPendingImports, listTasks, saveTask, TASK_HISTORY, TASK_HISTORY_ARCHIVE, TASK_HISTORY_LIMIT, TASK_HISTORY_ARCHIVE_LIMIT, LIMITS }

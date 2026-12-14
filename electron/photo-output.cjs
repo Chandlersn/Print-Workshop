@@ -12,7 +12,8 @@ function photoUrl(assetId) {
 function archivePhotos(jobDir, html, assetIds = []) {
   if (typeof html !== 'string' || !Array.isArray(assetIds) || assetIds.length > 5000) throw new Error('照片归档参数无效')
   const urls = new Map([...new Set(assetIds)].map(id => [photoUrl(id), id]))
-  for (const hit of html.matchAll(/pp:\/\/media\/asset_[a-f0-9]{64}/g)) {
+  const mediaPattern = /pp:\/\/media\/asset_[a-f0-9]{64}/g
+  for (const hit of html.matchAll(mediaPattern)) {
     if (!urls.has(hit[0])) throw new Error('照片快照的资源清单不完整')
   }
   if (!urls.size) return html
@@ -26,9 +27,10 @@ function archivePhotos(jobDir, html, assetIds = []) {
       const target = path.join(dir, name)
       fs.writeFileSync(target, buffer, { flag: 'wx' })
       written.push(target)
-      html = html.split(url).join(`photos/${name}`)
+      urls.set(url, `photos/${name}`)
     }
-    return html
+    // 每份快照只扫描替换一次，避免为每张照片重新复制整个 HTML。
+    return html.replace(mediaPattern, url => urls.get(url))
   } catch (err) {
     for (const file of written) { try { fs.unlinkSync(file) } catch { /* preserve failed cleanup for inspection */ } }
     try { fs.rmdirSync(dir) } catch { /* only an empty directory may be removed */ }

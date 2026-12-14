@@ -19,10 +19,10 @@ const reportedMissing = new Set()
  */
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { toUserMessage } from '../../electron/user-error.cjs'
+import { draftAssetIds } from '../lib/asset-drafts.js'
 import { formatBytes } from '../lib/format-bytes.cjs'
 
 const emit = defineEmits(['insert', 'error'])
-const props = defineProps({ draftAssetIds: { type: Array, default: () => [] } })
 
 const pp = window.printpress
 const mediaUrl = (relative) =>
@@ -62,7 +62,8 @@ async function toggleAudit() {
 async function restartAudit() { try { Object.assign(auditPages, { groupsPage: 1, assetsPage: 1, issuesPage: 1 }); await pp.assetAuditStart(); await refreshAudit() } catch (err) { error.value = toUserMessage(err) } }
 async function cancelAudit() { try { auditRequest++; clearTimeout(auditTimer); audit.value = await pp.assetAuditCancel() } catch (err) { error.value = toUserMessage(err) } }
 async function changeAuditPage(key, page) { auditPages[key] = page; await refreshAudit() }
-onBeforeUnmount(() => { auditAlive = false; clearTimeout(auditTimer) })
+let searchTimer, listRequest = 0
+onBeforeUnmount(() => { auditAlive = false; listRequest++; clearTimeout(searchTimer); clearTimeout(auditTimer) })
 const loading = ref(false)
 const error = ref('')
 const editing = reactive({ id: null, name: '', tags: '' })
@@ -73,6 +74,8 @@ const hasFilters = computed(
 )
 
 async function refresh() {
+  clearTimeout(searchTimer)
+  const request = ++listRequest
   loading.value = true
   error.value = ''
   try {
@@ -85,17 +88,19 @@ async function refresh() {
       page: page.value,
       pageSize: pageSize.value,
     })
+    if (request !== listRequest) return
     items.value = res.items || []
     total.value = res.total || 0
     page.value = res.page || 1
     pageSize.value = res.pageSize || pageSize.value
     noteMissing(res.missing)
   } catch (err) {
+    if (request !== listRequest) return
     error.value = toUserMessage(err)
     items.value = []
     total.value = 0
   } finally {
-    loading.value = false
+    if (request === listRequest) loading.value = false
   }
 }
 
@@ -141,7 +146,9 @@ function resetPage() {
 }
 function onSearch() {
   resetPage()
-  refresh()
+  clearTimeout(searchTimer)
+  listRequest++
+  searchTimer = setTimeout(refresh, 150)
 }
 function toggleTag(tag) {
   const i = activeTags.value.indexOf(tag)
@@ -165,11 +172,17 @@ function selectCategory(value) {
   resetPage()
   refresh()
 }
-async function toggleUsage() {
-  if (usageOpen.value) { usageOpen.value = false; return }
+const usageBusy = ref(false)
+async function readUsage() {
+  usageBusy.value = true
   error.value = ''
-  try { usage.value = await pp.assetUsage(); usageOpen.value = true }
-  catch (err) { error.value = toUserMessage(err) }
+  try { usage.value = await pp.assetUsage(draftAssetIds()); usageOpen.value = true }
+  catch (err) { usage.value = null; usageOpen.value = false; error.value = toUserMessage(err) }
+  finally { usageBusy.value = false }
+}
+function toggleUsage() {
+  if (usageOpen.value) usageOpen.value = false
+  else if (!usageBusy.value) readUsage()
 }
 function prevPage() {
   if (page.value > 1) {
@@ -266,41 +279,56 @@ async function saveEdit(item) {
   }
 }
 
-// 清理未引用原件（I-32）：先列出既不在工程、也不在素材库的孤立原件，确认后才删
-const orphans = ref(null) // null=未扫描；{ items:[{hash,bytes}], bytes }=扫描结果
-const purgePending = ref(false)
-const cleanupMessage = ref(''), cleanupFailed = ref(false)
+// I-32 Keep the selection bound to the exact files shown by the scan.
+const orphans = ref([]), selection = ref(new Set()), orphanPage = ref(1)
+const cleanupBusy = ref(''), cleanupMessage = ref(''), cleanupFailed = ref(false)
+const pools = { 'design-assets': '素材库', 'ephemeral-assets': '临时底图', 'photo-assets': '名单照片' }
+const visibleOrphans = computed(() => orphans.value.slice((orphanPage.value - 1) * 10, orphanPage.value * 10))
+const orphanPages = computed(() => Math.ceil(orphans.value.length / 10))
+const selectedOrphans = computed(() => orphans.value.filter(item => selection.value.has(item.hash)))
+const selectedBytes = computed(() => selectedOrphans.value.reduce((sum, item) => sum + item.bytes, 0))
+function selectOrphans(all) { selection.value = new Set(all ? orphans.value.map(item => item.hash) : []) }
+function cancelPurge() {
+  orphans.value = []
+  orphanPage.value = 1
+  selectOrphans(false)
+}
 async function scanOrphans() {
+  if (cleanupBusy.value) return
+  cancelPurge()
+  cleanupBusy.value = '正在核对引用和文件…'
   cleanupMessage.value = ''; cleanupFailed.value = false
   try {
-    const items = (await pp.listAssetOrphans([...props.draftAssetIds])) || []
-    orphans.value = { items, bytes: items.reduce((s, i) => s + (i.bytes || 0), 0) }
-    if (!items.length) {
-      cleanupMessage.value = '没有未引用的原件，无需清理。'
-      return
-    }
-    purgePending.value = true
+    const { items, skipped } = await pp.listAssetOrphans(draftAssetIds(), true)
+    orphans.value = items
+    selectOrphans(items.length === 1)
+    if (!items.length) cleanupMessage.value = '没有可清理的原件。'
+    if (skipped) cleanupMessage.value += `已保留 ${skipped} 组多份副本或校验异常的文件。`
   } catch (err) {
     cleanupFailed.value = true; cleanupMessage.value = toUserMessage(err)
-  }
+  } finally { cleanupBusy.value = '' }
 }
 async function confirmPurge() {
-  if (!orphans.value?.items.length) return
-  const hashes = orphans.value.items.map((i) => i.hash)
+  const items = selectedOrphans.value
+  if (!items.length || cleanupBusy.value) return
+  cleanupBusy.value = '正在复核并清理…'
   try {
-    const res = await pp.purgeAssetOrphans(hashes, [...props.draftAssetIds])
-    purgePending.value = false
-    orphans.value = null
+    const res = await pp.purgeAssetOrphans(items.map(i => i.hash), draftAssetIds(), items.map(i => i.fingerprint))
+    const parts = [`已清理 ${res.removed} 个孤立原件，实际释放 ${formatBytes(res.bytes)}`]
+    if (res.kept) parts.push(`${res.kept} 个已有引用，已保留`)
+    if (res.skipped) parts.push(`${res.skipped} 个已变化或校验异常，已跳过`)
+    if (res.failed.length) parts.push(`${res.failed.length} 个清理不完整，请重新检查`)
+    if (res.cacheFailures) parts.push(`${res.cacheFailures} 个缩略图未清理`)
+    cleanupFailed.value = Boolean(res.failed.length || res.cacheFailures)
+    cleanupMessage.value = parts.join('。') + '。'
+    cancelPurge()
     await refresh()
-    cleanupFailed.value = Boolean(res.failed?.length); cleanupMessage.value = `已清理 ${res.removed} 个孤立原件，实际释放 ${formatBytes(res.bytes || 0)}${res.kept ? `；${res.kept} 个因已被引用而跳过` : ''}${res.failed?.length ? `；${res.failed.length} 个删除失败，请重新扫描` : ''}。`
+    if (usageOpen.value) await readUsage()
+    if (auditOpen.value && audit.value?.report) await restartAudit()
   } catch (err) {
     cleanupFailed.value = true; cleanupMessage.value = toUserMessage(err)
-    purgePending.value = false
-  }
-}
-function cancelPurge() {
-  purgePending.value = false
-  orphans.value = null
+    cancelPurge()
+  } finally { cleanupBusy.value = '' }
 }
 
 onMounted(() => {
@@ -327,7 +355,7 @@ onMounted(() => {
       <p v-else-if="audit?.maintenance?.phase === 'completed'">本次启动已删除 {{ audit.maintenance.removed }} 个旧缩略图缓存，实际释放 {{ formatBytes(audit.maintenance.bytes) }}<span v-if="audit.maintenance.skipped || audit.maintenance.failed">；跳过 {{ audit.maintenance.skipped }}，失败 {{ audit.maintenance.failed }}</span>。</p>
       <p v-else-if="audit?.maintenance?.phase === 'skipped'">本次启动未整理缓存：{{ audit.maintenance.reason }}。</p>
       <p v-if="!audit || audit.phase === 'idle'">尚未开始扫描。</p>
-      <p v-else-if="['starting', 'enumerating', 'checking', 'references'].includes(audit.phase)" role="status">正在后台检查素材… <button @click="cancelAudit">取消检查</button></p>
+      <p v-else-if="['starting', 'enumerating', 'checking', 'references'].includes(audit.phase)" role="status">正在后台检查素材… <span v-if="audit.phase === 'checking'">已核验 {{ audit.checked }} 份</span><span v-else-if="audit.files">已找到 {{ audit.files }} 份</span> <button @click="cancelAudit">取消检查</button></p>
       <p v-else-if="audit.phase === 'canceled'">扫描已取消。</p>
       <p v-else-if="audit.phase === 'failed'" class="asset-error">{{ audit.reason }}</p>
       <template v-else-if="audit.report">
@@ -335,7 +363,7 @@ onMounted(() => {
         <p v-if="audit.report.missingReferences">{{ audit.report.missingReferences }} 个被引用的素材在本次扫描中未找到，请检查原件。</p>
         <details class="asset-maintenance-details" data-testid="asset-audit-details">
         <summary>查看检查详情</summary>
-        <p>检查时间：{{ new Date(audit.report.completedAt).toLocaleString() }}。原件文件 {{ audit.report.files }} 份 · 大小合计 {{ formatBytes(audit.report.bytes) }}；跨池相同内容 {{ audit.report.groupCount }} 组 · 理论重复文件大小 {{ formatBytes(audit.report.theoreticalBytes) }}。</p>
+        <p>{{ new Date(audit.report.completedAt).toLocaleString() }} · {{ audit.report.fullCheck ? '完整检查' : '启动快速检查' }}，已校验 {{ audit.report.checked }} 份原件内容。原件文件 {{ audit.report.files }} 份 · 大小合计 {{ formatBytes(audit.report.bytes) }}；跨池相同内容 {{ audit.report.groupCount }} 组 · 理论重复文件大小 {{ formatBytes(audit.report.theoreticalBytes) }}。</p>
         <p>结果是扫描时的快照；打印归档照片为独立副本，未保存草稿与快照中的内嵌图片未逐项核实，不能作为清理依据。</p>
         <p>本次未发现已保存的已知引用：{{ audit.report.noKnownReferences }} 项（仅供核查，不能据此清理）。</p>
         <div v-for="group in audit.report.groups.items" :key="group.hash" class="asset-usage-row"><b>{{ group.hash.slice(0, 12) }}…</b> · {{ group.copies.map(copy => `${copy.pool} ${formatBytes(copy.bytes)}`).join(' / ') }}</div>
@@ -351,21 +379,32 @@ onMounted(() => {
       <details class="asset-maintenance-details" data-testid="asset-maintenance-tools">
         <summary>更多整理操作</summary>
         <div class="maintenance-actions">
-          <button v-if="!audit || !['starting', 'enumerating', 'checking', 'references'].includes(audit.phase)" data-testid="asset-audit-restart" @click="restartAudit">重新检查</button>
-          <button data-testid="asset-usage" :disabled="loading" @click="toggleUsage">{{ usageOpen ? '收起空间用量' : '查看空间用量' }}</button>
-          <button class="maintenance-danger" data-testid="asset-cleanup" :disabled="loading" title="扫描并清理不被任何工程或素材库引用的孤立原件" @click="scanOrphans">清理未引用原件</button>
+          <button v-if="!audit || !['starting', 'enumerating', 'checking', 'references'].includes(audit.phase)" data-testid="asset-audit-restart" :disabled="!!cleanupBusy" @click="restartAudit">完整检查</button>
+          <button data-testid="asset-usage" :disabled="loading || usageBusy || !!cleanupBusy" @click="toggleUsage">{{ usageBusy ? '正在盘点…' : usageOpen ? '收起空间用量' : '查看空间用量' }}</button>
+          <button class="maintenance-danger" data-testid="asset-cleanup" :disabled="loading || usageBusy || !!cleanupBusy || !!orphans.length" title="扫描并清理不被任何工程或素材库引用的孤立原件" @click="scanOrphans">清理未引用原件</button>
         </div>
+        <p v-if="cleanupBusy" role="status">{{ cleanupBusy }}</p>
         <p v-if="cleanupMessage" :class="{ 'asset-error': cleanupFailed }" :role="cleanupFailed ? 'alert' : 'status'">{{ cleanupMessage }}</p>
-        <div v-if="purgePending && orphans?.items.length" class="asset-purge" data-testid="asset-purge">
-          <p>将删除 <b>{{ orphans.items.length }}</b> 个不被任何工程或素材库引用的孤立原件，释放约 {{ (orphans.bytes / 1048576).toFixed(1) }} MB。<b>此操作不可恢复。</b></p>
+        <div v-if="orphans.length" class="asset-purge" data-testid="asset-purge">
+          <p>共 {{ orphans.length }} 个未引用原件。<button :disabled="!!cleanupBusy" @click="selectOrphans(selection.size !== orphans.length)">{{ selection.size === orphans.length ? '清空选择' : '全部选中' }}</button></p>
+          <label v-for="item in visibleOrphans" :key="item.hash" class="orphan-item">
+            <input v-model="selection" type="checkbox" :value="item.hash" :disabled="!!cleanupBusy">
+            <span>{{ item.name }} · {{ formatBytes(item.bytes) }}<br>{{ pools[item.pool] }} · {{ item.hash.slice(0, 12) }}…</span>
+          </label>
+          <p v-if="orphanPages > 1">
+            <button :disabled="orphanPage === 1" @click="orphanPage--">上一页</button>
+            {{ orphanPage }} / {{ orphanPages }}
+            <button :disabled="orphanPage === orphanPages" @click="orphanPage++">下一页</button>
+          </p>
+          <p>将删除 {{ selection.size }} 个原件，预计释放 {{ formatBytes(selectedBytes) }}。<b>此操作不可恢复。</b></p>
           <div class="asset-purge-actions">
-            <button data-testid="asset-purge-confirm" @click="confirmPurge">确认清理</button>
-            <button data-testid="asset-purge-cancel" @click="cancelPurge">取消</button>
+            <button data-testid="asset-purge-confirm" :disabled="!!cleanupBusy || !selection.size" @click="confirmPurge">确认清理</button>
+            <button data-testid="asset-purge-cancel" :disabled="!!cleanupBusy" @click="cancelPurge">取消</button>
           </div>
         </div>
         <div v-if="usageOpen && usage" class="asset-usage-row" data-testid="asset-usage-panel">
           <strong>本机资源占用</strong>
-          <p>原件 {{ usage.uniqueOriginals }} 份 · {{ formatBytes(usage.originalBytes) }}；缩略图 {{ formatBytes(usage.thumbnailBytes) }}；打印归档 {{ formatBytes(usage.archiveBytes) }}；导入暂存 {{ formatBytes(usage.stagingBytes) }}</p>
+          <p>原件去重后 {{ usage.uniqueOriginals }} 份，含副本占用 {{ formatBytes(usage.originalBytes) }}；缩略图 {{ formatBytes(usage.thumbnailBytes) }}；打印归档 {{ formatBytes(usage.archiveBytes) }}；导入暂存 {{ formatBytes(usage.stagingBytes) }}</p>
           <p>可检查的孤立原件 {{ usage.orphanCount }} 份 · {{ formatBytes(usage.orphanBytes) }}（清理前会再次核对引用）</p>
           <div v-for="item in usage.datasets" :key="item.datasetId" class="asset-usage-row">
             <b>{{ item.name }}</b> · 照片 {{ item.photoCount }} 张 · 匹配 {{ item.matchedPeople }}/{{ item.rowCount }} 人<br>
@@ -485,6 +524,8 @@ onMounted(() => {
 .asset-error { color: var(--danger); font-size: 11px; }
 .asset-purge { border: 1px solid var(--warn-line); background: var(--warn-soft); border-radius: 7px; padding: 9px; }
 .asset-purge p { font-size: 11px; line-height: 1.6; margin: 0 0 8px; color: var(--ink-2); }
+.orphan-item { display: flex; align-items: center; gap: 5px; padding: 5px 0; overflow-wrap: anywhere; cursor: pointer; border-top: 1px solid var(--line); }
+.orphan-item input { flex: none; width: 14px; height: 14px; }
 .asset-purge-actions { display: flex; gap: 7px; }
 .asset-purge-actions button { flex: 1; font-size: 12px; padding: 6px; }
 .asset-purge-actions button:first-child { border-color: var(--warn); color: var(--warn); background: var(--paper-card); }

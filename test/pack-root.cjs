@@ -104,10 +104,10 @@ check('嵌了一层有文件就不算空（宁可不报，也不能报成垃圾�
 })
 
 console.log('\n== 3. 集成：真实工程根目录必须是干净的 ==')
-check('入口、图标与四张内置底图缺失时准确报出，恢复后自查通过', () => {
+check('入口、图标与五张内置底图缺失时准确报出，恢复后自查通过', () => {
   const dir = makeTmp()
   const missing = checkRoot.findMissingRequiredFiles(dir)
-  assert.equal(missing.length, 6)
+  assert.equal(missing.length, 7)
   assert.ok(missing.includes('bin/pp.cjs') && missing.includes('electron/brand/printpress-logo-v2.png'))
   for (const name of missing) {
     const target = path.join(dir, name)
@@ -117,7 +117,7 @@ check('入口、图标与四张内置底图缺失时准确报出，恢复后自�
   assert.deepEqual(checkRoot.findMissingRequiredFiles(dir), [])
   fs.unlinkSync(path.join(dir, 'electron/brand/printpress-logo-v2.png'))
   assert.deepEqual(checkRoot.findMissingRequiredFiles(dir), ['electron/brand/printpress-logo-v2.png'])
-  assert.deepEqual(checkRoot.findMissingRequiredFiles(ROOT), [], '实际工程恢复后六个文件都在')
+  assert.deepEqual(checkRoot.findMissingRequiredFiles(ROOT), [], '实际工程恢复后七个文件都在')
 })
 check('工程根目录里没有任何「列得出来、stat 解析不了」的条目', () => {
   const { entries, readError } = checkRoot.findUnreadableEntries(ROOT)

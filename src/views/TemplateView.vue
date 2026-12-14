@@ -1,4 +1,6 @@
 <script setup>
+import { draftAssetIds, registerAssetDraft } from '../lib/asset-drafts.js'
+import { registerBuiltinFonts } from '../lib/builtin-fonts.js'
 /**
  * 模板工坊：模板列表 + 画布编辑器。
  * - 底图上传：真实像素尺寸 → 纸张建议；比例差 >2% 变形预警
@@ -184,9 +186,13 @@ const templateTab = ref('builtin')
 const visibleTemplates = computed(() => templates.value.filter((template) =>
   templateTab.value === 'builtin' ? template.origin === 'builtin' : template.origin !== 'builtin',
 ))
-const fonts = ref({ system: [], uploaded: [] })
+const fonts = ref({ builtin: [], system: [], uploaded: [] })
 const datasets = ref([])
 const activeTpl = ref(null)
+registerAssetDraft('template', () => {
+  const background = activeTpl.value?.background
+  return typeof background === 'string' && background.startsWith('asset_') ? [background] : []
+})
 const activeIsBuiltin = computed(() => Boolean(activeTpl.value && (
   activeTpl.value.origin === 'builtin'
   || templates.value.some((template) => template.id === activeTpl.value.id && template.origin === 'builtin')
@@ -376,7 +382,8 @@ function editBackgroundDesign() {
     designRef: t.backgroundDesign ? { ...t.backgroundDesign } : undefined,
     background: t.background || undefined,
     artboard: { ...outputItemSpec.value },
-    name: `${t.name || '未命名模板'}底图`,
+    templateName: t.name || '未命名模板',
+    name: `${(t.name || '未命名模板').slice(0, 116)}底图`,
   })
   requestedDesignNonce = designerNav.request?.nonce
 }
@@ -510,6 +517,9 @@ const hiddenFieldCount = computed(() =>
 
 const fontOptions = computed(() => [
   { value: '', label: '默认字体', group: '默认' },
+  ...(fonts.value.builtin || []).map(f => ({
+    value: f.family, label: f.label, group: '内置字体', previewFont: f.family, hint: f.usage,
+  })),
   ...fonts.value.system.map((f) => ({ value: f.family, label: f.family, group: '系统字体' })),
   ...fonts.value.uploaded.map((f) => ({ value: f.family, label: f.family, group: '上传字体' })),
 ])
@@ -517,6 +527,7 @@ const fontOptions = computed(() => [
 // PDF 会把上传字体内联为 @font-face；画布也必须加载同一字体，否则字宽不同会使预览位置看起来漂移。
 let uploadedFontFaces = []
 function syncUploadedFontFaces() {
+  registerBuiltinFonts(fonts.value.builtin)
   for (const face of uploadedFontFaces) document.fonts.delete(face)
   uploadedFontFaces = []
   for (const font of fonts.value.uploaded) {
@@ -566,7 +577,7 @@ const bgRatioWarn = computed(() => {
  */
 const bgDpi = computed(() => {
   const t = activeTpl.value
-  if (!t || !t.bgSize) return null
+  if (!t || !t.bgSize || t.background?.endsWith('.svg')) return null
   return computeBgDpi(t.bgSize, outputItemSpec.value)
 })
 
@@ -757,8 +768,7 @@ async function discardBackgroundFile(bgPath) {
   try {
     return await window.printpress.discardBackground({
       assetId: bgPath,
-      // 编辑内置模板时，数据库中的原模板仍引用原图，不能把这条引用排除掉。
-      exceptTemplateId: activeIsBuiltin.value ? undefined : activeTpl.value?.id || undefined,
+      protectedIds: draftAssetIds(),
     })
   } catch (err) {
     errorMsg.value = `底图已从模板移除，但原图清理失败：${extractError(err)}`
@@ -811,7 +821,8 @@ async function removeBackground() {
   bgSelected.value = false
   const cleanup = prev ? await discardBackgroundFile(prev) : { removed: true }
   if (cleanup && !cleanup.removed && !cleanup.error) {
-    errorMsg.value = '底图已从当前模板移除；原图仍被其他模板引用或已加入素材库，因此保留'
+    flash('底图已移除，原图已保留')
+    return
   }
   flash('底图已移除——点画布中央可重新上传')
 }
@@ -1527,11 +1538,13 @@ defineExpose({ newTemplate })
             v-for="t in visibleTemplates"
             :key="t.id"
             class="tpl-item"
-            :class="{ active: activeTpl && activeTpl.id === t.id }"
+            :class="{ active: activeTpl && activeTpl.id === t.id, illustrated: t.preview }"
             @click="openTemplate(t.id)"
           >
+            <img v-if="t.preview" class="tpl-preview" :src="'pp://media/' + t.preview" alt="" />
             <span class="tpl-name">{{ t.name }}</span>
-            <span class="tpl-meta">{{ t.fieldCount }} 个字段{{ t.hasBackground ? ' · 有底图' : '' }}</span>
+            <span v-if="t.format" class="tpl-meta">{{ t.format }}</span>
+            <span v-else class="tpl-meta">{{ t.fieldCount }} 个字段{{ t.hasBackground ? ' · 有底图' : '' }}</span>
           </button>
           <p v-if="visibleTemplates.length === 0" class="side-empty">{{ templateTab === 'builtin' ? '暂无内置模板' : '暂无常用模板' }}</p>
         </div>
@@ -1549,6 +1562,10 @@ defineExpose({ newTemplate })
             >下载字体</a>
           </div>
           <div class="font-list">
+            <div v-for="f in fonts.builtin" :key="f.family" class="font-row" data-testid="builtin-font" :title="f.label + ' · ' + f.usage">
+              <span class="font-name">{{ f.label }}</span>
+              <span class="font-tag">内置</span>
+            </div>
             <div v-for="f in fonts.system" :key="'s-' + f.family" class="font-row">
               <span class="font-name">{{ f.family }}</span>
               <span class="font-tag">系统</span>
@@ -1684,7 +1701,9 @@ defineExpose({ newTemplate })
             :title="applyDesignButton.title"
             @click="applySelectedDesign(applyDesignButton.match)"
           >{{ applyDesignButton.text }}</button>
-          <button class="btn-ghost" @click="editBackgroundDesign">{{ activeTpl.backgroundDesign ? '编辑底图工程' : bgUrl ? '将底图转为图层编辑' : '制作新底图' }}</button>
+          <button class="btn-ghost" data-testid="tpl-edit-background" @click="editBackgroundDesign"
+            :title="activeTpl.background?.endsWith('.svg') ? '按当前成品尺寸以 300 dpi 转为一个锁定的图片图层，保留矢量原件' : undefined"
+          >{{ activeTpl.backgroundDesign ? '编辑底图工程' : bgUrl ? '将底图转为图层编辑' : '制作新底图' }}</button>
           <button v-if="hasBackground" class="btn-ghost" @click="uploadBackground">更换为图片</button>
           <button v-if="activeTpl.backgroundDesign" class="btn-ghost" @click="removeBackground">移除工程底图</button>
         </div>
@@ -1843,7 +1862,7 @@ defineExpose({ newTemplate })
                 </template>
                 <template v-else>
                 <div class="fill-badge">
-                  底图 {{ activeTpl.bgSize ? `${activeTpl.bgSize.width} × ${activeTpl.bgSize.height} px` : '（尺寸未知）' }}
+                  底图 {{ activeTpl.background?.endsWith('.svg') ? '· 可缩放矢量图' : activeTpl.bgSize ? `${activeTpl.bgSize.width} × ${activeTpl.bgSize.height} px` : '（尺寸未知）' }}
                 </div>
                 <p class="kbd-hint">按 Delete 键移除底图，图片文件会一并删掉</p>
                 </template>
@@ -1861,7 +1880,7 @@ defineExpose({ newTemplate })
                 </label>
                 <div class="prop-row">
                   <span class="prop-label">字体</span>
-                  <CustomSelect v-model="selectedField.fontFamily" :options="fontOptions" width="130px" @open="pushUndo" />
+                  <CustomSelect data-testid="template-font" v-model="selectedField.fontFamily" :options="fontOptions" width="130px" @open="pushUndo" />
                 </div>
                 <label class="prop-row">
                   <span class="prop-label">字号 pt</span>
@@ -2263,6 +2282,20 @@ defineExpose({ newTemplate })
 }
 
 .tpl-item:hover { border-color: var(--line-strong); }
+.tpl-item.illustrated {
+  display: grid;
+  grid-template-columns: 49px minmax(0, 1fr);
+  gap: 2px 9px;
+  padding: 8px;
+  align-items: center;
+}
+.tpl-preview {
+  grid-row: 1 / 3;
+  width: 100%;
+  max-height: 36px;
+  object-fit: contain;
+  box-shadow: 0 1px 3px rgb(40 32 20 / 14%);
+}
 .tpl-item.active { border-color: var(--cinnabar); background: var(--cinnabar-soft); }
 
 .tpl-name { font-size: 13px; font-weight: 600; color: var(--ink); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

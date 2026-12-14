@@ -223,7 +223,7 @@ function main() {
     return
   }
 
-  // 首启种子：示例名单 + 7 套示例模板（证书文书 3 + 拼版小件 4；失败不阻塞启动，下次启动重试）
+  // 首启示例名单与内置模板升级。迁移失败不阻塞启动，下次启动重试。
   try {
     const seedDir = app.isPackaged
       ? path.join(process.resourcesPath, 'seed')
@@ -242,6 +242,10 @@ function main() {
     const designs = require('./designs.cjs')
     const temporary = designs.migrateEphemeralOriginals()
     const managed = designs.migrateManagedOriginals()
+    if (temporary.failed || managed.failed) {
+      assetMaintenanceReady = false
+      console.warn('部分素材迁移未完成，已跳过启动缓存清理', { temporary, managed })
+    }
     if (temporary.migrated) console.log(`临时底图原件迁移 ${temporary.migrated} 件`)
     if (managed.migrated) console.log(`素材库原件迁移 ${managed.migrated} 件`)
   } catch (err) {
@@ -288,7 +292,7 @@ function main() {
     .then(result => { if (result.failed) assetMaintenanceReady = false; if (result.migrated || result.failed) console.log(`照片目录整理：复制 ${result.migrated} 项，跳过 ${result.failed} 项`) })
     .catch(err => { assetMaintenanceReady = false; console.error('照片目录整理异常:', err) })
     .finally(() => { if (!isSmoke) {
-      require('./asset-audit.cjs').start()
+      require('./asset-audit.cjs').start(false) // Only hash duplicate candidates at startup.
       const cleanup = require('./asset-thumbnail-cleanup.cjs')
       if (!assetMaintenanceReady) cleanup.skip('启动数据恢复未完成')
       else cleanup.run().catch(err => console.warn('缩略图缓存整理失败:', err.message))

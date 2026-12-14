@@ -125,6 +125,26 @@ async function main() {
   assert(collision.columns.map(c => collision.rows[0][c.key]).join(',') === '甲,乙,丙', '重名列与显式后缀列各保留原值')
   assert(collision.rows[0]['姓名_2'] === '丙', '显式后缀列保留原字段键')
 
+  const strict = require('assert/strict')
+  fs.writeFileSync(collisionFile, '姓名,编号\r\n甲,01,右侧数据\r\n乙')
+  const wider = dataset.getDataset(dataset.importFromFile(collisionFile).id)
+  assert(wider.columns[2].alias === '列3' && wider.rows[0].col === '右侧数据' && wider.rows[1].col === '',
+    'CSV 表头之外的列有独立别名，短行补空，右侧内容不丢失')
+  const before = dataset.listDatasets().length
+  fs.writeFileSync(collisionFile, '姓名,编号\n"甲,01\n乙,02')
+  strict.throws(() => dataset.importFromFile(collisionFile), /第 2 条记录.*未闭合/)
+  assert(dataset.listDatasets().length === before, '未闭合的引号不会把后续记录吞入同一行或写入名单')
+  strict.deepEqual(parseCsvGrid('sep=;\r\n姓名;备注\n甲;"A;B"'), [['姓名', '备注'], ['甲', 'A;B']])
+  strict.deepEqual(parseCsvGrid('姓名,尺寸\n甲,12"'), [['姓名', '尺寸'], ['甲', '12"']])
+  const utf16 = Buffer.from('\ufeff"姓名,别名"\t编号\r\n甲\t0001', 'utf16le')
+  for (const bytes of [utf16, Buffer.from(utf16).swap16()]) {
+    strict.deepEqual(parseCsvGrid(decodeBuffer(bytes)), [['姓名,别名', '编号'], ['甲', '0001']])
+  }
+  const { LIMITS } = require('../electron/importer/limits.cjs')
+  strict.throws(() => parseCsvGrid('a,b,c\n1\n2', { ...LIMITS, cells: 8 }), /单元格上限/)
+  strict.throws(() => parseCsvGrid('a,b,c', { ...LIMITS, cols: 2 }), /列上限/)
+  strict.throws(() => parseCsvGrid('a\n123', { ...LIMITS, cellChars: 2 }), /超长单元格/)
+
   console.log(`\n结果: ${pass} 通过, ${fail} 失败`)
   process.exit(fail > 0 ? 1 : 0)
 }

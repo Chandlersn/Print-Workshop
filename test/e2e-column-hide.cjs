@@ -77,7 +77,7 @@ function seed() {
   // onboarded 也必须写：不写会弹首启引导，遮罩盖住整页——
   // 程序化 click() 能穿透它，真实鼠标点不到，本套件偏偏要用真鼠标验 hover。
   fs.writeFileSync(path.join(DATA, 'settings.json'),
-    JSON.stringify({ demoSeeded: true, seedVersion: 2, onboarded: true }))
+    JSON.stringify({ demoSeeded: true, seedVersion: 3, onboarded: true }))
 }
 
 const prefs = () => {

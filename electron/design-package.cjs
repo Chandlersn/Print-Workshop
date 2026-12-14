@@ -215,7 +215,7 @@ function planFonts(manifestFonts, stagedByName) {
   for (const f of uploaded) {
     try { byContent.set(sha256File(path.join(uploadDir, f.file)), f) } catch { /* 读不到就当不存在 */ }
   }
-  const systemFamilies = new Set(fonts.systemFonts().map((f) => f.family.toLowerCase()))
+  const systemFamilies = new Set([...fonts.builtinFonts, ...fonts.systemFonts()].map((f) => f.family.toLowerCase()))
   const plans = []
   for (const record of manifestFonts || []) {
     const family = String(record.family || '')
@@ -247,7 +247,7 @@ function planFonts(manifestFonts, stagedByName) {
       // ② 同名文件不存在 → 按原名发布（保持用户熟悉的字体名）
       const base = safeFontBase(family)
       const target = `${base}${ext}`
-      const existsCaseInsensitive = uploaded.some((f) => f.file.toLowerCase() === target.toLowerCase())
+      const existsCaseInsensitive = require('./builtin-fonts.cjs').isBuiltin(base) || uploaded.some((f) => f.file.toLowerCase() === target.toLowerCase())
       if (!existsCaseInsensitive) {
         plans.push({ family, status: 'embedded', action: 'publish', targetFamily: `${base}`, file: target, sha256: staged.sha256, ext, staged: staged.path })
         continue

@@ -93,7 +93,11 @@ async function main() {
   try {
     print.createJob = () => { throw new Error('injected history failure') }
     const pdf = path.join(tmp, 'result.pdf')
-    const result = await api.call('print:exportPdf', { datasetId: imported.id, templateId: tpl.id, savePath: pdf }, { allowWrite: true, printer: { exportPdf: async (_html, output) => { fs.writeFileSync(output, 'pdf'); return { path: output, bytes: 3 } } } })
+    const result = await api.call('print:exportPdf', { datasetId: imported.id, templateId: tpl.id, savePath: pdf }, { allowWrite: true, printer: { exportPdf: async (_html, output) => {
+      const bytes = require('./helpers/pdf-fixture.cjs').buildPdf({ tag: 'audit', pages: 1 })
+      fs.writeFileSync(output, bytes)
+      return { path: output, bytes: bytes.length }
+    } } })
     assert.ok(fs.existsSync(pdf) && !result.canceled && result.recordWarning.includes('已导出'))
     const imageDir = path.join(tmp, 'images')
     const images = await api.call('print:exportImages', { datasetId: imported.id, templateId: tpl.id, outputDir: imageDir, field1: 'Name', field2: 'Code' }, { allowWrite: true, printer: { exportPng: async (_html, output) => { fs.copyFileSync(path.join(ROOT, 'test/fixtures/tiny.png'), output); return { path: output } } } })

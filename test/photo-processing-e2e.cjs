@@ -1,7 +1,6 @@
 /** Real desktop workflow. Set PRINTPRESS_PORTRAIT_FIXTURE to exercise the bundled matting model on a portrait. */
-const { app, BrowserWindow, protocol, net, ipcMain, nativeImage } = require('electron')
+const { app, BrowserWindow, protocol, session, ipcMain, nativeImage } = require('electron')
 const fs = require('fs'), path = require('path'), assert = require('assert/strict')
-const { pathToFileURL } = require('url')
 const ROOT = path.resolve(__dirname, '..'), tmp = fs.mkdtempSync(path.join(__dirname, '.tmp-photo-processing-e2e-'))
 process.env.PRINTPRESS_DATA_DIR = path.join(tmp, 'data')
 app.setPath('userData', path.join(tmp, 'userData'))
@@ -15,7 +14,7 @@ const evaluate = code => ui.webContents.executeJavaScript(code)
 async function wait(code, label, timeout = 30000) {
   const start = Date.now()
   while (Date.now() - start < timeout) { if (await evaluate(code)) return; await new Promise(resolve => setTimeout(resolve, 75)) }
-  const detail = await evaluate(`Array.from(document.querySelectorAll('.edit-error,.processing-error')).map(el=>el.textContent).filter(Boolean).join('; ')`).catch(()=> '')
+  const detail = await evaluate(`Array.from(document.querySelectorAll('.edit-error,.processing-error,.notice.error')).map(el=>el.textContent).filter(Boolean).join('; ')`).catch(()=> '')
   throw Error('Waiting for ' + label + (detail ? ': ' + detail : ''))
 }
 const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`)
@@ -23,10 +22,7 @@ const fill = (selector, value) => evaluate(`(() => {const el=document.querySelec
 app.whenReady().then(async () => {
   const designs = require('../electron/designs.cjs'), store = require('../electron/store.cjs'), processing = require('../electron/photo-processing.cjs')
   const host = require('../electron/photo-processing-host.cjs'), { pngFromPixels } = require('../electron/psd-import.cjs')
-  protocol.handle('pp', async request => {
-    try { const id = decodeURIComponent(new URL(request.url).pathname.slice(1)); const file = id.startsWith('asset_') ? path.join(process.env.PRINTPRESS_DATA_DIR, designs.assetInfo(id).path) : path.join(process.env.PRINTPRESS_DATA_DIR, id); return net.fetch(pathToFileURL(file).href) }
-    catch { return new Response('missing', {status:404}) }
-  })
+  require('../electron/media-protocol.cjs').registerMediaProtocol(session.defaultSession)
   const portrait = process.env.PRINTPRESS_PORTRAIT_FIXTURE, qualityFixture = process.env.PRINTPRESS_QUALITY_FIXTURE
   const fixtureBytes = fs.readFileSync(portrait || qualityFixture || path.join(__dirname, 'fixtures/design-portrait.jpg'))
   const originalBytes = portrait || qualityFixture ? fixtureBytes : nativeImage.createFromBuffer(fixtureBytes).resize({ width: 360 }).toPNG()
@@ -108,8 +104,9 @@ app.whenReady().then(async () => {
     await new Promise(r => setTimeout(r, 200));
     document.querySelector('[data-testid="header-guide"]').click();
   })()`)
-  await wait(`document.querySelectorAll('.gd-body h2').length===10`, 'guide renders current documentation')
   const expectedHeadings = [...fs.readFileSync(path.join(ROOT,'docs/使用说明.md'),'utf8').matchAll(/^##\s+(.+?)\s*$/gm)].map(match=>match[1])
+  assert.ok(expectedHeadings.length > 0)
+  await wait(`document.querySelectorAll('.gd-body h2').length===${expectedHeadings.length}`, 'guide renders current documentation')
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('.gd-body h2')].map(el=>el.textContent)`), expectedHeadings)
   await click('[data-testid="guide-designer"]')
   await wait(`Boolean([...document.querySelectorAll('.gd-body h2')].find(el=>el.textContent==='变量照片与排版参考样图'))`, 'designer guide uses its source document')

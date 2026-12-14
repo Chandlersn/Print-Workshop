@@ -30,9 +30,12 @@ try {
 
   const seed = fs.readFileSync(path.join(tempRoot, 'electron', 'seed-demo.cjs'), 'utf8')
   const templates = fs.readFileSync(path.join(tempRoot, 'electron', 'templates.cjs'), 'utf8')
-  assert.ok(seed.includes("origin: 'builtin'") && seed.includes('systemSeed: true'), 'only seed templates are created as built-ins')
-  assert.ok(seed.includes('markLegacyBuiltinTemplates'), 'older seed templates are migrated')
-  assert.ok(seed.includes("names.has(template.name)"), 'built-in migration does not depend on the dataset display name')
+  assert.ok(seed.includes('templates.replaceBuiltinTemplates') && templates.includes("origin: 'builtin'"), 'startup replaces the packaged set atomically')
+  assert.ok(seed.includes('markLegacyBuiltinTemplates(catalog.map(t => t.id))'), 'classification uses fixed ids instead of display names')
+  const catalog = require(path.join(tempRoot, 'electron', 'builtin-templates.cjs'))
+  assert.equal(catalog.length, 5)
+  const backgrounds = fs.readdirSync(path.join(path.dirname(archive), 'seed', 'print-bg'))
+  assert.deepEqual(backgrounds.sort(), catalog.map(t => path.basename(t.background)).sort())
   assert.ok(templates.includes("origin: t.origin === 'builtin' ? 'builtin' : 'user'"), 'template list exposes the origin')
   assert.ok(templates.includes('系统内置模板不可删除') && templates.includes('系统内置模板不能覆盖'), 'backend protects built-ins from deletion and overwrite')
 

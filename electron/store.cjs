@@ -5,6 +5,7 @@
  */
 const path = require('path')
 const fs = require('fs')
+const { writeFileAtomic } = require('./atomic-write.cjs')
 
 const DATA_DIR = process.env.PRINTPRESS_DATA_DIR
 
@@ -104,7 +105,7 @@ function recoverCorrupt(name, fp, why, expect) {
       if (back === null || (expect === 'array' && !Array.isArray(back))) {
         throw new Error('恢复副本类型不合法')
       }
-      fs.writeFileSync(fp, JSON.stringify(back, null, 2), 'utf-8')
+      writeFileAtomic(fp, JSON.stringify(back, null, 2))
       console.warn(`[store] ${name}.json 损坏（${why}），已从 .bak 恢复；原文件留存为 ${path.basename(corruptPath)}`)
       return back
     } catch {
@@ -126,16 +127,13 @@ function saveJson(name, value) {
   assertNoUnrecoveredFile(name, fp)
   // 目录可能不存在（首次写入/测试环境），自足建目录不依赖调用方
   fs.mkdirSync(DATA_DIR, { recursive: true })
-  const tmp = `${fp}.tmp`
   // 备份必须在 rename 之前做：rename 之后 fp 已是新内容，copy 到的就不是上一版了
   try {
     if (fs.existsSync(fp)) fs.copyFileSync(fp, `${fp}.bak`)
   } catch { /* .bak 是加分项，失败不阻断主流程 */ }
   try {
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf-8')
-    fs.renameSync(tmp, fp)
+    writeFileAtomic(fp, JSON.stringify(value, null, 2))
   } catch (err) {
-    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp) } catch { /* 清理失败不影响主错误 */ }
     // 同上：不拼绝对路径与 errno（I-48）。`写入失败` 同样被测试钉着
     throw new Error('写入失败：数据文件无法写入，可能是磁盘已满或没有写入权限。')
   }

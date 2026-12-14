@@ -131,6 +131,7 @@ const ADDED_CHANNELS = [
   // 本地素材库（v0.5.0 M1）：元数据层 + 缩略图经由 ctx.thumbs 注入
   'asset:list',
   'asset:listTags',
+  'asset:libraryIds',
   'asset:get',
   'asset:importBytes',
   'asset:importDialog',

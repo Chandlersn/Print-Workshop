@@ -56,6 +56,22 @@ function persistAll(list) {
   saveJson(STORE_NAME, list)
 }
 
+// 只供启动迁移调用。整组校验完成后一次换入，避免中断时出现新旧混排。
+function replaceBuiltinTemplates(defs, datasetId, isLegacy) {
+  const ds = dataset.getDataset(datasetId)
+  const now = new Date().toISOString()
+  const ids = new Set(defs.map(t => t.id))
+  const keep = loadAll().filter(t => !ids.has(t.id) && !isLegacy(t))
+  const builtins = defs.map(def => {
+    const bad = validateLayout(def)
+    if (bad.length) throw new Error(bad.join('；'))
+    assertPrintableFields(def, ds)
+    return { ...def, origin: 'builtin', datasetId, createdAt: now, updatedAt: now }
+  })
+  persistAll([...builtins, ...keep])
+  return keep.map(t => t.background).filter(Boolean)
+}
+
 /** Mark the requested template ids as built-in, including rows misclassified by an earlier release. */
 function markLegacyBuiltinTemplates(ids) {
   const targets = new Set((Array.isArray(ids) ? ids : []).map(String))
@@ -84,6 +100,7 @@ function listTemplates() {
       id: t.id,
       name: t.name,
       origin: t.origin === 'builtin' ? 'builtin' : 'user',
+      ...(t.origin === 'builtin' && t.format ? { format: t.format, preview: t.background } : {}),
       pageSize: t.pageSize,
       fieldCount: (t.fields || []).length,
       photoCount,
@@ -158,7 +175,7 @@ function removeBgFile(bgPath) {
   }
 }
 
-function saveTemplate(template, options = {}) {
+function saveTemplate(template) {
   if (!template || typeof template !== 'object') throw new Error('模板数据为空')
   if (!template.name || !String(template.name).trim()) throw new Error('模板名称不能为空')
   // 参考线只用于编辑视图；仍需校验持久化数据，避免损坏的坐标进入模板快照。
@@ -200,8 +217,9 @@ function saveTemplate(template, options = {}) {
     template.updatedAt = now
     list[idx] = template
   } else {
-    // Only the seed process may create built-ins. Renderer IPC always uses the default.
-    template.origin = options?.systemSeed === true && template.origin === 'builtin' ? 'builtin' : 'user'
+    // 另存副本不能继承内置身份或固定的成品规格说明。
+    template.origin = 'user'
+    delete template.format
     template.id = `tpl_${Date.now().toString(36)}${crypto.randomBytes(3).toString('hex')}`
     template.createdAt = now
     template.updatedAt = now
@@ -214,15 +232,7 @@ function saveTemplate(template, options = {}) {
   return template
 }
 
-/**
- * 丢弃一张底图文件：用户换掉了它 / 移除了它，当场删。
- *
- * 不去问「还有没有已保存的模板引用它」——底图与模板记录本来就是两回事：
- * 上传时文件名带时间戳前缀，一个文件只归一条模板用，不存在共用。
- * 引用该底图的那条模板记录会在下一次保存时跟着改掉；
- * 万一用户换完图没保存就走了，记录里会留下一条指向已删文件的引用，
- * 前端加载失败时会自动清掉（见 TemplateView 的 onBgError）。
- */
+// A draft removal does not revoke the last committed template's reference.
 function discardBackground(bgPathOrId, options = {}) {
   const ref = String(bgPathOrId || '')
   if (/^asset_[a-f0-9]{64}$/.test(ref)) {
@@ -230,7 +240,7 @@ function discardBackground(bgPathOrId, options = {}) {
   }
   // legacy：旧数据里 template.background 仍是 print-bg/ 路径；保留其他模板仍在用的原图。
   const stillReferenced = loadAll().some((template) =>
-    template.background === ref && template.id !== options.exceptTemplateId)
+    template.background === ref)
   if (stillReferenced) return { removed: false }
   return { removed: removeBgFile(ref) }
 }
@@ -499,4 +509,5 @@ module.exports = {
   listReferencedAssetIds,
   migrateBackgrounds,
   markLegacyBuiltinTemplates,
+  replaceBuiltinTemplates,
 }
