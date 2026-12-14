@@ -135,7 +135,10 @@ function saveJson(name, value) {
     writeFileAtomic(fp, JSON.stringify(value, null, 2))
   } catch (err) {
     // 同上：不拼绝对路径与 errno（I-48）。`写入失败` 同样被测试钉着
-    throw new Error('写入失败：数据文件无法写入，可能是磁盘已满或没有写入权限。')
+    const reason = err.code === 'ENOSPC' ? '磁盘空间不足，请释放空间后重试。'
+      : ['EBUSY','EPERM','EACCES'].includes(err.code) ? '数据文件被占用或无写入权限，请检查后重试。'
+        : '数据文件无法写入，可能是磁盘已满或没有写入权限。'
+    throw new Error('写入失败：' + reason, { cause: err })
   }
   return { ok: true, path: fp }
 }

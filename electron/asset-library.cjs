@@ -418,7 +418,15 @@ function directoryBytes(dir) {
 /** Read-only, hash-deduplicated usage by dataset and storage area. */
 function resourceUsage(options = {}) {
   const { matchPhotos } = require('./photo-match.cjs')
-  const { refs, designRefs, bindings, datasets: datasetRows } = snapshot(options, true)
+  // A background photo job can replace its index during a read-only scan.
+  // Discard that scan and retry once. Cleanup and corrupt data never retry.
+  let state
+  try { state = snapshot(options, true) }
+  catch (err) {
+    if (err.code !== 'ASSET_INDEX_CHANGED') throw err
+    state = snapshot(options, true)
+  }
+  const { refs, designRefs, bindings, datasets: datasetRows } = state
   const byId = new Map(datasetRows.map(ds => [ds.id, ds]))
   const groups = cleanup.inventory()
   const physical = new Map()
@@ -437,7 +445,7 @@ function resourceUsage(options = {}) {
     const ds = byId.get(binding.datasetId)
     const ids = [...new Set((binding.files || []).map(file => file.assetId).filter(id => ASSET_ID.test(id)))]
     for (const id of ids) consumers.set(id, (consumers.get(id) || 0) + 1)
-    const result = ds && ds.photoMatchColumn === binding.column
+    const result = ds && binding.column && ds.photoMatchColumn === binding.column
       ? matchPhotos(ds.rows, binding.column, binding.files || []) : null
     return { datasetId: binding.datasetId, name: ds?.name || '（名单已删除或无法读取）', missingDataset: !ds,
       photoCount: ids.length, matchedPeople: result?.counts.matched || 0,
@@ -454,6 +462,7 @@ function resourceUsage(options = {}) {
   return {
     datasets, uniqueOriginals: physical.size, originalBytes,
     thumbnailBytes: directoryBytes(resolveInsideDataDir(THUMB_DIR)),
+    trashBytes: directoryBytes(resolveInsideDataDir('asset-trash')),
     archiveBytes: directoryBytes(path.join(dataDir, 'archive')),
     stagingBytes: directoryBytes(resolveInsideDataDir('photo-import-staging')),
     excludedCount, orphanCount: orphan.length, orphanBytes: orphan.reduce((sum, item) => sum + item.bytes, 0),
@@ -465,7 +474,7 @@ function purgeOrphanOriginals(hashes, options = {}, verified) {
   const targets = new Set(hashes)
   const { refs } = collectReferences({ protectedIds: options.protectedIds, includeLibrary: entry =>
     !targets.has(hashOf(entry.assetId)) || effectiveSource(entry) !== 'ephemeral' })
-  return cleanup.purge(hashes, refs, options, verified)
+  return cleanup.purge(hashes, refs, { ...options, recycle: true }, verified)
 }
 
 /** Drop a failed import only after checking every remaining consumer. */
@@ -492,7 +501,7 @@ function discardIfEphemeral(assetId, options = {}) {
 }
 
 module.exports = {
-  listLibrary, libraryIds, getEntry, snapshotImportEntry, restoreImportEntry, listTags, upsert, adopt, updateMetadata, archive, restore, rebuildThumbnail,
+  listLibrary, libraryIds, getEntry, effectiveSource, snapshotImportEntry, restoreImportEntry, listTags, upsert, adopt, updateMetadata, archive, restore, rebuildThumbnail,
   referencedAssetIds, findOrphanOriginals, purgeOrphanOriginals, removeImportAssetIfUnreferenced, discardIfEphemeral, originalsDir, releasePhotoEntries,
   resourceUsage, scanOrphans,
   THUMB_MAX_SIDE, LIMITS,

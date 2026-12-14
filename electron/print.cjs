@@ -21,6 +21,7 @@ const renderEngine = require('./render-engine.cjs')
 const { estimatePdfBytes } = require('./output-dpi.cjs')
 const { isPlaceholder } = require('./placeholder.cjs')
 const { normalizeFormat, normalizeQuality } = require('./export-formats.cjs')
+const { fitField, usesFit } = require('./field-fit.cjs')
 const { fieldDirection, graphemes } = require('./field-text.cjs')
 
 const DATA_DIR = process.env.PRINTPRESS_DATA_DIR
@@ -168,6 +169,8 @@ async function photoPreflight(datasetId, templateId, rows) {
     selectionFingerprint, templateRevision, bindingRevision: photo.bindingRevision, overrideRevision, fingerprint,
     recordCount: indexes.length, pageCount: Math.ceil(indexes.length / (layout.enabled ? layout.perPage : 1)),
     photoLayerCount: indexes.reduce((max, index) => Math.max(max, photoLayersOf(recordDesigns.get(ds.recordIds[index])?.design || design).length), 0), photoFrameCount: indexes.reduce((sum, index) => sum + photoLayersOf(recordDesigns.get(ds.recordIds[index])?.design || design).length, 0),
+    itemSize: layout.enabled ? { w: layout.itemW, h: layout.itemH } : { w: spec.w, h: spec.h },
+    blankPhotoRows: photo.enabled ? photo.results.filter(item => item.status === 'empty').map(item => item.rowIndex) : photoIndexes,
     photoEnabled: photo.enabled, photoColumn: photo.column, counts: photo.counts, issues, warnings,
     canOutput: !issues.some(item => ['ambiguous', 'invalid', 'broken'].includes(item.status)),
   }
@@ -321,7 +324,9 @@ function validateBatch(datasetId, templateId, rows) {
       } else if (isPlaceholder(v)) {
         placeholder++
         if (cells.length < CELL_CAP) cells.push({ rowIndex: fullIndex, kind: 'placeholder' })
-      } else if (fieldDirection(f) === 'horizontal'
+      } else if (usesFit(f) || +f.boxWidth > 0 || +f.boxHeight > 0
+        ? fitField(f, v, containerW, containerH).overflow
+        : fieldDirection(f) === 'horizontal'
         ? estimateTextWidthMm(v, f.fontSize) > usableWidthMm(f, containerW)
         : graphemes(v).length * (Number(f.fontSize) || 12) * 25.4 / 72 > containerH * Math.max(0, 100 - (Number(f.y) || 0)) / 100
           || (Number(f.fontSize) || 12) * 25.4 / 72 > usableWidthMm(f, containerW)) {
@@ -491,6 +496,8 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
     }),
     recordCount: shownPage === null ? list.length : fullCount,
     photoAssets: photos.assets,
+    ...((forBatches || forImages) && { usedAssets: [...new Set([tpl.background, ...photos.assets,
+      ...[doc, ...[...variants.values()].map(item => item.design)].flatMap(d => Object.keys(d?.assets || {}))])] }),
     pageCount: shownPage === null ? pageCount : fullPages,
     renderedPageCount: pageCount,
     previewPage: shownPage,
@@ -520,6 +527,7 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
     page: { id: spec.id, name: spec.name, w: spec.w, h: spec.h },
     scope: scopeInfo(scope.selection, ds.rows.length),
     selection: scope.selection,
+    historyRows: (forImages || forBatches) ? renderedIndexes.map(i => [ds.recordIds[i], rowDigest(ds.rows[i])]) : undefined,
     selectionIds: scope.selection === null ? null : scope.selection.map(index => ds.recordIds[index]),
   }
 }
@@ -578,7 +586,7 @@ function removeArchiveDirectory(job) {
  * 范围字段：partial 标记部分出片（供 UI 标注「部分 N/总」并与全量区分），
  * selection 仅在部分出片时落盘（全量为 null，避免冗余）。
  */
-function createJob({ templateId, templateName, datasetId, datasetName, mode, recordCount, totalRows, partial, selection, selectionIds, snapshotHtml, photoAssets = [], status, detail, imageNameFields, outputDpi, imageFormat, imageQuality, completedCount }) {
+function createJob({ templateId, templateName, datasetId, datasetName, mode, recordCount, totalRows, partial, selection, selectionIds, historyRows, usedAssets, snapshotHtml, photoAssets = [], status, detail, imageNameFields, outputDpi, imageFormat, imageQuality, completedCount }) {
   const imageKind = mode === 'images' ? normalizeFormat(imageFormat) : null
   const quality = imageKind ? normalizeQuality(imageQuality, imageKind) : null
   const now = new Date()
@@ -602,7 +610,8 @@ function createJob({ templateId, templateName, datasetId, datasetName, mode, rec
     totalRows: Number(totalRows) || recordCount || 0,
     partial: isPartial,
     selection: isPartial && Array.isArray(selection) ? selection : null,
-    selectionIds: isPartial && Array.isArray(selectionIds) ? selectionIds : null,
+    selectionIds: isPartial && Array.isArray(selectionIds) ? selectionIds : (isCanceled && historyRows ? historyRows.map(([id]) => id) : null),
+    ...(snapshotRel && historyRows ? { scopeDigest: rowDigest(historyRows) } : {}),
     status: status || 'ok', // 'ok' | 'failed' | 'canceled'
     detail: detail || '',
     snapshot: snapshotRel,
@@ -628,6 +637,7 @@ function createJob({ templateId, templateName, datasetId, datasetName, mode, rec
       fs.mkdirSync(path.dirname(jobDir), { recursive: true })
       fs.mkdirSync(jobDir)
       owned = true
+      if (job.scopeDigest) fs.writeFileSync(path.join(jobDir, 'scope.json'), JSON.stringify(historyRows), { flag: 'wx' })
       const snapshot = require('./photo-output.cjs').archivePhotos(jobDir, snapshotHtml || '', photoAssets)
       fs.writeFileSync(path.join(jobDir, 'snapshot.html'), snapshot, { flag: 'wx' })
     }
@@ -638,6 +648,7 @@ function createJob({ templateId, templateName, datasetId, datasetName, mode, rec
     }
     throw err
   }
+  if (job.status === 'ok' && usedAssets) require('./asset-reminder.cjs').record(usedAssets)
   const retentionCleanup = { evicted: evicted.length, removedArchives: 0, retainedArchives: 0, backupUpdated: null }
   if (evicted.length) {
     try {
@@ -660,6 +671,32 @@ function createJob({ templateId, templateName, datasetId, datasetName, mode, rec
     } else retentionCleanup.retainedArchives = evicted.filter(item => item.snapshot).length
   }
   return { ...job, retentionCleanup }
+}
+
+function rowDigest(value) {
+  return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')
+}
+
+// Keep per-row hashes out of the history index. Never infer identities from positions.
+function readHistoryRows(job) {
+  if (!job?.scopeDigest || !job.snapshot) throw new Error('缺少人员范围存档，请手动选择打印行')
+  const file = path.join(archiveDirectoryForJob(job), 'scope.json')
+  if (!fs.lstatSync(file).isFile()) throw new Error('历史范围文件异常')
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+  if (!Array.isArray(saved) || saved.length !== job.recordCount || rowDigest(saved) !== job.scopeDigest ||
+      saved.some(row => !Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' ||
+        !row[0] || typeof row[1] !== 'string' || !/^[a-f0-9]{64}$/.test(row[1])) ||
+      new Map(saved).size !== saved.length) throw new Error('历史人员范围校验失败')
+  return saved
+}
+
+function historyScope(id, changesOnly) {
+  const job = listJobs().find(item => item.id === id)
+  const saved = readHistoryRows(job)
+  if (!changesOnly) return saved.map(([key]) => key)
+  const ds = dataset.getDataset(job.datasetId)
+  const previous = new Map(saved)
+  return ds.recordIds.filter((key, i) => previous.has(key) ? previous.get(key) !== rowDigest(ds.rows[i]) : !job.partial)
 }
 
 function listJobs() {
@@ -730,7 +767,7 @@ module.exports = {
   createJob,
   listJobs,
   deleteJob,
-  resolveSnapshot,
+  historyScope, readHistoryRows, archiveDirectoryForJob, resolveSnapshot,
   sanitizeFilename,
   normalizeSelection,
   resolveScope,

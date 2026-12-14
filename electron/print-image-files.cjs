@@ -37,20 +37,38 @@ function publishExclusive(temp, file) {
   }
 }
 
+function imageStem(first, second) {
+  return `${safePart(first)}_${safePart(second)}`.replace(/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?= *\.)/i, '_$&')
+}
+
+function matchesImageName(name, first, second, format) {
+  const stem = imageStem(first, second)
+  const ext = '.' + FORMATS[format].exts[0]
+  if (!name.startsWith(stem) || !name.endsWith(ext)) return false
+  const suffix = name.slice(stem.length, -ext.length)
+  return name.length >= stem.length + ext.length && (!suffix || /^ \((?:[2-9]|[1-9]\d+)\)$/.test(suffix))
+}
+
 function createImageWriter(dir, format) {
   const extension = FORMATS[format].exts[0]
   const nextSuffix = new Map(), used = new Set()
-  return async (first, second, render) => {
+  return async (first, second, render, beforePublish) => {
     const temp = path.join(dir, `.printpress-${crypto.randomUUID()}.tmp`)
     try {
       const result = await render(temp)
       if (!validImage(temp, result, format)) throw new Error('图片未成功写入磁盘，文件缺失、格式不符或内容不完整')
-      const stem = `${safePart(first)}_${safePart(second)}`.replace(/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?= *\.)/i, '_$&')
+      const stem = imageStem(first, second)
       const key = stem.toLowerCase()
       for (let n = nextSuffix.get(key) || 1; ; n++) {
         const name = n === 1 ? stem : `${stem} (${n})`
         const file = path.join(dir, `${name}.${extension}`)
         if (used.has(name.toLowerCase())) continue
+        // Journal a verified candidate before publishing. If the process exits
+        // between the two writes, resume verifies the candidate's actual bytes.
+        if (beforePublish) {
+          if (fs.lstatSync(file, { throwIfNoEntry: false })) continue
+          beforePublish(temp, file)
+        }
         try { publishExclusive(temp, file) } catch (err) {
           if (err.code === 'EEXIST') continue
           throw err
@@ -67,4 +85,4 @@ function createImageWriter(dir, format) {
   }
 }
 
-module.exports = { createImageWriter }
+module.exports = { createImageWriter, matchesImageName }

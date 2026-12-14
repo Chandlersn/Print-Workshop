@@ -190,7 +190,7 @@ function saveTemplate(template) {
     }
   }
   // 延迟加载避免 render-engine 引用本文件纸张常量时产生循环初始化。
-  if (template.backgroundDesign) require('./render-engine.cjs').resolveTemplateDesign(template)
+  const design = template.backgroundDesign && require('./render-engine.cjs').resolveTemplateDesign(template)
   if (!template.datasetId) throw new Error('模板必须关联数据集（先在工具栏选择数据集）')
   const layoutBad = validateLayout(template)
   if (layoutBad.length) {
@@ -226,6 +226,7 @@ function saveTemplate(template) {
     list.push(template)
   }
   persistAll(list)
+  require('./asset-reminder.cjs').record([template.background, ...Object.keys(design?.assets || {})])
   // 这里**不**顺手清底图：底图文件与模板记录是两回事，
   // 文件的生死由「用户还要不要它」决定（换掉 / 移除的那一刻就删，见 discardBackground），
   // 不该等保存、也不该由保存来兜底。

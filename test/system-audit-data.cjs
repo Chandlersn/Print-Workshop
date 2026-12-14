@@ -25,6 +25,29 @@ let checks = 0
 function pass(label) { checks++; console.log('  ok -', label) }
 
 async function main() {
+  const atomicFile = path.join(data, 'atomic-probe.json')
+  const rename = fs.renameSync
+  store.saveJson('atomic-probe', { version:0 })
+  try {
+    let attempts = 0, code = 'EBUSY', releaseAfter = 2
+    fs.renameSync = function (from, to) {
+      if (to === atomicFile && ++attempts <= releaseAfter) throw Object.assign(Error('test'), { code })
+      return rename.apply(this, arguments)
+    }
+    store.saveJson('atomic-probe', { version:1 })
+    assert.equal(attempts, 3)
+    attempts = 0
+    releaseAfter = Infinity
+    assert.throws(() => store.saveJson('atomic-probe',{}), e => e.cause?.code === 'EBUSY')
+    assert.equal(attempts, 4)
+    attempts = 0
+    code = 'ENOSPC'
+    assert.throws(() => store.saveJson('atomic-probe',{}), e => /空间不足/.test(e.message) && e.cause?.code === code)
+    assert.equal(attempts, 1)
+    assert.deepEqual(JSON.parse(fs.readFileSync(atomicFile,'utf8')), { version:1 })
+    assert.ok(!fs.readdirSync(data).some(name => name.endsWith('.tmp')))
+  } finally { fs.renameSync = rename }
+  pass('文件短暂占用可恢复，持续占用与磁盘写满时保留上一次完整数据')
   const migrationCtx = { allowWrite: true, app: { userDataDir: userData }, dialog: { openDirectory: async () => ({ canceled: false, filePaths: [target] }) } }
   dataDir.writeCustomDataDir(userData, data)
   const bootstrapBefore = fs.readFileSync(path.join(userData, dataDir.BOOTSTRAP_FILE), 'utf8')

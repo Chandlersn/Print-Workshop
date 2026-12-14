@@ -29,7 +29,7 @@ function put(pool, bytes, claimed = hash(bytes)) {
     const assetId = `asset_${id}`, designId = 'design_0123456789abcdef01234567'
     const save = (name, data) => fs.writeFileSync(path.join(root, `${name}.json`), JSON.stringify(data))
     save('asset-library', [{ assetId, displayName: '用户素材' }])
-    save('datasets', [{ id: 'ds-a', name: '未打印名单' }])
+    save('datasets', [{ id: 'ds-a', name: '未打印名单', rows:[] }])
     save('photo-bindings', [{ datasetId: 'ds-a', files: [{ assetId }] }])
     save('photo-processing-singles', [{ datasetId: 'ds-a', sourceAssetId: assetId, assetId, restoreAssetId: assetId }])
     save('designs', [{ id: designId, revision: 2, name: '示例工程' }])
@@ -53,6 +53,26 @@ function put(pool, bytes, claimed = hash(bytes)) {
     assert.equal(referenced.missingReferences, 0, '独立归档副本不要求素材池保留同一原件')
     assert.equal(referenced.complete, true)
     assert.equal(referenced.noKnownReferences, 1, '未发现引用仅作为待核查统计')
+    const library = require('../electron/asset-library.cjs')
+    const read = fs.readFileSync
+    const simulateReplace = () => {
+      save('photo-processing-jobs', [])
+      let replaced = false
+      fs.readFileSync = function (file, ...args) {
+        const bytes = read.call(fs,file,...args)
+        if (!replaced && file === path.join(root,'photo-processing-jobs.json')) {
+          replaced = true
+          save('photo-processing-jobs', [{ completedAssets:['asset_' + hash(other)] }])
+        }
+        return bytes
+      }
+    }
+    try {
+      simulateReplace()
+      assert.equal(library.resourceUsage().orphanCount,0,'只读盘点索引发生变化时按最新引用重新核对')
+      simulateReplace()
+      assert.throws(() => library.scanOrphans(),/已停止素材清理/,'清理仍中止，不自动重试')
+    } finally { fs.readFileSync = read }
     const missing = hash(Buffer.from('missing'))
     save('photo-processing-jobs', [{ completedAssets: ['asset_' + missing] }])
     const missingReport = await audit()

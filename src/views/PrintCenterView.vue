@@ -4,7 +4,7 @@
  * → 导出 PDF / 直接送打印 → 打印历史留痕与归档件回看。
  * 预览用 iframe srcdoc 直接承载渲染引擎输出的批量 HTML。
  */
-import { ref, computed, watch, onActivated, onDeactivated, onBeforeUnmount, nextTick } from 'vue'
+import { ref, shallowRef, computed, watch, onActivated, onDeactivated, onBeforeUnmount, nextTick } from 'vue'
 import CustomSelect from '../components/CustomSelect.vue'
 import { isNonFunctionalArea } from '../lib/interaction-area.js'
 import PageHeader from '../components/PageHeader.vue'
@@ -23,6 +23,12 @@ defineOptions({ name:'PrintCenterView' })
 const datasets = ref([])
 const templates = ref([])
 const jobs = ref([])
+import PreflightDialog from '../components/PreflightDialog.vue'
+const reviewOpen = ref(false)
+function previewReview(position) {
+  reviewOpen.value = false
+  previewPage.value = Math.floor(position / (previewInfo.value?.layout?.perPage || 1))
+}
 const historyOpen = ref(false)
 const selectedJobIds = ref([])
 const historyDeleting = ref(false)
@@ -206,7 +212,7 @@ const boundDsMissing = computed(() =>
 const selRows = ref(null)
 const selRowsMeta = ref(null) // { dsId, recordIds }：以人员身份追踪选择
 const scopeNeedsReview = ref(false)
-const dsDetail = ref(null)    // 当前数据集完整数据（行选择面板用）
+const dsDetail = shallowRef(null)    // 当前数据集完整数据（行选择面板用）
 const imageNameField1 = ref('')
 const imageNameField2 = ref('')
 const imageFormat = ref('png')
@@ -223,6 +229,7 @@ const scopePicked = ref(new Set())
 const SCOPE_RENDER_CAP = 300  // 面板最多渲染行数（大表防卡顿，搜索仍作用于全量）
 
 const dsRowCount = computed(() => dsDetail.value?.rows.length ?? 0)
+const partialScope = computed(() => selRows.value && selRows.value.length !== dsRowCount.value)
 const scopeLabel = computed(() =>
   (selRows.value ? `已选 ${selRows.value.length} / ${dsRowCount.value} 行` : `全部 ${dsRowCount.value} 行`))
 
@@ -1158,7 +1165,52 @@ async function confirmDelete() {
   finally { historyDeleting.value = false }
 }
 
-async function reprint(job) {
+const pending = ref([])
+watch(historyOpen, async open => {
+  if (!open) return
+  try { pending.value = await window.printpress.pendingImages() }
+  catch (err) { say(toUserMessage(err)) }
+})
+async function resumeImages(item) {
+  if (busy.value || photoEditBusy.value || photoEditDirty.value) return
+  historyOpen.value = false
+  busy.value = true
+  outputRecordWarning.value = ''
+  activeJobKey.value = 'images-resume-' + Date.now()
+  try {
+    const r = await window.printpress.resumeImages({ id: item.id, jobKey: activeJobKey.value })
+    outputRecordWarning.value = r.recordWarning || ''
+    say((r.canceled ? '已暂停' : '续出完成') + '，校验通过 ' + r.skipped + ' 张，新存 ' + (r.count - r.skipped) + ' 张，目录 ' + r.directory, true)
+  } catch (err) { say(toUserMessage(err), true) }
+  finally {
+    activeJobKey.value = ''
+    taskProgress.value = null
+    cancelRequested.value = false
+    busy.value = false
+    try {
+      jobs.value = await window.printpress.listJobs()
+      datasets.value = await window.printpress.listDatasets()
+    } catch (err) { console.warn('[打印中心] 刷新续出记录失败', err) }
+  }
+}
+async function discardImages(id) {
+  if (!window.confirm('移除续出记录？已保存的图片会保留。')) return
+  try {
+    await window.printpress.discardImages({ id })
+    pending.value = pending.value.filter(item => item.id !== id)
+  } catch (err) { say(toUserMessage(err)) }
+}
+function selectChanged(ids) {
+  const changes = resolveReprintScope({ partial: true, selectionIds: ids }, dsDetail.value?.recordIds)
+  if (!ids?.length || changes.reason) {
+    say(!ids?.length ? '没有新增或修改的记录' : changes.reason)
+    return
+  }
+  setScope(changes.rows)
+  say('已选中 ' + changes.rows.length + ' 条新增或修改的记录，请预览后出片')
+}
+
+async function reprint(job, changesOnly = false) {
   if (busy.value || photoEditBusy.value) return
   if (photoEditDirty.value) { say('请先保存或撤销当前照片调整'); return }
   if (!templates.value.some((t) => t.id === job.templateId)) {
@@ -1175,6 +1227,12 @@ async function reprint(job) {
     say('原模板已换绑到其他名单，无法安全补打这条历史记录')
     return
   }
+  let selectionIds = job.selectionIds
+  if (job.scopeDigest) {
+    try { selectionIds = await window.printpress.historyScope({ id: job.id, changesOnly }) }
+    catch (err) { say(toUserMessage(err)); return }
+    if (changesOnly && !selectionIds.length) { say('名单没有新增或修改的记录'); return }
+  }
   historyOpen.value = false
   selTpl.value = job.templateId
   selDs.value = datasetId
@@ -1183,7 +1241,8 @@ async function reprint(job) {
   if (selTpl.value !== job.templateId || selDs.value !== datasetId) return
   if (dsDetail.value?.id !== datasetId) { say('无法读取原名单，请重新选择'); return }
   // Resolve against the exact same record IDs that setScope will capture.
-  const resolved = resolveReprintScope(job, dsDetail.value.recordIds)
+  if (changesOnly) { selectChanged(selectionIds); return }
+  const resolved = resolveReprintScope({ ...job, selectionIds }, dsDetail.value.recordIds)
   if (resolved.reason) {
     setScope(null)
     scopeNeedsReview.value = true
@@ -1328,17 +1387,19 @@ onDeactivated(() => {
     <!-- 出片范围和照片检查合并显示，问题仍可展开处理。 -->
     <div v-if="ready" class="print-summary">
     <div class="scope-bar range-bar">
-      <span class="det-flag" :class="selRows ? 'st-partial' : 'st-ok'">
-        {{ selRows ? '部分出片' : '全量出片' }}
+      <span class="det-flag" :class="partialScope ? 'st-partial' : 'st-ok'">
+        {{ partialScope ? '部分出片' : '全量出片' }}
       </span>
       <span class="scope-note">
         出片范围：{{ scopeLabel }}
-        <template v-if="selRows">· 不改数据集「已打」状态，仅留痕</template>
+        <template v-if="partialScope">· 不改数据集「已打」状态，仅留痕</template>
       </span>
       <span v-if="photoPreflight" class="scope-note range-count">本次 {{ photoPreflight.recordCount }} 人 · 预计 {{ photoPreflight.pageCount }} 页</span>
       <span v-if="scopeNeedsReview" class="photo-preflight-error">名单或所选人员已变化，请重新选择打印范围</span>
       <span class="tb-spacer"></span>
+      <button class="btn btn-mini" :disabled="busy || !dsDetail || scopeNeedsReview || photoEditBusy || photoEditDirty || photoInteraction" @click="reviewOpen = true">出片预检</button>
       <button class="btn btn-mini" :disabled="busy || !dsDetail || photoEditBusy || photoEditDirty || photoInteraction" @click="openScope">选择打印行</button>
+      <button v-if="dsDetail?.lastMerge?.ids?.length" class="btn btn-mini" :disabled="busy || photoEditBusy || photoEditDirty || photoInteraction" @click="selectChanged(dsDetail.lastMerge.ids)">仅本次更新 · {{ dsDetail.lastMerge.ids.length }}</button>
       <button v-if="selRows" class="btn btn-mini" :disabled="busy || photoEditBusy || photoEditDirty || photoInteraction" @click="setScope(null)">恢复全量</button>
     </div>
 
@@ -1481,6 +1542,14 @@ onDeactivated(() => {
           <button class="btn btn-mini" @click="historyOpen = false">关闭</button>
         </header>
         <div class="history-table-wrap">
+          <div v-for="item in pending" :key="item.id" class="resume-item">
+            <div><b>{{ item.title }}</b> <span v-if="!item.invalid">· 待续出 {{ item.count }}/{{ item.total }} 张已登记</span>
+              <div>{{ item.directory }}</div>
+            </div>
+            <button class="btn btn-mini" v-if="!item.invalid" :disabled="busy || photoEditBusy || photoEditDirty" @click="resumeImages(item)">校验并续出</button>
+            <button class="btn btn-mini" :disabled="busy" @click="discardImages(item.id)">移除记录</button>
+          </div>
+          <p class="history-count">查看快照可按原版打印。重打使用原人员与当前内容。选变更只勾选名单中修改的记录，原全量任务也包含新增人员。</p>
           <table v-if="jobs.length" class="job-table">
             <thead>
               <tr><th class="history-select"><input type="checkbox" aria-label="Select all print history" :checked="allHistorySelected" :disabled="historyDeleting || !jobs.length" @change="toggleAllHistory($event)"></th><th>时间</th><th>模板</th><th>数据集</th><th>方式</th><th>份数</th><th>状态</th><th>操作</th></tr>
@@ -1502,6 +1571,7 @@ onDeactivated(() => {
                 <td class="row-actions">
                   <button v-if="j.snapshot" class="btn btn-mini" @click="openSnapshot(j.id)">查看</button>
                   <button class="btn btn-mini" :disabled="busy" @click="reprint(j)">重打</button>
+                  <button v-if="j.scopeDigest" class="btn btn-mini" :disabled="busy" @click="reprint(j, true)">选变更</button>
                   <button class="btn btn-mini job-del" @click="deleteJob(j)">删除</button>
                 </td>
               </tr>
@@ -1653,6 +1723,9 @@ onDeactivated(() => {
       </div>
     </div>
 
+    <PreflightDialog v-if="reviewOpen && dsDetail" :ds="dsDetail" :payload="buildPayload()" @close="reviewOpen = false"
+      @preview="previewReview" @scope="rows => { reviewOpen = false; setScope(rows) }"
+      @edit="p => { reviewOpen = false; gotoCell(selDs, p.row, p.key) }" />
     <!-- 删除打印任务确认：应用内统一风格，替代原生 confirm -->
     <ConfirmDialog
       v-if="pendingDelete"
@@ -1951,6 +2024,8 @@ onDeactivated(() => {
 .history-trigger { display: inline-flex; align-items: center; gap: 7px; }
 .history-trigger span { min-width: 18px; padding: 1px 5px; border-radius: 9px; background: var(--cinnabar-soft); color: var(--accent-ink); text-align: center; font-size: 11px; }
 .modal-mask.history-mask { z-index: 110; }
+.resume-item { display: flex; align-items: center; gap: 10px; padding: 12px; background: var(--surface); border-bottom: 1px solid var(--line); font-size: 13px; }
+.resume-item > div { flex: 1; overflow-wrap: anywhere; }
 .modal.history-modal { width: min(1120px, calc(100vw - 32px)); max-height: 86vh; }
 .history-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
 .history-head .modal-title { margin: 0; }

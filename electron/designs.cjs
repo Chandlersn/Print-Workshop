@@ -491,6 +491,7 @@ function publishRevisionLocked(doc, { id, revision, createdAt, recordUse, record
     try { fs.unlinkSync(target) } catch { /* Orphan is unreachable until a successful retry. */ }
     throw err
   }
+  if (recordUse) require('./asset-reminder.cjs').record(Object.keys(saved.assets || {}))
   return saved
 }
 function deleteDesign(id, options = {}) {

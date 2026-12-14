@@ -31,6 +31,7 @@
 
 /* 暗色模式：强调文字切换到脚本按暗色纸面计算的色值。 */
 :root[data-theme='dark'] {
+  color-scheme: dark;
   --paper: #211c17;
   --paper-card: #2a241d;
   --ink: #ece5d8;

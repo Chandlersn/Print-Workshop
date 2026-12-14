@@ -104,7 +104,7 @@ function removeThumbnail(hash) {
 
 // verified is supplied only by our worker, never by the renderer. Synchronous
 // callers perform the same digest and file checks here before removing a pair.
-function purge(hashes, refs, { fingerprints, onlyPool, temporary } = {}, verified) {
+function purge(hashes, refs, { fingerprints, onlyPool, temporary, recycle } = {}, verified) {
   const targets = selected(hashes, fingerprints)
   const groups = inventory(new Set(targets.keys()))
   const result = { removed: 0, kept: 0, skipped: 0, bytes: 0, failed: [], cacheFailures: 0 }
@@ -119,6 +119,10 @@ function purge(hashes, refs, { fingerprints, onlyPool, temporary } = {}, verifie
         if (!asset || (temporary && (asset.source !== 'ephemeral' || item.pool === storage.PHOTO_POOL))) { result.skipped++; continue }
       }
       if (!unchanged(item.image) || !unchanged(item.meta)) { result.skipped++; continue }
+      if (recycle) {
+        require('./asset-trash.cjs').stage(item)
+        if (!unchanged(item.image) || !unchanged(item.meta)) { result.skipped++; continue }
+      }
       fs.unlinkSync(item.image.file)
       result.bytes += Number(item.image.stat.size)
       if (!unchanged(item.meta)) throw Error('素材记录已变化')

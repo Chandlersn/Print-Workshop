@@ -33,6 +33,7 @@ const resolved = hasExplicitDataDir
 let dataDir = resolved.dataDir
 
 // 统一在模块加载前定好环境变量，供 ipc/store 模块读取
+process.env.PRINTPRESS_EXPLICIT_DATA_DIR = hasExplicitDataDir ? '1' : ''
 process.env.PRINTPRESS_DATA_DIR = dataDir
 process.env.PRINTPRESS_DATA_DIR_CUSTOM = resolved.custom ? '1' : ''
 

@@ -159,6 +159,11 @@ const ADDED_CHANNELS = [
   'design:packageCancelExport',
   'design:packagePickFont',
   // 分批出片（S1.3-b/c）：按整纸切批的进度与取消（进度是事件，取消是操作）
+  'app:workspaceBackup', 'app:workspaceRestore', 'app:workspaceActivate', 'app:workspaceCancel',
+  'asset:trashReminder', 'asset:configureTrashReminder', 'asset:recordUse',
+  'asset:trash', 'asset:restoreOriginal', 'asset:erase',
+  'print:pendingImages', 'print:discardImages', 'print:resumeImages', 'job:historyScope',
+  'dataset:previewMerge', 'dataset:applyMerge',
   'print:photoPreflight',
   'print:exportImages',
   'print:cancel',

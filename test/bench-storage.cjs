@@ -8,7 +8,7 @@
  * persistAll（全量 stringify + 写盘）。写耗时随数据量线性增长，累计写入量则是 O(n²)。
  *
  * 运行：node test/bench-storage.cjs
- * 进度实时写入仓库根 .tmp-bench.log（stdout 会被管道缓冲，看不到中间态）。
+ * 每次使用独立临时目录。进度日志放在系统临时目录，文件名在开头输出。
  */
 const fs = require('fs')
 const os = require('os')
@@ -18,10 +18,11 @@ const { rmDeep } = require('./helpers/rm.cjs')
 // 临时目录放在系统 %TEMP% 下：仓库路径含中文，宿主 safe-delete shim 走 trash 时
 // 会拿到乱码路径（GBK/UTF-8 混淆）而 fail-closed，导致清理阶段直接抛错。
 // 本基准会生成上千个归档快照文件，必须能删干净。
-const TMP = path.join(os.tmpdir(), 'pp-bench-storage')
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-bench-storage-'))
 process.env.PRINTPRESS_DATA_DIR = TMP
-const LOG = path.join(os.tmpdir(), 'pp-bench-storage.log')
-try { fs.unlinkSync(LOG) } catch { /* 首次无文件 */ }
+delete process.env.PRINTPRESS_ASSET_DIR
+const LOG = TMP + '.log'
+console.log(LOG)
 function log(m) {
   try { fs.appendFileSync(LOG, m + '\n') } catch { /* 忽略 */ }
   process.stdout.write(m + '\n')
@@ -55,8 +56,6 @@ function genCsv(file, n) {
 const rows = []
 
 function main() {
-  rmDeep(TMP)
-  fs.mkdirSync(TMP, { recursive: true })
 
   if (ONLY !== 'jobs') {
   log('== 数据集规模 ==')

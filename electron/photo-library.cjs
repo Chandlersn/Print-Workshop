@@ -5,6 +5,7 @@ const crypto = require('crypto')
 const XLSX = require('xlsx')
 const { loadJson, saveJson } = require('./store.cjs')
 const { resolveInsideDataDir } = require('./store.cjs')
+const { writeFileAtomic } = require('./atomic-write.cjs')
 const dataset = require('./dataset.cjs')
 const designs = require('./designs.cjs')
 const library = require('./asset-library.cjs')
@@ -47,11 +48,7 @@ function ensureTaskDirectory(taskId, child = '') {
 function saveTask(taskId, state) {
   ensureTaskDirectory(taskId)
   const target = taskPath(taskId, 'journal.json')
-  const temp = `${target}.${crypto.randomBytes(6).toString('hex')}.tmp`
-  try {
-    fs.writeFileSync(temp, JSON.stringify(state, null, 2), { flag: 'wx' })
-    fs.renameSync(temp, target)
-  } finally { try { fs.unlinkSync(temp) } catch { /* renamed */ } }
+  writeFileAtomic(target, JSON.stringify(state, null, 2))
   const history = loadJson(TASK_HISTORY, { expect: 'array' }) || []
   const summary = {
     taskId,
@@ -151,6 +148,10 @@ function listTasks(datasetId) {
 }
 function referencedByPhotoBinding(assetId) {
   return bindings().some(binding => (binding.files || []).some(file => file.assetId === assetId))
+}
+function rollbackUnbound(task) {
+  const bound = new Set(task.binding.files.map(file => file.assetId))
+  rollbackTask({ ...task, assets: task.assets.filter(asset => !bound.has(asset.assetId)) })
 }
 function rollbackTask(task) {
   designs.withDesignLock(() => {
@@ -419,6 +420,7 @@ async function importFolder({ datasetId, column, folder, taskId: requestedTaskId
     const candidates = [...byKey.entries()].map(([key, files]) => ({ key, files }))
     if (candidates.reduce((n, group) => n + group.files.reduce((sum, file) => sum + (file.error ? 0 : file.size), 0), 0) > LIMITS.bytes) throw new Error('匹配照片总大小超过 2 GiB，请拆分目录')
 
+    const total = candidates.reduce((sum, item) => sum + item.files.length, 0)
     const merged = new Map(appendExisting ? oldByKey : [])
     let importedBytes = 0
     let done = 0
@@ -431,7 +433,7 @@ async function importFolder({ datasetId, column, folder, taskId: requestedTaskId
         if (previousValid) ignored.push({ name: file.name, reason: '本次目录有同名冲突，补充模式保留已有照片；如需更换请使用替换当前名单照片' })
         else merged.set(group.key, group.files.map(candidate => ({ name: candidate.name, error: candidate.error })))
         done += group.files.length
-        onProgress({ taskId, done, total: candidates.reduce((sum, item) => sum + item.files.length, 0), name: file.name })
+        onProgress({ taskId, done, total, name: file.name })
         await new Promise(resolve => setImmediate(resolve))
         continue
       }
@@ -471,7 +473,7 @@ async function importFolder({ datasetId, column, folder, taskId: requestedTaskId
         else merged.set(group.key, [{ name: file.name, error: err.message }])
       }
       done += group.files.length
-      onProgress({ taskId, done, total: candidates.reduce((sum, item) => sum + item.files.length, 0), name: file.name })
+      onProgress({ taskId, done, total, name: file.name })
       await new Promise(resolve => setImmediate(resolve))
     }
 
@@ -486,7 +488,7 @@ async function importFolder({ datasetId, column, folder, taskId: requestedTaskId
     task.state = 'committing'
     saveTask(taskId, task)
     checkpoint('before-publish')
-    rollbackTask({ ...task, assets: task.assets.filter(asset => !task.binding.files.some(file => file.assetId === asset.assetId)) })
+    rollbackUnbound(task)
     designs.withDesignLock(() => {
       const latest = requireColumn(datasetId, column)
       if (latest.photoMatchColumn !== column || columnFingerprint(latest, column) !== task.inputFingerprint) throw new Error('提交前名单或配图选择已变化，请重新导入')
@@ -510,6 +512,8 @@ async function importFolder({ datasetId, column, folder, taskId: requestedTaskId
     task.counts = result.counts
     saveTask(taskId, task)
     removeTask(taskId)
+    const imported = new Set(task.assets.map(item => item.assetId))
+    require('./asset-reminder.cjs').record(task.binding.files.map(item => item.assetId).filter(id => imported.has(id)))
     return result
   } catch (err) {
     try {
@@ -631,7 +635,7 @@ function recoverPendingImports() {
           designs.importImageBuffer(buffer, file.name, 'photo')
           library.upsert(designs.assetInfo(file.assetId), { role: 'photo' }, {})
         }
-        rollbackTask({ ...task, assets: task.assets.filter(asset => !task.binding.files.some(file => file.assetId === asset.assetId)) })
+        rollbackUnbound(task)
         task.state = 'recovered'
         task.error = ''
         saveTask(name, task)

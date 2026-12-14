@@ -1335,6 +1335,7 @@ async function insertLibraryAsset(assetId) {
   if (token !== sessionToken.value) return
   if (!asset || !asset.width || !asset.height) { fail(new Error('素材原件不可用')); return }
   add('image', asset)
+  window.printpress.recordAssetUse(assetId).catch(err => console.warn('[素材使用]', err))
 }
 
 // ---- 粘贴 / 拖拽直接加图片图层 ----

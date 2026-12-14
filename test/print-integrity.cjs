@@ -6,6 +6,7 @@ const { rmDeep } = require('./helpers/rm.cjs')
 const { buildPdf } = require('./helpers/pdf-fixture.cjs')
 const tmp = fs.mkdtempSync(path.join(__dirname, '.tmp-print-integrity-'))
 process.env.PRINTPRESS_DATA_DIR = path.join(tmp, 'data')
+delete process.env.PRINTPRESS_ASSET_DIR
 const api = require('../electron/api.cjs')
 const domain = require('../electron/print.cjs')
 const dataset = require('../electron/dataset.cjs')
@@ -139,7 +140,43 @@ async function verifyImages() {
   console.log('  ok - 取消保留已完成文件，结束后拒绝取消，重名顺延，残缺图片不发布')
 }
 
+async function verifyTaskOverlap() {
+  seed()
+  const audit = require('../electron/asset-audit.cjs')
+  const inspect = audit.inspect
+  const cleanup = () => api.call('asset:purgeOrphans', { hashes:[] }, { allowWrite:true })
+  const ctx = { dialog:{ saveFile:async () => {
+    await assert.rejects(cleanup(), /正在出片/)
+    assert.throws(() => api.call('photo:delete', {}, { allowWrite:true }), /正在打印/)
+    return { canceled:true }
+  } } }
+  const original = domain.warmBatchBakes
+  let checked = false
+  domain.warmBatchBakes = async () => {
+    await assert.rejects(cleanup(), /正在出片/)
+    checked = true
+  }
+  try {
+    assert.equal((await run('exportPdf', params, {}, ctx)).canceled, true)
+    assert.ok(checked)
+    let stop
+    audit.inspect = () => new Promise((resolve, reject) => { stop = reject })
+    const pending = cleanup()
+    assert.throws(() => run('exportPdf', pdf, {}), /正在清理原件/)
+    stop(new Error('模拟校验失败'))
+    await assert.rejects(pending, /模拟校验失败/)
+    assert.equal((await run('exportPdf', params, {}, ctx)).canceled, true)
+  } finally {
+    domain.warmBatchBakes = original
+    audit.inspect = inspect
+  }
+  console.log('  ok - 预检与选择路径期间保护素材，清理失败释放任务')
+}
+
 async function main() {
+  const lock = require('../electron/data-lock.cjs')
+  lock.acquireForHost()
+  try { await verifyTaskOverlap() } finally { lock.release() }
   await verifyPdf()
   await verifyPrint()
   await verifyImages()

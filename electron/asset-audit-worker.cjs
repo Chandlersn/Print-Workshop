@@ -89,7 +89,8 @@ if (parentPort && workerData?.operation) {
   const { operation, options } = workerData
   try {
     const library = require('./asset-library.cjs')
-    if (operation === 'usage') send({ value: library.resourceUsage(options) })
+    if (operation === 'trashReminder') send({ value: require('./asset-reminder.cjs').report(options) })
+    else if (operation === 'usage') send({ value: library.resourceUsage(options) })
     else if (operation === 'orphans') send({ value: library.scanOrphans(options) })
     else if (operation === 'verify') send({ value: require('./asset-cleanup.cjs').verify(options.hashes, options.fingerprints) })
   } catch (error) { send({ error: error.message }) }

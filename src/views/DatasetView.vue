@@ -10,6 +10,7 @@ import {
   sanitizeHidden, hiddenKeysOf, withHidden, visibleColumnsOf, canHideMore, pruneHidden,
 } from '../lib/column-visibility.cjs'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
+import MergeDialog from '../components/MergeDialog.vue'
 import CodeGeneratorDialog from '../components/CodeGeneratorDialog.vue'
 import { toUserMessage } from '../../electron/user-error.cjs'
 
@@ -44,6 +45,14 @@ async function returnToPrint() {
   emit('return-to-print')
 }
 
+const mergeOpen = ref(false)
+async function beginMerge() {
+  if (await prepareLeave()) mergeOpen.value = true
+}
+async function merged(result) {
+  mergeOpen.value = false
+  await refreshList(result.datasetId)
+}
 const codeOpen = ref(false)
 const codeResult = ref(null)
 async function openCodeGenerator() {
@@ -898,9 +907,10 @@ defineExpose({ startImport, importing, errorMsg, prepareLeave })
           <button @click="returnToPrint">保存并返回打印中心</button>
         </div>
         <div class="grid-toolbar">
-          <span class="muted">配图：{{ columns.find(c => c.key === detail.photoMatchColumn)?.alias || detail.photoMatchColumn || '未启用（点击列头选择）' }}</span>
-          <span class="tb-hint">空值打印时留空，补齐后再打印即可通过校验</span>
-          <span class="tb-spacer"></span>
+          <div class="grid-guidance">
+            <span class="muted">配图　{{ columns.find(c => c.key === detail.photoMatchColumn)?.alias || detail.photoMatchColumn || '未启用（点击列头选择）' }}</span>
+            <span class="tb-hint">空值打印时留空，补齐后再打印即可通过校验</span>
+          </div>
           <button
             v-if="hiddenCount"
             class="hidden-pill"
@@ -919,6 +929,7 @@ defineExpose({ startImport, importing, errorMsg, prepareLeave })
               @click="setSize(opt.value)"
             >{{ opt.label }}</button>
           </div>
+          <button class="btn-ghost" :disabled="gridBusy" @click="beginMerge">增量更新</button>
           <button class="btn-ghost" :disabled="gridBusy" @click="openCodeGenerator">生成编码</button>
           <button class="btn-ghost" :disabled="gridBusy" @click="appendRow">＋ 添加一行</button>
         </div>
@@ -1009,6 +1020,7 @@ defineExpose({ startImport, importing, errorMsg, prepareLeave })
       </div>
     </div>
 
+    <MergeDialog v-if="mergeOpen && detail" :dataset="detail" @close="mergeOpen = false" @applied="merged" />
     <CodeGeneratorDialog :open="codeOpen" :dataset="detail" @close="codeOpen = false" @applied="onCodesApplied" />
 
     <!-- 工作表选择弹窗 -->
@@ -1664,11 +1676,22 @@ defineExpose({ startImport, importing, errorMsg, prepareLeave })
 
 .grid-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-bottom: 10px;
 }
-.tb-hint { font-size: 12px; color: var(--stone); }
+.grid-guidance {
+  display:flex; flex:1 0 330px; flex-wrap:wrap;
+  max-width:100%; gap:4px 12px; align-items:center; overflow-wrap:anywhere;
+}
+.grid-guidance .muted { color:var(--ink-2); font-size:12px }
+.grid-toolbar button, .grid-toolbar .size-group { flex:none; white-space:nowrap }
+.tb-hint { font-size:12px; color:var(--ink-2) }
+@media (max-width:1320px) {
+  .grid-guidance { flex-basis:100% }
+  .grid-toolbar .size-group { margin-right:auto }
+}
 
 .edit-grid td.cell {
   cursor: text;

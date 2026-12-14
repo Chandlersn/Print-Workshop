@@ -5,10 +5,11 @@ const crypto = require('crypto')
 const ID = /^asset_[a-f0-9]{64}$/
 const DESIGN = /^design_[a-f0-9]{24}$/
 const root = process.env.PRINTPRESS_DATA_DIR
+const CHANGED = '扫描期间数据发生变化'
 
 // The audit runs in a worker. The final deletion check must also work synchronously
 // under the writer lock, with no yield between reading references and deleting.
-function collectReferences({ audit = false, usage = false, catalog = false, includeLibrary = () => true, protectedIds = [] } = {}) {
+function collectReferences({ audit = false, usage = false, catalog = false, includeCache = true, includeLibrary = () => true, protectedIds = [] } = {}) {
   const refs = new Map(), issues = [], reads = new Map()
   const issue = (area, reason) => issues.push({ area, reason })
   const labels = new Map()
@@ -33,7 +34,7 @@ function collectReferences({ audit = false, usage = false, catalog = false, incl
         catch (e) { if (e.message === 'corrupt' || e.code !== 'ENOENT') { issue(relative, '索引缺失或不可读取'); return null } }
         reads.set(relative, null); return []
       }
-      issue(relative, '引用数据缺失、损坏或扫描时发生变化'); return null
+      issue(relative, err.message === 'changed' ? CHANGED : '引用数据缺失、损坏或扫描时发生变化'); return null
     }
   }
   function list(name) {
@@ -74,7 +75,9 @@ function collectReferences({ audit = false, usage = false, catalog = false, incl
     for (const file of binding.files) add(file?.assetId, '名单照片', dsNames.get(binding.datasetId) || binding.datasetId)
   }
   for (const row of overrides) add(row?.assetId, '照片覆盖', dsNames.get(row?.datasetId) || row?.datasetId)
-  for (const row of cache) for (const id of [row?.sourceAssetId, row?.assetId, row?.restoreAssetId]) add(id, '照片处理缓存', '')
+  if (includeCache) for (const row of cache) {
+    for (const id of [row?.sourceAssetId, row?.assetId, row?.restoreAssetId]) add(id, '照片处理缓存', '')
+  }
   for (const row of singles) for (const id of [row?.sourceAssetId, row?.assetId, row?.restoreAssetId]) add(id, '单人照片修改', dsNames.get(row?.datasetId) || row?.datasetId)
   for (const row of states) {
     if (row?.items && (typeof row.items !== 'object' || Array.isArray(row.items))) { issue('照片处理', '处理结果格式无效'); continue }
@@ -168,11 +171,16 @@ function collectReferences({ audit = false, usage = false, catalog = false, incl
   for (const [relative, previous] of reads) {
     try {
       const now = fs.lstatSync(path.join(root, ...relative.split('/')))
-      if (!previous || now.ctimeMs !== previous.ctimeMs || now.size !== previous.size || now.mtimeMs !== previous.mtimeMs || now.ino !== previous.ino) issue(relative, '扫描期间数据发生变化')
-    } catch (err) { if (previous || err.code !== 'ENOENT') issue(relative, '扫描期间数据发生变化') }
+      if (!previous || now.ctimeMs !== previous.ctimeMs || now.size !== previous.size || now.mtimeMs !== previous.mtimeMs || now.ino !== previous.ino) issue(relative, CHANGED)
+    } catch (err) { if (previous || err.code !== 'ENOENT') issue(relative, CHANGED) }
   }
-  if (!audit && issues.length) throw new Error(`${issues[0].area} · ${issues[0].reason}，已停止素材清理`)
-  return { refs, issues, bindings, datasets, designRefs, library, printJobs, add, issue }
+  if (!audit && issues.length) {
+    const action = usage ? '空间盘点' : '素材清理'
+    const error = new Error(issues[0].area + ' · ' + issues[0].reason + '，已停止' + action)
+    if (issues.every(entry => entry.reason === CHANGED)) error.code = 'ASSET_INDEX_CHANGED'
+    throw error
+  }
+  return { refs, issues, bindings, datasets, designRefs, templates, library, printJobs, add, issue }
 }
 
 async function references() {

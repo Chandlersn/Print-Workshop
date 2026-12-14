@@ -97,6 +97,9 @@ watch(cellNav, (r) => {
 
 // 数据目录自定义：迁移结果与重启确认
 const dataDirError = ref('')
+import AssetTrashCenter from './components/AssetTrashCenter.vue'
+import BackupDialog from './components/BackupDialog.vue'
+const showBackup = ref(false)
 const showRestart = ref(false)
 const pendingReset = ref(false)
 
@@ -566,10 +569,14 @@ onMounted(async () => {
       <span v-else-if="env && env.error" class="footer-meta footer-error">IPC 未连通：{{ env.error }}</span>
       <span class="tb-spacer"></span>
       <span v-if="dataDirError" class="footer-error">{{ dataDirError }}</span>
+      <AssetTrashCenter v-if="env?.dataDir && !showOnboarding" />
+      <button v-if="env && env.dataDir" class="footer-btn" @click="showBackup = true">备份与恢复</button>
       <button v-if="env && env.dataDir" class="footer-btn" @click="onOpenDataDir">打开目录</button>
       <button v-if="env && env.dataDir" class="footer-btn" @click="onChangeDataDir">更改…</button>
       <button v-if="env && env.dataDirCustom" class="footer-btn" @click="onResetDataDir">恢复默认</button>
     </footer>
+
+    <BackupDialog v-if="showBackup" @close="showBackup = false" />
 
     <!-- 关于：版本 / 检查更新 / 下载与反馈出口 -->
     <div v-if="showAbout" class="onboard-mask" @click.self="showAbout = false">

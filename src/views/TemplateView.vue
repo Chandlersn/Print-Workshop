@@ -1029,14 +1029,23 @@ function removeField() {
  * 盒左缘 = x% - ratio × 盒宽 —— 拖拽 / 吸附 / 对齐换算都要过这个函数。
  * v0.2.3 前画布缺这段位移，导致「画布看着居中、出片偏左半个身位」。
  */
+import { fitField, usesFit } from '../../electron/field-fit.cjs'
+function sampleFit(f) {
+  const { w, h } = outputItemSpec.value
+  return usesFit(f) ? fitField(f, fieldText(f), w, h) : null
+}
 function fieldStyle(f) {
+  const fit = sampleFit(f)
   const shift = anchorRatio(f)
   const family = fonts.value.uploaded.find((font) => font.family === f.fontFamily)?.cssFamily || f.fontFamily
   return {
     left: `${f.x}%`,
     top: `${f.y}%`,
     transform: shift ? `translateX(-${shift * 100}%)` : 'none',
-    fontSize: `${ptToPx(f.fontSize)}px`,
+    fontSize: ptToPx(fit?.size ?? f.fontSize) + 'px',
+    letterSpacing: fit?.spacing ? ptToPx(fit.spacing) + 'px' : undefined,
+    whiteSpace: fit ? 'pre' : undefined,
+    lineHeight: fit ? 1.2 : undefined,
     color: f.color,
     fontFamily: family ? JSON.stringify(family) : 'inherit',
     fontWeight: f.bold ? 700 : 400,
@@ -1047,6 +1056,7 @@ function fieldStyle(f) {
 }
 
 function resetFieldBox() {
+  if (selectedField.value.direction !== 'horizontal' && selectedField.value.fitMode === 'wrap') selectedField.value.fitMode = 'shrink'
   delete selectedField.value.boxWidth
   delete selectedField.value.boxHeight
 }
@@ -1886,6 +1896,29 @@ defineExpose({ newTemplate })
                   <span class="prop-label">字号 pt</span>
                   <input v-model.number="selectedField.fontSize" type="number" min="1" max="500" class="prop-input" @focus="pushUndo" />
                 </label>
+                <label class="prop-row">
+                  <span class="prop-label">文字适配</span>
+                  <select class="prop-input" :value="selectedField.fitMode || 'fixed'" @focus="pushUndo" @change="selectedField.fitMode = $event.target.value">
+                    <option value="fixed">固定字号</option>
+                    <option value="shrink">自动缩小</option>
+                    <option v-if="!selectedField.direction || selectedField.direction === 'horizontal'" value="wrap">换行并缩小</option>
+                  </select>
+                </label>
+                <label v-if="['wrap','shrink'].includes(selectedField.fitMode)" class="prop-row">
+                  <span class="prop-label">最小字号</span>
+                  <input class="prop-input" v-model.number="selectedField.minFontSize" type="number" min="1" :max="selectedField.fontSize" placeholder="9 pt" @focus="pushUndo" />
+                </label>
+                <template v-if="!selectedField.direction || selectedField.direction === 'horizontal'">
+                  <label v-if="selectedField.fitMode === 'wrap'" class="prop-row">
+                    <span class="prop-label">最多行数</span>
+                    <input class="prop-input" v-model.number="selectedField.maxLines" type="number" min="1" max="12" placeholder="2" @focus="pushUndo" />
+                  </label>
+                  <label class="prop-row">
+                    <span class="prop-label">字距 pt</span>
+                    <input class="prop-input" v-model.number="selectedField.tracking" type="number" min="0" max="20" step="0.5" placeholder="0" @focus="pushUndo" />
+                  </label>
+                </template>
+                <p v-if="sampleFit(selectedField)" class="prop-meta prop-align-hint">样例 {{ sampleFit(selectedField).size }} pt · {{ sampleFit(selectedField).overflow ? '仍可能越界，请调整文字框' : '按文字框或成品边界适配' }}</p>
                 <div class="prop-row">
                   <span class="prop-label">排列方向</span>
                   <CustomSelect v-model="selectedField.direction" :options="[
@@ -1989,7 +2022,7 @@ defineExpose({ newTemplate })
                   :style="fieldStyle(f)"
                   @pointerdown.prevent="onFieldPointerDown($event, idx)"
                 >
-                  <TemplateFieldText :field="f" :text="fieldText(f)" />
+                  <TemplateFieldText :field="f" :text="sampleFit(f)?.lines.join('\n') ?? fieldText(f)" />
                   <span v-if="idx === selectedIdx && multiSel.size <= 1" class="field-resize" title="拖动调整大小和字号" @pointerdown.stop.prevent="startFieldResize($event, idx)"></span>
                 </div>
               </template>
@@ -2017,7 +2050,7 @@ defineExpose({ newTemplate })
                     :class="{ nodata: fieldEmpty(f) && !fieldMissing(f), stale: fieldMissing(f) }"
                     :style="fieldStyle(f)"
                   >
-                    <TemplateFieldText :field="f" :text="fieldText(f)" />
+                    <TemplateFieldText :field="f" :text="sampleFit(f)?.lines.join('\n') ?? fieldText(f)" />
                   </div>
                 </div>
                 <div class="canvas-fold-half fold-ref">
@@ -2047,7 +2080,7 @@ defineExpose({ newTemplate })
                     :style="fieldStyle(f)"
                     @pointerdown.prevent="onFieldPointerDown($event, idx)"
                   >
-                    <TemplateFieldText :field="f" :text="fieldText(f)" />
+                    <TemplateFieldText :field="f" :text="sampleFit(f)?.lines.join('\n') ?? fieldText(f)" />
                     <span v-if="idx === selectedIdx && multiSel.size <= 1" class="field-resize" title="拖动调整大小和字号" @pointerdown.stop.prevent="startFieldResize($event, idx)"></span>
                   </div>
                 </div>
@@ -2092,7 +2125,7 @@ defineExpose({ newTemplate })
                     :style="fieldStyle(f)"
                     @pointerdown.prevent="onFieldPointerDown($event, idx)"
                   >
-                    <TemplateFieldText :field="f" :text="fieldText(f)" />
+                    <TemplateFieldText :field="f" :text="sampleFit(f)?.lines.join('\n') ?? fieldText(f)" />
                     <span v-if="idx === selectedIdx && multiSel.size <= 1" class="field-resize" title="拖动调整大小和字号" @pointerdown.stop.prevent="startFieldResize($event, idx)"></span>
                   </div>
                 </div>

@@ -78,10 +78,13 @@ async function main() {
   // 那就变成「测试通过但什么都没跑」。NODE_OPTIONS 会往主进程里塞 shim，一并摘掉。
   delete env.ELECTRON_RUN_AS_NODE
   delete env.NODE_OPTIONS
+  delete env.PRINTPRESS_ASSET_DIR
   env.PRINTPRESS_DATA_DIR = dataDir
 
+  const snapshots = env.PRINTPRESS_TEST_CACHE_LOG = path.join(userData, 'ui-reads.jsonl')
+  const reads = () => fs.readFileSync(snapshots,'utf8').trim().split('\n').map(line => JSON.parse(line))
   const bin = path.join(ROOT, 'node_modules/electron/dist/electron.exe')
-  const child = spawn(bin, ['.', `--user-data-dir=${userData}`, `--remote-debugging-port=${PORT}`, '--disable-gpu', '--no-sandbox'], {
+  const child = spawn(bin, [path.join(__dirname,'helpers/cache-observer.cjs'), `--user-data-dir=${userData}`, `--remote-debugging-port=${PORT}`, '--disable-gpu', '--no-sandbox'], {
     cwd: ROOT, env, stdio: 'ignore', detached: false,
   })
   const kill = () => { try { child.kill() } catch { /* 已退出 */ } }
@@ -163,6 +166,7 @@ async function main() {
       if (!m) return null
       return m[2] === 'MB' ? parseFloat(m[1]) * 1024 * 1024 : parseFloat(m[1]) * 1024
     }
+    const beforeReads = reads()
     const beforeBytes = sizeOf(row.btnText)
     ok(beforeBytes != null, `按钮文案是「清理缓存与残留（体积）」的形状：${row.btnText}`)
     ok(beforeBytes >= SEED_BYTES * 0.95, `按钮读数 ${row.btnText} 含进了 3 个派生件（2.0 MB）`)
@@ -191,12 +195,16 @@ async function main() {
     ok(after.status.some(s => /清理了\s*3\s*个出片派生件/.test(s)),
       `清理结果如实报出 3 个派生件：${JSON.stringify(after.status)}`)
     ok(left === 0, `磁盘上 photo-out/ 已清空（剩 ${left} 个）`)
-    // 清理后读数**不会**归零：Chromium 运行中持有的 GPUCache 删不掉，主进程按设计排队到下次启动清。
-    // 所以断言的是「少了正好一个 seed 的量」，而不是「归零」——后者是错的期望（本套件第一版就这么错过）。
+    // GPUCache may grow while Chromium draws the dialog. Compare each rendered
+    // total against its own IPC snapshot, and verify the derivative delta separately.
+    const afterReads = reads()
     const afterBytes = sizeOf(after.btnText)
-    const dropped = beforeBytes != null && afterBytes != null ? beforeBytes - afterBytes : null
-    ok(dropped != null && Math.abs(dropped - SEED_BYTES) <= 0.1 * 1024 * 1024,
-      `读数按派生件体积下降：${row.btnText} → ${after.btnText}（差 ${dropped} 字节）`)
+    const tolerance = 0.051 * 1024 * 1024
+    ok(afterReads.length > beforeReads.length, '清理完成后有新的缓存读数')
+    ok(Math.abs(beforeBytes - beforeReads.at(-1).size - SEED_BYTES) <= tolerance,
+      '清理前按钮读数等于系统缓存与派生件之和')
+    ok(afterBytes != null && Math.abs(afterBytes - afterReads.at(-1).size) <= tolerance,
+      '清理后按钮读数只包含本次仍存在的系统缓存')
     ok(after.status.some(s => /正被系统占用，将在下次启动时清理/.test(s)),
       '排到下次启动的系统缓存被如实交代，没有静默当成清干净')
 

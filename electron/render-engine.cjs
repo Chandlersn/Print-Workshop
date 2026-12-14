@@ -124,7 +124,8 @@ function safeColor(v) {
  * 属性值里出现一个 `"` 就能闭合属性、注入任意标签，且该 HTML 会被预览 iframe
  * 与打印窗口渲染——所以每个拼进去的值都必须先钳制/转义，不能裸拼。
  */
-function fieldStyle(f) {
+const { fitField, usesFit } = require('./field-fit.cjs')
+function fieldStyle(f, fit) {
   const x = clampNum(f.x, 0, 100, 0)
   const y = clampNum(f.y, 0, 100, 0)
   // 与模板画布一致：没有保存对齐值时固定文字左端，避免长度变化带动起点漂移。
@@ -135,7 +136,8 @@ function fieldStyle(f) {
   if (Number.isFinite(Number(f.boxHeight)) && Number(f.boxHeight) > 0) parts.push(`height:${clampNum(f.boxHeight, 0.1, 1000, 1)}%;`)
   if (align === 'center') parts.push('transform:translateX(-50%);')
   else if (align === 'right') parts.push('transform:translateX(-100%);')
-  const fontSize = clampNum(f.fontSize, 1, 500, 12)
+  const fontSize = fit?.size ?? clampNum(f.fontSize, 1, 500, 12)
+  if (fit) parts.push('line-height:1.2;', 'letter-spacing:' + fit.spacing + 'pt;')
   if (fontSize) parts.push(`font-size:${fontSize}pt;`)
   if (f.bold) parts.push('font-weight:bold;')
   const color = safeColor(f.color)
@@ -399,13 +401,18 @@ function prepareHtmlRenderer(template, { withToolbar = true, preparedDesign } = 
   const bg = bgRel ? inlineUrl(bgRel) : ''
   const fields = (template.fields || [])
     .filter((f) => f.column || f.key) // column 为权威属性，key 是旧版 UI 的存法（兼容读取）
-    .map(f => ({ key: f.column || f.key, fontFamily: f.fontFamily, direction: fieldDirection(f), style: fieldStyle(f) }))
+    .map(f => ({ f, key: f.column || f.key, fontFamily: f.fontFamily, direction: fieldDirection(f), style: fieldStyle(f) }))
   const layout = resolveLayout(template.layout, spec)
   const designOutput = preparedDesign || prepareTemplateDesign(template)
 
   const fieldsHtml = (rec) => (designOutput.renderInstance ? designOutput.renderInstance(rec) : designOutput.html) + fields
-    .map(({ key, direction, style }) => {
+    .map(({ f, key, direction, style }) => {
       const value = rec[key]
+      if (usesFit(f)) {
+        const fit = fitField(f, value, layout.enabled ? layout.itemW : widthMm, layout.enabled ? layout.itemH : heightMm)
+        style = fieldStyle(f, fit)
+        if (direction === 'horizontal') return '<div class="pf" style="' + style + '">' + fit.lines.map(line => escapeHtml(line)).join('<br>') + '</div>'
+      }
       const content = direction === 'horizontal' ? escapeHtml(value) : `<span class="field-vertical">${graphemes(value).map(char => `<span class="field-glyph"><span class="${direction}">${escapeHtml(char)}</span></span>`).join('')}</span>`
       return `<div class="pf" style="${style}">${content}</div>`
     })

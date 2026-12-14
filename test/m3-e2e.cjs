@@ -11,11 +11,14 @@ const assert = require('assert/strict')
 const { rmDeep } = require('./helpers/rm.cjs')
 const { pathToFileURL } = require('url')
 
-const DATA = path.join(__dirname, '.tmp-data-e2e')
+const temp = fs.mkdtempSync(path.join(__dirname, '.tmp-data-e2e-'))
+const DATA = path.join(temp, 'data')
+app.setPath('userData', path.join(temp,'userData'))
+delete process.env.PRINTPRESS_ASSET_DIR
 process.env.PRINTPRESS_DATA_DIR = DATA
 
 // 与 main.cjs 一致：数据目录 + 禁 GPU + pp:// 特权协议
-rmDeep(DATA)
+process.once('exit', () => { try { rmDeep(temp) } catch { /* Chromium may still own the profile. */ } })
 app.disableHardwareAcceleration()
 app.commandLine.appendSwitch('disable-gpu')
 app.commandLine.appendSwitch('in-process-gpu')

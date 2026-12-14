@@ -79,11 +79,33 @@ contextBridge.exposeInMainWorld('printpress', {
   inspectFile: (filePath) => invoke('dataset:inspect', filePath),
   importSheets: (payload) => invoke('dataset:importSheets', payload),
   /** 订阅导入进度；返回取消订阅函数 */
+  backupWorkspace: () => invoke('app:workspaceBackup'),
+  restoreWorkspace: () => invoke('app:workspaceRestore'),
+  activateWorkspace: () => invoke('app:workspaceActivate'),
+  cancelWorkspace: () => invoke('app:workspaceCancel'),
+  onWorkspaceProgress: cb => {
+    const handler = (_, data) => cb(data)
+    ipcRenderer.on('workspace:progress', handler)
+    return () => ipcRenderer.removeListener('workspace:progress', handler)
+  },
   onImportProgress: (cb) => {
     const handler = (_e, p) => cb(p)
     ipcRenderer.on('import:progress', handler)
     return () => ipcRenderer.removeListener('import:progress', handler)
   },
+  previewMerge: (payload) => invoke('dataset:previewMerge', payload || {}),
+  applyMerge: (payload) => invoke('dataset:applyMerge', payload || {}),
+  historyScope: (payload) => invoke('job:historyScope', payload || {}),
+  pendingImages: (payload) => invoke('print:pendingImages', payload || {}),
+  discardImages: (payload) => invoke('print:discardImages', payload || {}),
+  resumeImages: (payload) => invoke('print:resumeImages', payload || {}),
+  trashReminder: (payload) => invoke('asset:trashReminder', payload || {}),
+  configureTrashReminder: action => invoke('asset:configureTrashReminder', { action }),
+  recordAssetUse: id => invoke('asset:recordUse', { id }),
+  assetTrash: (payload) => invoke('asset:trash', payload || {}),
+  // Original files in the recycle bin are separate from archived library entries.
+  restoreOriginal: (payload) => invoke('asset:restoreOriginal', payload || {}),
+  eraseAssets: (payload) => invoke('asset:erase', payload || {}),
   listDatasets: () => invoke('dataset:list'),
   getDataset: (id) => invoke('dataset:get', id),
   deleteDataset: (id) => invoke('dataset:delete', id),

@@ -210,12 +210,14 @@ async function main() {
   print.createJob({ datasetId: ds.id, datasetName: ds.name, templateId: legacy.id, templateName: legacy.name,
     mode: 'pdf', status: 'ok', recordCount: 1, totalRows: 20, partial: true, selection: [0], selectionIds: [ds.recordIds[0]] })
   print.createJob({ datasetId: ds.id, datasetName: ds.name, templateId: tpl.id, templateName: tpl.name,
-    mode: 'pdf', status: 'ok', recordCount: 20, snapshotHtml: '<html>review</html>' })
+    mode: 'pdf', status: 'ok', recordCount: 20, historyRows: print.buildBatchHtml(ds.id, tpl.id, null, { forBatches: true }).historyRows,
+    snapshotHtml: '<html>review</html>' })
   mod('ipc').registerIpc()
   ipcMain.handle('app:meta', () => ({ version: 'review', links: {} }))
   const ui = new BrowserWindow({ show: false, width: 1280, height: 900, webPreferences: {
     preload: path.join(CODE, 'electron/preload.cjs'), sandbox: false, contextIsolation: true, offscreen: true, backgroundThrottling: false } })
-  const evaluate = code => ui.webContents.executeJavaScript(code)
+  ui.webContents.on('console-message', (_event, level, message) => { if (level >= 3) console.error('RENDERER_ERROR', message) })
+  const evaluate = code => ui.webContents.executeJavaScript(code).catch(err => { throw Error(err.message + '\n' + code) })
   async function waitFor(code, label) {
     for (let i = 0; i < 200; i++) { if (await evaluate(code)) return; await new Promise(r => setTimeout(r, 50)) }
     const status = await evaluate(`[...document.querySelectorAll('.modal-title,.toast,.range-count')].map(el => el.textContent.trim()).join(' / ')`)
@@ -300,6 +302,7 @@ async function main() {
     }
   } finally { dialog.showOpenDialog = originalDialog }
   check(zoomFiles.slice(1).every(file => fs.readFileSync(zoomFiles[0]).equals(fs.readFileSync(file))), '25%, 50% and 125% preview zoom produce byte-identical PNG through actual IPC')
+  const canceledDir = path.join(output, 'ui-canceled')
   const countBeforeUi = dataset.listDatasets().find(d => d.id === ds.id).printCount
   try {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path.join(output, 'ui-full')] })
@@ -309,7 +312,6 @@ async function main() {
     await evaluate(`document.querySelector('.toolbar-row-output .toolbar-control .cs-trigger').click()`)
     await waitFor(`!!document.querySelector('.toolbar-row-output .cs-option')`, 'output DPI menu')
     await evaluate(`Array.from(document.querySelectorAll('.toolbar-row-output .cs-option')).find(el=>el.textContent.includes('150')).click()`)
-    const canceledDir = path.join(output, 'ui-canceled')
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [canceledDir] })
     await evaluate(`document.querySelector('.toolbar-actions button').click()`)
     await waitFor(`!!document.querySelector('[data-testid="print-cancel"]:enabled')`, 'image cancellation enabled')
@@ -387,6 +389,13 @@ async function main() {
     }), /图片未成功写入磁盘/)
     check(print.listJobs()[0].status === 'failed' && print.listJobs()[0].completedCount === 0, 'incorrect image signature records failure instead of success')
     check(true, 'unsupported formats and invalid quality are rejected')
+    await evaluate(`document.querySelector('.history-trigger').click()`)
+    await waitFor(`[...document.querySelectorAll('.resume-item')].some(el => el.textContent.includes('ui-canceled'))`, 'canceled image batch visible')
+    const existing = fs.readdirSync(canceledDir).map(name => [name, fs.statSync(path.join(canceledDir, name)).mtimeMs])
+    await evaluate(`[...document.querySelectorAll('.resume-item')].find(el => el.textContent.includes('ui-canceled')).querySelector('button').click()`)
+    await waitFor(`document.querySelector('.toast')?.textContent.includes('续出完成')`, 'resume canceled image batch')
+    check(fs.readdirSync(canceledDir).length === 20 && existing.every(([name, time]) => fs.statSync(path.join(canceledDir, name)).mtimeMs === time),
+      'resume verified all prior images, retained timestamps, and published exactly 20 images')
   } finally { dialog.showOpenDialog = originalDialog }
   await evaluate(`document.querySelectorAll('.nav-label')[3].click()`)
   await waitFor(`!!document.querySelector('.tpl-tabs')`, 'template page')
@@ -400,6 +409,49 @@ async function main() {
   await evaluate(`document.querySelector('.palette-toggle').click()`)
   await waitFor(`document.querySelector('.palette-toggle').getAttribute('aria-expanded')==='true'`, 'fields expanded')
   check(await evaluate(`document.querySelectorAll('.palette-chip').length>0`), 'one-click expand restores the field list')
+  // Exercise the new dialogs over real preload/IPC. Use isolated test data only.
+  const clickLabel = (label, selector = 'button') => evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(el=>el.textContent.trim()===${JSON.stringify(label)}).click()`)
+  await evaluate(`document.querySelectorAll('.nav-label')[4].click()`)
+  await waitFor(`!!document.querySelector('.range-count') && Array.from(document.querySelectorAll('.range-bar button')).some(b => b.textContent === '出片预检' && !b.disabled)`, 'preflight ready')
+  await waitFor(`!!document.querySelector('.preview-frame') && !document.querySelector('.photo-preflight-error')`, 'return to print')
+  await clickLabel('出片预检')
+  await waitFor(`!!document.querySelector('dialog[open] nav button,dialog[open] [role="alert"]')`, 'preflight samples')
+  const summary = await evaluate(`document.querySelector('dialog[open]').textContent`)
+  check(summary.includes('行需核对'), 'preflight computes samples from real fonts and records ' + summary.slice(0,80))
+  await clickLabel('关闭','dialog[open] button')
+  await evaluate(`document.querySelectorAll('.nav-label')[0].click()`)
+  await waitFor(`Array.from(document.querySelectorAll('button')).some(b => b.textContent === '增量更新')`, 'merge button')
+  const patch = path.join(temp, 'patch.csv')
+  fs.writeFileSync(patch,'编号,姓名\n1,Review1Updated')
+  try {
+    dialog.showOpenDialog = async () => ({ canceled:false, filePaths:[patch] })
+    await clickLabel('增量更新')
+    await waitFor(`!!document.querySelector('dialog[open] fieldset')`,'merge dialog')
+    await clickLabel('选择更新表','dialog[open] button')
+    await waitFor(`document.querySelector('dialog[open]')?.textContent.includes('patch.csv')`,'selected patch')
+    await clickLabel('预览差异','dialog[open] button')
+    await waitFor(`!!document.querySelector('dialog[open] section,dialog[open] [role="alert"]')`,'merge preview')
+    const diff = await evaluate(`document.querySelector('dialog[open]').textContent`)
+    check(diff.includes('修改 1') && diff.includes('Review1Updated'), 'preview field changes before merge ' + diff.slice(-150))
+    await clickLabel('确认更新','dialog[open] button')
+    await waitFor(`!document.querySelector('dialog[open]')`, 'merge committed')
+    check(dataset.getDataset(ds.id).rows[0]['姓名'] === 'Review1Updated', 'merge applies selected patch to the existing dataset')
+    const saves = path.join(temp,'backups')
+    fs.mkdirSync(saves)
+    dialog.showOpenDialog = async () => ({ canceled:false, filePaths:[saves] })
+    await clickLabel('备份与恢复')
+    await waitFor(`!!document.querySelector('dialog[open] footer')`, 'backup dialog')
+    await clickLabel('创建本地备份','dialog[open] button')
+    await waitFor(`!!document.querySelector('dialog[open] section strong,dialog[open] [role="alert"]')`, 'backup finished')
+    const message = await evaluate(`document.querySelector('dialog[open]').textContent`)
+    check(message.includes('备份完成') && fs.readdirSync(saves).length === 1, 'backup via real GUI ' + message.slice(-125))
+    const locations = [path.join(saves,fs.readdirSync(saves)[0]),saves]
+    dialog.showOpenDialog = async () => ({ canceled:false, filePaths:[locations.shift()] })
+    await clickLabel('恢复到新目录','dialog[open] button')
+    await waitFor(`!!document.querySelector('dialog[open] section strong,dialog[open] [role="alert"]')`, 'restore finished')
+    const restored = await evaluate(`document.querySelector('dialog[open]').textContent`)
+    check(restored.includes('副本已恢复') && fs.readdirSync(saves).length === 2, 'restored copy separate from live data ' + restored.slice(-125))
+  } finally { dialog.showOpenDialog = originalDialog }
   ui.destroy()
   console.log('PRINT_IMAGES_REVIEW_PASS', evidence.checks.length)
 }

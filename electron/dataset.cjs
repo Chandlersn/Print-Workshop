@@ -322,7 +322,7 @@ function findDs(id) {
 
 function getDataset(id) {
   const ds = findDs(id)
-  return { ...summary(ds), columns: ds.columns, rows: ds.rows, recordIds: ds.recordIds }
+  return { ...summary(ds), columns: ds.columns, rows: ds.rows, recordIds: ds.recordIds, ...(ds.lastMerge ? { lastMerge: ds.lastMerge } : {}) }
 }
 
 function deleteDataset(id) {
@@ -406,6 +406,35 @@ function updateCell(id, rowIndex, key, value) {
 
 function datasetFingerprint(ds) {
   return crypto.createHash('sha256').update(JSON.stringify(ds)).digest('hex')
+}
+
+function mergeFile(options, apply = false) {
+  const list = loadAll()
+  const ds = list.find(item => item.id === options.datasetId)
+  if (!ds) throw new Error('名单已不存在')
+  const file = String(options.filePath)
+  let grid
+  if (/\.xlsx?$/i.test(file)) {
+    const { grids } = readWorkbookGrids(file)
+    if (!Object.hasOwn(grids, options.sheet)) throw new Error('请选择更新工作表')
+    const raw = grids[options.sheet]
+    grid = sliceFromHeader(raw, options.headerRow ?? detectHeaderRow(raw))
+  } else if (/\.(csv|txt)$/i.test(file)) grid = importGrid(file)
+  if (!grid?.length) throw new Error('未能读取更新表，请检查文件与表头行')
+  const headers = grid[0].map(value => String(value ?? '').trim()).filter(Boolean)
+  if (new Set(headers).size !== headers.length) throw new Error('更新表中存在重复表头，请先更正')
+  const key = String(options.key)
+  const snapshot = datasetFingerprint([ds, grid, key, options.replaceEmpty === true])
+  const result = require('./dataset-merge.cjs').planMerge(ds, buildDataset(grid), key, options)
+  if (!apply) return { ...result.report, snapshot }
+  if (options.snapshot !== snapshot) throw new Error('名单或更新表已变化，请重新预览差异')
+  if (!result.changed.length) throw new Error('没有需要更新的记录')
+  ds.rows = result.rows
+  ds.recordIds = result.ids
+  ds.lastMerge = { at: new Date().toISOString(), ids: result.changed }
+  recomputeColumnStats(ds)
+  persistAll(list)
+  return { datasetId: ds.id, ...result.report }
 }
 
 function previewCodes(options, persist = false) {
@@ -560,6 +589,7 @@ function markPrinted(id, mode) {
 }
 
 module.exports = {
+  mergeFile,
   importFromFile,
   createDemoDataset,
   inspectFile,

@@ -58,63 +58,14 @@ const outputDpi = require('./output-dpi.cjs')
 // ---------------------------------------------------------------------------
 const printTasks = new Map()
 const assetAudit = require('./asset-audit.cjs')
-let cleaningOriginals = false
-function assertCleanupIdle() {
-  if (printTasks.size || photoLibrary.isImporting() || require('./photo-processing.cjs').isProcessing()) {
-    throw Error('正在出片、导入或处理照片，请等待完成后再清理原件')
-  }
-}
+const operations = require('./operation-coordinator.cjs')
+const { preparePrintInputs } = require('./print-inputs.cjs')
 
 function registerPrintTask(jobKey) {
   if (printTasks.has(jobKey)) throw new Error('同一出片任务正在执行，请等待完成')
   const task = { canceled: false, cancelable: true }
   printTasks.set(jobKey, task)
   return task
-}
-
-function printInputFingerprint(datasetId, templateId) {
-  const photos = loadJson('photo-bindings', { expect: 'array' }) || []
-  const ds = dataset.getDataset(datasetId)
-  // 其他任务只更新了累计打印次数时，无需中断这次出片。
-  return crypto.createHash('sha256').update(JSON.stringify({
-    dataset: [ds.id, ds.name, ds.columns, ds.rows, ds.recordIds, ds.photoMatchColumn],
-    template: templates.getTemplate(templateId),
-    photos: photos.filter(b => b.datasetId === datasetId),
-    photoProcessing: require('./photo-processing.cjs').revision(datasetId),
-    photoOverrides: require('./photo-overrides.cjs').revisionFor(datasetId, templateId, ds.recordIds),
-    recordDesigns: require('./record-designs.cjs').revisionFor(datasetId, templateId, ds.recordIds),
-  })).digest('hex')
-}
-
-// 读写都在主进程，异步预检、对话框与离屏渲染期间仍可编辑。各出口共享同一版本检查。
-function printInputGuard(datasetId, templateId) {
-  const paths = ['datasets', 'templates', 'photo-bindings', 'photo-processing',
-    'photo-processing-singles', 'photo-overrides', 'record-designs']
-    .map(name => path.join(process.env.PRINTPRESS_DATA_DIR, name + '.json'))
-  const stamp = () => paths.map(file => {
-    const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false })
-    return stat ? [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('/') : '-'
-  }).join('|')
-  const original = printInputFingerprint(datasetId, templateId)
-  let previous = stamp()
-  return (final = false) => {
-    const current = stamp()
-    if (final || current !== previous) {
-      if (printInputFingerprint(datasetId, templateId) !== original) throw new Error('出片期间名单、模板或照片发生变化，请重新预览后出片')
-      previous = current
-    }
-  }
-}
-
-async function preparePrintInputs(p, dpi) {
-  const datasetId = String(p.datasetId), templateId = String(p.templateId)
-  const checkInputs = printInputGuard(datasetId, templateId)
-  const checked = await printDomain.assertPhotoPreflight(datasetId, templateId, p.rows, p.preflightFingerprint)
-  if (!checked.recordCount) throw new Error('名单没有可出片的记录，请先添加数据')
-  checkInputs()
-  await printDomain.warmBatchBakes(templateId, dpi)
-  checkInputs()
-  return checkInputs
 }
 
 function recordFailedJob(job, originalError) {
@@ -284,7 +235,79 @@ function assertStorableName(name) {
  * - fromIpc  IPC 位置参数 → 规范参数对象。缺省 = 第一个参数即参数对象。
  * - run      (params, ctx) => 数据 | Promise<数据>
  */
+const imageResume = require('./image-resume.cjs')
+
 const OPS = {
+  'app:workspaceBackup': {
+    gui: 'dialog', write: true, params: {},
+    run: (_, ctx) => operations.runWorkspace('backup', ctx),
+  },
+  'app:workspaceRestore': {
+    gui: 'dialog', write: true, params: {},
+    run: (_, ctx) => operations.runWorkspace('restore', ctx),
+  },
+  'app:workspaceActivate': {
+    gui: 'dialog', write: true, params: {},
+    run: (_, ctx) => operations.runWorkspace('activate', ctx),
+  },
+  'app:workspaceCancel': {
+    gui: 'dialog', params: {},
+    run: operations.cancelWorkspace,
+  },
+  'asset:trashReminder': {
+    params: { details: { required: false, desc: '同时返回回收站明细和建议日期' } },
+    run: p => assetAudit.inspect('trashReminder', { details: p.details === true }),
+  },
+  'asset:configureTrashReminder': {
+    write: true, params: { action: { required: true, desc: 'enable 开启，disable 关闭，snooze 延后七天' } },
+    run: p => require('./asset-reminder.cjs').configure(p.action),
+  },
+  'asset:recordUse': {
+    write: true, params: { id: { required: true, desc: '已插入画板的原件标识' } },
+    run: p => {
+      designs.assetGeometry(p.id)
+      require('./asset-reminder.cjs').record([p.id])
+      return true
+    },
+  },
+  'asset:trash': {
+    params: {  },
+    run: () => require('./asset-trash.cjs').list(),
+  },
+  'asset:restoreOriginal': {
+    write: true, params: { id: { required: true } },
+    run: p => require('./asset-trash.cjs').restore(p.id),
+  },
+  'asset:erase': {
+    write: true, params: { ids: { required: true }, expiredOnly: { required: false }, recommendedOnly: { required: false } },
+    run: p => require('./asset-trash.cjs').erase(p.ids, p.expiredOnly === true, p.recommendedOnly === true),
+  },
+  'print:pendingImages': {
+    params: {  },
+    run: () => imageResume.list(),
+  },
+  'print:discardImages': {
+    write: true, params: { id: { required: true } },
+    run: p => imageResume.discard(p.id),
+  },
+  'print:resumeImages': {
+    gui: 'printer',
+    write: true, params: { id: { required: true }, jobKey: { required: false } },
+    run: (p, ctx) => imageResume.resume(p.id, (params, journal) =>
+      OPS['print:exportImages'].run({ ...params, jobKey: p.jobKey, includeFiles: false }, ctx, journal)),
+  },
+  'job:historyScope': {
+    params: { id: { required: true }, changesOnly: { required: false } },
+    run: p => printDomain.historyScope(p.id, p.changesOnly === true),
+  },
+  'dataset:previewMerge': {
+    params: { datasetId: { required: true }, filePath: { required: true }, key: { required: true }, sheet: { required: false }, headerRow: { required: false }, replaceEmpty: { required: false } },
+    run: p => dataset.mergeFile(p),
+  },
+  'dataset:applyMerge': {
+    write: true, params: { datasetId: { required: true }, filePath: { required: true }, key: { required: true }, snapshot: { required: true }, sheet: { required: false }, headerRow: { required: false }, replaceEmpty: { required: false } },
+    run: p => dataset.mergeFile(p, true),
+  },
 
   // ==================== 应用 ====================
 
@@ -330,7 +353,7 @@ const OPS = {
        * 删掉会让这一批的图片全部 404——用户看到的是「导出失败」，
        * 而真正的原因是他在出片时点了清理。宁可不删，并把原因说出来。
        */
-      const derivatives = printTasks.size
+      const derivatives = printTasks.size || operations.printing
         ? { skipped: true, reason: '正在出片，派生件已保留', count: 0, bytes: 0 }
         : outputDpi.clearDerivatives()
       return { ...system, derivatives }
@@ -660,7 +683,7 @@ const OPS = {
   'photo:delete': {
     write: true,
     params: { datasetId: { required: true }, column: { required: true }, names: { required: false }, all: { required: false }, protectedIds: { required: false } },
-    run: p => { if (printTasks.size) throw new Error('正在打印或导出，请等待完成后再删除照片'); return photoLibrary.deletePhotos(p) },
+    run: p => { if (operations.printing) throw new Error('正在打印或导出，请等待完成后再删除照片'); return photoLibrary.deletePhotos(p) },
   },
   'photo:processingGet': {
     params: { datasetId: { required: true }, rowId: { required: false } },
@@ -1028,7 +1051,9 @@ const OPS = {
       }
       // 显式路径的扩展名要与 format 相符——这道校验在 exportImage 里（写盘前），
       // 报错要早于「渲染完了才发现写不进去」。
-      return ctx.printer.exportDesignPng(prepared, filePath)
+      const result = await ctx.printer.exportDesignPng(prepared, filePath)
+      if (!result?.canceled) require('./asset-reminder.cjs').record(Object.keys(p.design?.assets || {}))
+      return result
     },
   },
 
@@ -1209,7 +1234,9 @@ const OPS = {
     },
     run: (p, ctx) => {
       const asset = designs.importImageBytes({ name: p.name, base64: p.base64 })
-      return assetLibrary.adopt(asset.id, { displayName: p.displayName, tags: p.tags, favorite: p.favorite }, { makeThumbnail: ctx.thumbs && ctx.thumbs.makeThumbnail })
+      const entry = assetLibrary.adopt(asset.id, { displayName: p.displayName, tags: p.tags, favorite: p.favorite }, { makeThumbnail: ctx.thumbs && ctx.thumbs.makeThumbnail })
+      require('./asset-reminder.cjs').record([asset.id])
+      return entry
     },
   },
 
@@ -1230,6 +1257,7 @@ const OPS = {
         const asset = designs.importImageFile(filePath)
         imported.push(assetLibrary.adopt(asset.id, {}, { makeThumbnail: ctx.thumbs && ctx.thumbs.makeThumbnail }))
       }
+      require('./asset-reminder.cjs').record(imported.map(item => item.assetId))
       return { canceled: false, imported }
     },
   },
@@ -1278,6 +1306,7 @@ const OPS = {
     fromIpc: (id, meta) => ({ id, ...(meta || {}) }),
     run: (p, ctx) => {
       const entry = assetLibrary.adopt(p.id, { displayName: p.displayName, tags: p.tags }, { makeThumbnail: ctx.thumbs && ctx.thumbs.makeThumbnail })
+      require('./asset-reminder.cjs').record([p.id])
       return { entry, asset: designs.assetInfo(p.id) }
     },
   },
@@ -1318,16 +1347,10 @@ const OPS = {
       fingerprints: { required: false, desc: '扫描时各原件及素材记录的文件指纹' },
       protectedIds: { required: false, desc: '当前未保存草稿持有的素材标识列表' },
     },
-    run: async ({ hashes, fingerprints, protectedIds }) => {
-      if (cleaningOriginals) throw Error('原件清理正在进行中')
-      assertCleanupIdle()
-      cleaningOriginals = true
-      try {
-        const verified = await assetAudit.inspect('verify', { hashes, fingerprints })
-        assertCleanupIdle()
-        return assetLibrary.purgeOrphanOriginals(hashes, { protectedIds, fingerprints }, verified)
-      } finally { cleaningOriginals = false }
-    },
+    run: ({ hashes, fingerprints, protectedIds }) => operations.cleanOriginals(
+      () => assetAudit.inspect('verify', { hashes, fingerprints }),
+      verified => assetLibrary.purgeOrphanOriginals(hashes, { protectedIds, fingerprints }, verified),
+    ),
   },
   'asset:usage': {
     params: { protectedIds: { required: false } },
@@ -1464,7 +1487,7 @@ const OPS = {
       preflightFingerprint: { required: false, desc: '页面预检快照；数据、模板或照片关联变化时拒绝使用旧结果' },
     },
     run: async (p, ctx) => {
-      const checkInputs = await preparePrintInputs(p, p.outputDpi)
+      const { checkInputs } = await preparePrintInputs(p, p.outputDpi)
       const built = printDomain.buildBatchHtml(String(p.datasetId), String(p.templateId), p.rows, {
         outputDpi: p.outputDpi, requirePrintableFields: true, forBatches: true,
       })
@@ -1530,7 +1553,7 @@ const OPS = {
           totalRows: built.scope.total,
           partial: built.scope.partial,
           selection: built.selection,
-          selectionIds: built.selectionIds,
+          selectionIds: built.selectionIds, historyRows: built.historyRows, usedAssets: built.usedAssets,
           snapshotHtml: built.snapshotHtml,
           photoAssets: built.photoAssets,
           status: 'ok',
@@ -1551,7 +1574,7 @@ const OPS = {
           totalRows: built.scope.total,
           partial: built.scope.partial,
           selection: built.selection,
-          selectionIds: built.selectionIds,
+          selectionIds: built.selectionIds, historyRows: built.historyRows, usedAssets: built.usedAssets,
           snapshotHtml: built.snapshotHtml,
           photoAssets: built.photoAssets,
           status: err && err.canceled ? 'canceled' : 'failed',
@@ -1582,7 +1605,7 @@ const OPS = {
       preflightFingerprint: { required: false, desc: '页面照片预检快照' },
       jobKey: { required: false, desc: '进度关联任务键' },
     },
-    run: async (p, ctx) => {
+    run: async (p, ctx, journal) => {
       const { normalizeFormat, normalizeQuality } = require('./export-formats.cjs')
       const format = normalizeFormat(p.format)
       const quality = normalizeQuality(p.quality, format)
@@ -1600,7 +1623,7 @@ const OPS = {
       const tplId = String(p.templateId)
       const dpi = Number(p.outputDpi || 300)
       if (![150, 300, 600].includes(dpi)) throw new Error('图片分辨率必须是 150、300 或 600 dpi')
-      const checkInputs = await preparePrintInputs(p, dpi)
+      const { checkInputs, fingerprint } = await preparePrintInputs(p, dpi)
       const ds = dataset.getDataset(dsId)
       const keys = new Set((ds.columns || []).map(column => column.key))
       const field1 = String(p.field1)
@@ -1620,7 +1643,7 @@ const OPS = {
         templateId: tplId, templateName: whole.templateName,
         datasetId: dsId, datasetName: whole.datasetName, mode: 'images',
         recordCount: whole.recordCount, totalRows: whole.scope.total, partial: whole.scope.partial,
-        selection: whole.selection, selectionIds: whole.selectionIds,
+        selection: whole.selection, selectionIds: whole.selectionIds, historyRows: whole.historyRows, usedAssets: whole.usedAssets,
         snapshotHtml: whole.snapshotHtml, photoAssets: whole.photoAssets,
         imageNameFields: [field1, field2], outputDpi: dpi, imageFormat: format, imageQuality: quality,
       }
@@ -1631,8 +1654,13 @@ const OPS = {
           ctx.emit('print:progress', { jobKey, phase, index: count, total: scope.rows.length })
         } catch { /* 进度事件异常不影响已保存的成品 */ }
       }
-      let imageSession
+      let imageSession, checkpoint, skipped = 0, finished = false
       try {
+        checkpoint = imageResume.begin({
+          datasetId: dsId, templateId: tplId, rows: scope.selection, field1, field2, format, quality,
+          outputDpi: dpi, outputDir: dir, allowIncomplete: p.allowIncomplete === true,
+        }, whole.datasetName + ' · ' + whole.templateName, scope.rows.length,
+          crypto.createHash('sha256').update(fingerprint).update(whole.snapshotHtml).digest('hex'), journal)
         imageSession = ctx.printer.createImageSession?.()
         task.cancelable = scope.rows.length > 1
         if (p.jobKey) progress('image-start')
@@ -1641,22 +1669,33 @@ const OPS = {
           task.cancelable = i < scope.rows.length - 1
           checkInputs()
           const row = scope.rows[i]
+          const done = checkpoint.verified(i, row[field1], row[field2])
+          if (done) {
+            count++
+            skipped++
+            files?.push(done)
+            progress('image-done')
+            if (skipped % 16 === 0) await new Promise(resolve => setImmediate(resolve))
+            continue
+          }
           const page = whole.renderImageRow(i)
           const savePath = await writeImage(row[field1], row[field2], temp => ctx.printer.exportPng(page.html, temp, {
             widthMm: spec.w, heightMm: spec.h, dpi, format, quality,
             imageSession, page, cropToCell: Boolean(whole.layout.enabled && !whole.layout.fold),
-          }))
+          }), (temp, target) => checkpoint.plan(i, temp, target))
+          checkpoint.record(i, savePath)
           files?.push(savePath)
           count++
           progress('image-done')
         }
-        if (!task.canceled) checkInputs(true)
+        if (!task.canceled) { checkInputs(true); finished = true }
       } catch (err) {
         recordFailedJob({ ...jobBase, status: 'failed', completedCount: count,
           detail: `已保存 ${count}/${whole.recordCount} 张 ${formatLabel}：${String(err.message || err)}` }, err)
         throw err
       } finally {
         printTasks.delete(jobKey)
+        try { checkpoint?.close(finished) } catch (err) { console.warn('[print] 清理续出记录失败', err) }
         try { imageSession?.close() } catch (err) { console.warn('[print] 关闭出图窗口失败', err) }
       }
       let job, recordWarning = ''
@@ -1667,7 +1706,7 @@ const OPS = {
       if (!canceled && printDomain.shouldMarkPrinted(whole.scope)) {
         try { dataset.markPrinted(dsId, 'images') } catch { recordWarning = '图片已导出，但数据集打印状态未保存，请勿重复导出。' }
       }
-      return { canceled, count, directory: dir, ...(files && { files }), dpi, format, quality, jobId: job?.id || '', jobKey, scope: whole.scope, recordWarning }
+      return { canceled, count, skipped, directory: dir, ...(files && { files }), dpi, format, quality, jobId: job?.id || '', jobKey, scope: whole.scope, recordWarning }
     },
   },
 
@@ -1694,7 +1733,7 @@ const OPS = {
       preflightFingerprint: { required: false, desc: '页面预检快照；数据、模板或照片关联变化时拒绝使用旧结果' },
     },
     run: async (p, ctx) => {
-      const checkInputs = await preparePrintInputs(p, p.outputDpi)
+      const { checkInputs } = await preparePrintInputs(p, p.outputDpi)
       const built = printDomain.buildBatchHtml(String(p.datasetId), String(p.templateId), p.rows, {
         outputDpi: p.outputDpi, requirePrintableFields: true, forBatches: true,
       })
@@ -1734,7 +1773,7 @@ const OPS = {
           totalRows: built.scope.total,
           partial: built.scope.partial,
           selection: built.selection,
-          selectionIds: built.selectionIds,
+          selectionIds: built.selectionIds, historyRows: built.historyRows, usedAssets: built.usedAssets,
           snapshotHtml: built.snapshotHtml,
           photoAssets: built.photoAssets,
           status: err && err.canceled ? 'canceled' : 'failed',
@@ -1765,7 +1804,7 @@ const OPS = {
         totalRows: built.scope.total,
         partial: built.scope.partial,
         selection: built.selection,
-        selectionIds: built.selectionIds,
+        selectionIds: built.selectionIds, historyRows: built.historyRows, usedAssets: built.usedAssets,
         snapshotHtml: built.snapshotHtml,
         photoAssets: built.photoAssets,
         status,
@@ -1870,7 +1909,7 @@ function call(name, params, ctx) {
   const c = normalizeCtx(ctx)
   if (op.write && !c.allowWrite) throw writeForbidden(name)
   assertCapabilities(name, op, c)
-  const release = op.write ? require('./data-lock.cjs').acquireForClient() : () => {}
+  const release = op.write ? operations.enterWrite(name, () => require('./data-lock.cjs').acquireForClient()) : () => {}
   try {
     let result = op.run(params || {}, c)
     if (op.write && c.photoProcessor && (name.startsWith('dataset:') || ['photo:commitSelection', 'photo:importFolder'].includes(name))) {

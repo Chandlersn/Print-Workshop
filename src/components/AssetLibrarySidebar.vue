@@ -17,7 +17,8 @@ const reportedMissing = new Set()
  * 点击素材时把 assetId 交给父组件，由它做「会话保护 + 一次性撤销」的入画板，
  * 本组件不碰 design / commit，避免两边撤销栈打架。
  */
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { trashNav } from '../lib/asset-trash.js'
 import { toUserMessage } from '../../electron/user-error.cjs'
 import { draftAssetIds } from '../lib/asset-drafts.js'
 import { formatBytes } from '../lib/format-bytes.cjs'
@@ -308,13 +309,25 @@ async function scanOrphans() {
     cleanupFailed.value = true; cleanupMessage.value = toUserMessage(err)
   } finally { cleanupBusy.value = '' }
 }
+watch(() => trashNav.change, async change => {
+  cleanupMessage.value = change.message
+  cleanupFailed.value = false
+  try {
+    if (change.action === 'restore') {
+      cancelPurge()
+      await refresh()
+      if (auditOpen.value && audit.value?.report) await restartAudit()
+    }
+    if (usageOpen.value) await readUsage()
+  } catch (err) { cleanupFailed.value = true; cleanupMessage.value = toUserMessage(err) }
+})
 async function confirmPurge() {
   const items = selectedOrphans.value
   if (!items.length || cleanupBusy.value) return
   cleanupBusy.value = '正在复核并清理…'
   try {
     const res = await pp.purgeAssetOrphans(items.map(i => i.hash), draftAssetIds(), items.map(i => i.fingerprint))
-    const parts = [`已清理 ${res.removed} 个孤立原件，实际释放 ${formatBytes(res.bytes)}`]
+    const parts = [`已移入回收站 ${res.removed} 个孤立原件`]
     if (res.kept) parts.push(`${res.kept} 个已有引用，已保留`)
     if (res.skipped) parts.push(`${res.skipped} 个已变化或校验异常，已跳过`)
     if (res.failed.length) parts.push(`${res.failed.length} 个清理不完整，请重新检查`)
@@ -382,6 +395,7 @@ onMounted(() => {
           <button v-if="!audit || !['starting', 'enumerating', 'checking', 'references'].includes(audit.phase)" data-testid="asset-audit-restart" :disabled="!!cleanupBusy" @click="restartAudit">完整检查</button>
           <button data-testid="asset-usage" :disabled="loading || usageBusy || !!cleanupBusy" @click="toggleUsage">{{ usageBusy ? '正在盘点…' : usageOpen ? '收起空间用量' : '查看空间用量' }}</button>
           <button class="maintenance-danger" data-testid="asset-cleanup" :disabled="loading || usageBusy || !!cleanupBusy || !!orphans.length" title="扫描并清理不被任何工程或素材库引用的孤立原件" @click="scanOrphans">清理未引用原件</button>
+          <button :disabled="!!cleanupBusy" @click="trashNav.request++">原件回收站</button>
         </div>
         <p v-if="cleanupBusy" role="status">{{ cleanupBusy }}</p>
         <p v-if="cleanupMessage" :class="{ 'asset-error': cleanupFailed }" :role="cleanupFailed ? 'alert' : 'status'">{{ cleanupMessage }}</p>
@@ -396,7 +410,7 @@ onMounted(() => {
             {{ orphanPage }} / {{ orphanPages }}
             <button :disabled="orphanPage === orphanPages" @click="orphanPage++">下一页</button>
           </p>
-          <p>将删除 {{ selection.size }} 个原件，预计释放 {{ formatBytes(selectedBytes) }}。<b>此操作不可恢复。</b></p>
+          <p>将 {{ selection.size }} 个原件移入回收站，共 {{ formatBytes(selectedBytes) }}。<b>永久删除后才释放原件空间。</b></p>
           <div class="asset-purge-actions">
             <button data-testid="asset-purge-confirm" :disabled="!!cleanupBusy || !selection.size" @click="confirmPurge">确认清理</button>
             <button data-testid="asset-purge-cancel" :disabled="!!cleanupBusy" @click="cancelPurge">取消</button>
@@ -404,7 +418,7 @@ onMounted(() => {
         </div>
         <div v-if="usageOpen && usage" class="asset-usage-row" data-testid="asset-usage-panel">
           <strong>本机资源占用</strong>
-          <p>原件去重后 {{ usage.uniqueOriginals }} 份，含副本占用 {{ formatBytes(usage.originalBytes) }}；缩略图 {{ formatBytes(usage.thumbnailBytes) }}；打印归档 {{ formatBytes(usage.archiveBytes) }}；导入暂存 {{ formatBytes(usage.stagingBytes) }}</p>
+          <p>原件去重后 {{ usage.uniqueOriginals }} 份，含副本占用 {{ formatBytes(usage.originalBytes) }}；缩略图 {{ formatBytes(usage.thumbnailBytes) }}；原件回收站 {{ formatBytes(usage.trashBytes) }}；打印归档 {{ formatBytes(usage.archiveBytes) }}；导入暂存 {{ formatBytes(usage.stagingBytes) }}</p>
           <p>可检查的孤立原件 {{ usage.orphanCount }} 份 · {{ formatBytes(usage.orphanBytes) }}（清理前会再次核对引用）</p>
           <div v-for="item in usage.datasets" :key="item.datasetId" class="asset-usage-row">
             <b>{{ item.name }}</b> · 照片 {{ item.photoCount }} 张 · 匹配 {{ item.matchedPeople }}/{{ item.rowCount }} 人<br>

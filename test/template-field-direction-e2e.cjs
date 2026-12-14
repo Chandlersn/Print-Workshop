@@ -40,6 +40,7 @@ app.whenReady().then(async () => {
   await ui.loadFile(path.join(ROOT, 'dist/index.html'))
   await wait(`!![...document.querySelectorAll('.nav-label')].find(e=>e.textContent.trim()==='模板')`, 'navigation')
   await clickText('.nav-label', '模板')
+  await wait(`!!document.querySelector('.tpl-tabs [role="tab"]')`, 'template tabs')
   await clickText('[role="tab"]', '常用')
   await wait(`!!document.querySelector('.tpl-name')`, 'template list')
   await clickText('.tpl-name', '方向测试')
@@ -77,6 +78,12 @@ app.whenReady().then(async () => {
     const measure = await preview.webContents.executeJavaScript(`(() => { const f=document.querySelector('.pf'), frame=f.closest('.cell, .fold-half');return {ratio:f.getBoundingClientRect().width/frame.getBoundingClientRect().width, glyphs:f.querySelectorAll('.vertical-right').length} })()`)
     assert.ok(Math.abs(measure.ratio - tpl.fields[0].boxWidth / 100) < 0.002 && measure.glyphs === 2, layout.mode)
   }
+  const auto = { ...tpl, fields: [{ column:'name', x:10, y:20, boxWidth:10, fontSize:30, minFontSize:7, fitMode:'wrap',maxLines:2 }] }
+  const wrapped = require('../electron/render-engine.cjs').buildHtml(auto, [{ name:'四字姓名测试' }], { withToolbar:false })
+  await preview.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(wrapped))
+  const measured = await preview.webContents.executeJavaScript(`(() => { const field = document.querySelector('.pf')
+    return { fits:field.scrollWidth <= field.clientWidth + 1, lines:field.querySelectorAll('br').length + 1, pt:parseFloat(field.style.fontSize) } })()`)
+  assert.ok(measured.fits && measured.lines === 2 && measured.pt >= 7 && measured.pt < 30, JSON.stringify(measured))
   preview.destroy()
   store.saveJson('templates', [...store.loadJson('templates'), { ...tpl, id: 'tpl_overflow', fields: [{ ...tpl.fields[0], y: 98 }] }])
   assert.ok(require('../electron/print.cjs').validateBatch('ds_fields', 'tpl_overflow').issues.some(issue => issue.overlong === 2), 'vertical overflow is reported')
