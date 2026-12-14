@@ -235,8 +235,30 @@ async function main() {
   await evaluate(`document.querySelector('.history-trigger').click()`)
   await waitFor(`!!document.querySelector('.history-modal .job-table')`, 'history dialog')
   check(await evaluate(`getComputedStyle(document.querySelector('.history-mask')).position==='fixed'`), 'history opens in fixed overlay, not preview layout')
-  fs.writeFileSync(path.join(output, 'history-ui.png'), (await ui.webContents.capturePage()).toPNG())
-  check(await evaluate(`document.querySelector('.history-modal').getBoundingClientRect().width > 900`), 'desktop history dialog is wide enough for the table')
+  // A Windows runner may clamp a hidden window to the virtual screen, especially at 125% DPI.
+  // Set the actual CSS viewport for each case, then restore the normal display for export tests.
+  const viewport = ui.webContents.debugger
+  viewport.attach('1.3')
+  try {
+    for (const width of [1280, 816]) {
+      await viewport.sendCommand('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: displayScale, mobile: false })
+      await waitFor(`innerWidth === ${width}`, 'history viewport ' + width)
+      const rect = await evaluate(`(() => {
+        const { width, left, right } = document.querySelector('.history-modal').getBoundingClientRect()
+        const wrap = document.querySelector('.history-table-wrap')
+        return { width, left, right, scrollable: wrap.scrollWidth > wrap.clientWidth && getComputedStyle(wrap).overflowX === 'auto' }
+      })()`)
+      check(rect.left >= 0 && rect.right <= width, 'history dialog fits viewport ' + width)
+      if (width === 1280) {
+        check(rect.width > 900, 'desktop history dialog is wide enough for the table')
+        const capture = await viewport.sendCommand('Page.captureScreenshot', { format: 'png' })
+        fs.writeFileSync(path.join(output, 'history-ui.png'), Buffer.from(capture.data, 'base64'))
+      } else check(rect.scrollable, 'narrow history dialog scrolls the table horizontally')
+    }
+  } finally {
+    await viewport.sendCommand('Emulation.clearDeviceMetricsOverride')
+    viewport.detach()
+  }
   await evaluate(`document.querySelector('.history-head > button').click()`)
   await waitFor(`!document.querySelector('.history-modal')`, 'history closed')
   check(await evaluate(`!document.querySelector('.history-modal')`), 'close button hides history dialog')
