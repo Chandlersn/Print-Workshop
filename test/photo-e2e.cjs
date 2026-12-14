@@ -358,12 +358,15 @@ app.whenReady().then(async () => {
   ok(await evaluate(`document.querySelectorAll('[data-testid="print-photo-edit"] .photo-edit-hint').length === 1 && document.querySelector('[data-testid="print-photo-edit"]').textContent.includes('方向键')`), '照片调整只显示一条操作提示')
   fs.writeFileSync(path.join(artifacts, 'portrait-photo-adjust-layout.png'), (await ui.webContents.capturePage()).toPNG())
   const initialWindowSize = ui.getSize()
+  // Windows 可能按虚拟桌面大小限制初始窗口。对照缩放前的实际视口，兼容边框和 DPI 取整。
+  const [initialWidth, initialHeight] = await evaluate('[innerWidth, innerHeight]')
   ui.setSize(1000, 800)
   await waitFor(() => evaluate(`window.innerWidth <= 1000`), '较窄窗口布局')
   ok(await evaluate(`(() => { const panel=document.querySelector('[data-testid="print-photo-edit"]'), r=panel.getBoundingClientRect(); return r.left>=0 && r.right<=innerWidth && panel.querySelector('[data-testid="print-photo-reset"]').getBoundingClientRect().right<=r.right })()`), '较窄窗口下调整提示和恢复按钮仍在页面内')
   fs.writeFileSync(path.join(artifacts, 'portrait-photo-adjust-narrow.png'), (await ui.webContents.capturePage()).toPNG())
   ui.setSize(...initialWindowSize)
-  await waitFor(() => evaluate(`window.innerWidth >= 1300`), '恢复窗口尺寸')
+  await waitFor(() => evaluate(`Math.abs(innerWidth - ${initialWidth}) <= 1 && Math.abs(innerHeight - ${initialHeight}) <= 1`),
+    `恢复窗口尺寸 ${initialWidth} × ${initialHeight}`)
   ok(true, '无需预选，真实鼠标拖动照片后手动保存')
   const firstWidth = readEdit().size.w
   await dragPreviewPhoto('[data-photo-resize="se"]',16,12)
