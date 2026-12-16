@@ -204,7 +204,8 @@ app.whenReady().then(async () => {
   await wait(`Boolean(document.querySelector('[data-testid="photo-processing-preview"]')?.complete && document.querySelector('[data-testid="photo-processing-preview"]')?.naturalWidth===256 && !document.querySelector('[data-testid="photo-processing-apply"]').disabled)`, 'sample processing preview')
   ok(await evaluate(`document.querySelector('[data-testid="photo-processing-sample"]').options.length===3`), 'Samples follow matched records, including repeated photos')
   await click('[data-testid="photo-processing-apply"]')
-  await wait(`document.querySelector('[data-testid="photo-processing-panel"]').textContent.includes('已应用到 2 张不同照片')`, 'batch application')
+  await wait(`document.querySelector('#photo-feedback .processing-notice[role=status]')?.textContent.includes('已应用到 2 张不同照片')`, 'batch application')
+  ok(await evaluate(`getComputedStyle(document.querySelector('#photo-feedback .notice-text')).pointerEvents === 'none'`), 'Batch feedback leaves photo controls interactive')
   const state = processing.inspect('ds_processed', host).state
   await evaluate(`document.querySelector('[data-testid="photo-processing-panel"]').scrollIntoView({block:'start'})`)
   fs.mkdirSync(path.join(ROOT,'.workbuddy-ai/tmp/photo-processing'),{recursive:true})

@@ -8,28 +8,37 @@ const props = defineProps({
 })
 const emit = defineEmits(['resize', 'finish', 'invalid'])
 const draft = ref(null)
+// 同一轮输入内，父组件传回的 value 可能仍是旧值。用最后一次有效输入去重，
+// 例如 297 → 300 → 297 必须把最后的 297 也交给画布。
+let accepted = props.value
 watch(() => props.value, value => {
-  if (Number(draft.value) !== value) draft.value = null
+  if (accepted !== value) draft.value = null
+  accepted = value
 })
+function resize(n) {
+  if (n === accepted) return
+  accepted = n
+  emit('resize', n)
+}
 function valid(n) {
   return Number.isFinite(n) && n >= props.min && n <= props.max && (props.step !== 1 || Number.isInteger(n))
 }
 function input(event) {
   draft.value = event.target.value
   const n = event.target.valueAsNumber
-  if (valid(n) && n !== props.value) emit('resize', n)
+  if (valid(n)) resize(n)
 }
 function commit(event) {
   const n = event.target.valueAsNumber
   draft.value = null
   if (valid(n)) {
-    if (n !== props.value) emit('resize', n)
+    resize(n)
   } else if (props.step === 1 && Number.isFinite(n) && n > 0) {
     const clamped = Math.min(props.max, Math.max(props.min, Math.round(n)))
     event.target.value = String(clamped)
-    if (clamped !== props.value) emit('resize', clamped)
+    resize(clamped)
   } else {
-    event.target.value = String(props.value)
+    event.target.value = String(accepted)
     if (Number.isFinite(n)) emit('invalid')
   }
 }

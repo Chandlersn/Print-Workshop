@@ -122,6 +122,12 @@ jobs:
       - name: 内置模板预览、图层转换与 PDF 输出
         shell: bash
         run: mkdir -p e2e-logs && npm run test:builtin-templates-e2e 2>&1 | tee e2e-logs/11-builtin-templates-e2e.log
+      - name: 报错后继续编辑、万行名单和画布实时调节
+        shell: bash
+        run: mkdir -p e2e-logs && npm run test:interaction-e2e 2>&1 | tee e2e-logs/12-interaction-e2e.log
+      - name: 名单直达预览、范围保护和编辑竞态
+        shell: bash
+        run: mkdir -p e2e-logs && npm run test:roster-preview-e2e 2>&1 | tee e2e-logs/13-roster-preview-e2e.log
       # 测试自己会往 .workbuddy-ai/tmp/<…> 写失败截图与量测（design-e2e 失败时存 failure.png）。
       # 那是**隐藏目录**，而 upload-artifact 默认不收隐藏文件，所以先搬到非隐藏的 e2e-logs/ 再传。
       - name: 收拢失败现场

@@ -118,9 +118,10 @@ console.log('== 3. 前端静态核查：异步失败必须可见 ==')
 {
   const pv = printView()
   const refreshBody = pv.slice(pv.indexOf('async function refreshAll'), pv.indexOf('async function rebuildPreview'))
-  ok(/catch/.test(refreshBody), 'refreshAll 至少有一处 catch')
-  ok((refreshBody.match(/catch/g) || []).length >= 3, '三个清单各自 catch（一个失败不拖垮整页）',
-    (refreshBody.match(/catch/g) || []).length)
+  ok(['listDatasets', 'listTemplates', 'listJobs'].every(name => refreshBody.includes(name + '()')),
+    '刷新包含名单、模板和打印历史')
+  ok(/Promise\.allSettled\(/.test(refreshBody) && /result\.status === 'fulfilled'/.test(refreshBody)
+    && /toUserMessage\(result\.reason\)/.test(refreshBody), '清单分别处理成功和失败，失败原因转成可读提示')
   ok(/say\(/.test(refreshBody), '失败时给用户可见提示（不静默）')
 
   const execBody = pv.slice(pv.indexOf('async function execute'), pv.indexOf('async function openSnapshot'))

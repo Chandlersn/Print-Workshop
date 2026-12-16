@@ -10,9 +10,35 @@ delete process.env.PRINTPRESS_ASSET_DIR
 app.setPath('userData', path.join(tmp, 'userData'))
 app.disableHardwareAcceleration()
 app.on('window-all-closed', () => {})
-const timeout = setTimeout(() => app.exit(1), 60000)
+const rounds = process.argv.includes('--stress') ? 200 : 10
+const timeout = setTimeout(() => app.exit(1), rounds > 10 ? 180000 : 60000)
 let ui
 const evaluate = code => ui.webContents.executeJavaScript(code)
+// 由渲染进程执行，计时包含 Vue 更新和几何读取。每十次让出事件循环，
+// 让定时器、尺寸观察器和草稿持久化在连续编辑期间也能运行。
+function sampler(layout, rounds) {
+  const p95 = {}
+  async function input(el, value, change = false) {
+    el.value = value
+    el.dispatchEvent(new Event('input', { bubbles:true }))
+    if (change) el.dispatchEvent(new Event('change', { bubbles:true }))
+    await Promise.resolve()
+  }
+  async function median(name, update) {
+    const times = []
+    for (let i = 0; i < rounds; i++) {
+      if (i && i % 10 === 0) await new Promise(resolve => setTimeout(resolve, 0))
+      const start = performance.now()
+      await update(i)
+      layout()
+      times.push(performance.now() - start)
+    }
+    times.sort((a, b) => a - b)
+    if (rounds > 10) p95[name] = times[Math.ceil(rounds * .95) - 1]
+    return times[Math.floor(rounds / 2)]
+  }
+  return { input, median, p95 }
+}
 async function wait(condition) {
   for (let i = 0; i < 250; i++) {
     if (await evaluate(condition)) return
@@ -60,36 +86,21 @@ async function run() {
     const canvas = () => one('.canvas').getBoundingClientRect()
     const width = one('[title="纸张宽度（mm）"]'), height = one('[title="纸张高度（mm）"]')
     const item = one('[title="成品宽度（mm）"]')
-    async function input(el, value, change = false) {
-      el.value = value
-      el.dispatchEvent(new Event('input', { bubbles:true }))
-      if (change) el.dispatchEvent(new Event('change', { bubbles:true }))
-      await Promise.resolve()
-    }
-    async function median(update) {
-      const times = []
-      for (let i = 0; i < 10; i++) {
-        const start = performance.now()
-        await update(i)
-        canvas()
-        times.push(performance.now() - start)
-      }
-      return times.sort((a,b) => a-b)[5]
-    }
+    const { input, median, p95 } = (${sampler})(canvas, ${rounds})
     const plus = one('[aria-label="放大画布"]'), minus = one('[aria-label="缩小画布"]')
-    const zoom = () => median(async i => {
+    const zoom = name => median(name, async i => {
       ;(i % 2 ? minus : plus).click()
       await Promise.resolve()
       if (canvas().width !== (i % 2 ? 760 : 950)) throw Error('zoom was deferred')
     })
-    const zoomMs = await zoom()
+    const zoomMs = await zoom('zoomMs')
     const controlTop = width.getBoundingClientRect().top
     await input(one('[data-testid="template-guide-position"]'), 12345)
     one('[data-testid="template-guide-add"]').click()
     await Promise.resolve()
     if (!one('.notice.error')) throw Error('warning did not appear')
     if (Math.abs(width.getBoundingClientRect().top - controlTop) > 1) throw Error('notice moved the paper controls')
-    const errorZoomMs = await zoom()
+    const errorZoomMs = await zoom('errorZoomMs')
     const slider = one('.canvas-zoom-slider')
     for (const control of [width, height, item, slider, plus]) {
       const r = control.getBoundingClientRect()
@@ -98,16 +109,39 @@ async function run() {
     await input(slider, 150)
     if (Math.abs(canvas().width - 1140) > 0.1) throw Error('template slider')
     await input(slider, 100)
-    const pageMs = await median(i => input(width, i % 2 ? 290 : 291, true))
+    const pageMs = await median('pageMs', i => input(width, i % 2 ? 290 : 291, true))
+    await Promise.all([input(width, 291), input(width, 290)])
+    if (width.value !== '290' || Math.abs(canvas().height - 760) > 0.1) throw Error('rapid paper input lost the last value')
     const updates = []
     const firstField = one('.field-box')
-    const itemMs = await median(async i => {
+    const itemMs = await median('itemMs', async i => {
       const start = performance.now()
       await input(item, i % 2 ? 15 : 16, true)
       updates.push(performance.now() - start)
     })
     if (one('.field-box') !== firstField) throw Error('field remounted')
-    const itemUpdateMs = updates.sort((a,b) => a-b)[5]
+    const itemUpdateMs = updates.sort((a,b) => a-b)[Math.floor(updates.length / 2)]
+    const offset = field => field.getBoundingClientRect().left - field.closest('.canvas-cell').getBoundingClientRect().left
+    const original = offset(firstField)
+    const lastField = one('.canvas-cell:last-child .field-box')
+    firstField.dispatchEvent(new PointerEvent('pointerdown', { bubbles:true, button:0, clientX:120, clientY:60 }))
+    await Promise.resolve()
+    let previous = original
+    const gridDragMs = await median('gridDragMs', async i => {
+      window.dispatchEvent(new PointerEvent('pointermove', { clientX:i % 2 ? 142 : 128, clientY:60 }))
+      await Promise.resolve()
+      const next = offset(firstField)
+      if (Math.abs(next - previous) <= 1) throw Error('grid drag stalled')
+      if (Math.abs(next - offset(lastField)) > 0.1) throw Error('grid drag not mirrored')
+      previous = next
+    })
+    window.dispatchEvent(new PointerEvent('pointerup'))
+    if (offset(firstField) <= original + 1) throw Error('grid drag stalled')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key:'z', ctrlKey:true }))
+    await Promise.resolve()
+    if (Math.abs(offset(firstField) - original) > 0.1) throw Error('grid drag undo')
+    one('.canvas').dispatchEvent(new PointerEvent('pointerdown', { bubbles:true, button:0 }))
+    await Promise.resolve()
     width.focus()
     await input(width, '')
     const cleared = canvas().height
@@ -127,7 +161,7 @@ async function run() {
     await input(item, 20)
     if (document.querySelectorAll('.canvas-cell').length !== liveCells || !one('.field-box')?.textContent.includes('测试名单')) throw Error('grid did not recover')
     const notice = !!one('.notice.error')
-    return { zoomMs, errorZoomMs, pageMs, itemMs, itemUpdateMs, cleared, partial, liveWidth, liveHeight, liveCells, fontPx, notice }
+    return { zoomMs, errorZoomMs, pageMs, itemMs, itemUpdateMs, gridDragMs, p95, cleared, partial, liveWidth, liveHeight, liveCells, fontPx, notice }
   })()`)
   console.log(JSON.stringify(metrics))
   assert.ok(Math.abs(metrics.cleared - 760) < 0.1)
@@ -167,23 +201,8 @@ async function run() {
     const [w,h] = document.querySelectorAll('.board-settings input[type=number]')
     const stage = () => document.querySelector('.design-stage').getBoundingClientRect()
     const plus = document.querySelector('button[title="放大"]'), minus = document.querySelector('button[title="缩小"]')
-    async function input(el, value, change = false) {
-      el.value = value
-      el.dispatchEvent(new Event('input', { bubbles:true }))
-      if (change) el.dispatchEvent(new Event('change', { bubbles:true }))
-      await Promise.resolve()
-    }
-    async function median(update) {
-      const times = []
-      for (let i = 0; i < 10; i++) {
-        const start = performance.now()
-        await update(i)
-        stage()
-        times.push(performance.now() - start)
-      }
-      return times.sort((a,b) => a-b)[5]
-    }
-    const zoomMs = await median(i => (i % 2 ? minus : plus).click())
+    const { input, median, p95 } = (${sampler})(stage, ${rounds})
+    const zoomMs = await median('zoomMs', i => (i % 2 ? minus : plus).click())
     const slider = document.querySelector('.board-zoom')
     for (const control of [w, h, slider, plus]) {
       const r = control.getBoundingClientRect()
@@ -193,7 +212,10 @@ async function run() {
     if (Math.abs(stage().width - 1080) > 0.1) throw Error('design slider')
     await input(slider, 100)
     w.focus()
-    const widthMs = await median(i => input(w, i % 2 ? 297 : 300, true))
+    const widthMs = await median('widthMs', i => input(w, i % 2 ? 297 : 300, true))
+    const beforeBurst = stage().height
+    await Promise.all([input(w, 300), input(w, 297)])
+    if (w.value !== '297' || Math.abs(stage().height - beforeBurst) > 0.1) throw Error('rapid board input lost the last value')
     await input(w, '')
     const initial = stage().height
     await input(w, 31)
@@ -220,20 +242,26 @@ async function run() {
     await Promise.resolve()
     await input(h, 3000, true)
     if (h.value !== '220.5' || !document.querySelector('.notice.error')) throw Error('invalid height')
+    const close = document.querySelector('.notice.error .notice-close')
+    close.dispatchEvent(new PointerEvent('pointerdown', { bubbles:true, cancelable:true }))
+    close.click()
+    await Promise.resolve()
+    if (!document.querySelector('[data-testid=asset-missing-dialog]')) throw Error('closing an error closed the asset library')
     const hit = document.querySelector('[data-canvas-layer-id=box0]')
     const layer = () => document.querySelector('.design-stage [data-design-layer=box0]').getBoundingClientRect()
     const left = layer().left
     hit.dispatchEvent(new PointerEvent('pointerdown', { button:0, clientX:100, clientY:50, bubbles:true }))
     await Promise.resolve()
-    const dragMs = await median(async i => {
-      window.dispatchEvent(new PointerEvent('pointermove', { clientX:120+i, clientY:50, altKey:true }))
+    const dragMs = await median('dragMs', async i => {
+      const step = i % 10
+      window.dispatchEvent(new PointerEvent('pointermove', { clientX:120+step, clientY:50, altKey:true }))
       await Promise.resolve()
-      if (Math.abs(layer().left - left - 20-i) > 0.1) throw Error('drag not applied')
+      if (Math.abs(layer().left - left - 20-step) > 0.1) throw Error('drag not applied')
     })
     window.dispatchEvent(new PointerEvent('pointercancel'))
     await Promise.resolve()
     if (Math.abs(layer().left - left) > 0.1) throw Error('cancel drag')
-    return { zoomMs, widthMs, dragMs, initial, liveWidth, liveHeight, gradientX, rootHeight:root.height, undoWidth, redoWidth, notice }
+    return { zoomMs, widthMs, dragMs, p95, initial, liveWidth, liveHeight, gradientX, rootHeight:root.height, undoWidth, redoWidth, notice }
   })()`)
   console.log(JSON.stringify(board))
   assert.ok(Math.abs(board.initial - 720 * 210 / 297) < 0.1)

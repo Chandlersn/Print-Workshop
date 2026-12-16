@@ -65,6 +65,8 @@ app.whenReady().then(async () => {
   ipcMain.handle('app:meta', () => ({ version: 'test' }))
   assert.equal(builtinFonts.length, 5)
   assert.throws(() => fontPath('../fonts.cjs'))
+  const upload = path.join(require('../electron/fonts.cjs').fontUploadDir(), 'UploadTest.ttf')
+  fs.copyFileSync(fontPath(builtinFonts[0].file), upload)
   const win = new BrowserWindow({ show: false, width: 900, height: 1220, webPreferences: {
     preload: path.join(root, 'electron/preload.cjs'), sandbox: false, contextIsolation: true, offscreen: true, backgroundThrottling: false,
   } })
@@ -77,6 +79,26 @@ app.whenReady().then(async () => {
   assert.equal(await evaluate(`document.querySelectorAll('[data-testid="builtin-font"]').length`), 5)
   const editor = await specimens(win)
   assert.equal(new Set(editor).size, 5, '五款字体应渲染出不同的中文字形')
+  const uploaded = `[...document.fonts].filter(f => f.family === 'UploadTest')`
+  const switchPage = label => evaluate(`[...document.querySelectorAll('.nav-label')].find(el => el.textContent.trim() === '${label}').click()`)
+  async function waitFor(condition) {
+    for (let i = 0; i < 150; i++) {
+      if (await evaluate(condition)) return
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    throw Error(condition)
+  }
+  assert.equal(await evaluate(`document.fonts.load('24px UploadTest', '春').then(faces => { window.testFace = faces[0]; return faces.length })`), 1)
+  await switchPage('底图制作')
+  await waitFor("!!document.querySelector('.design-stage')")
+  assert.ok(await evaluate(`${uploaded}.length === 1 && ${uploaded}[0] === window.testFace`), '切换编辑器重用同一个字体实例')
+  fs.copyFileSync(fontPath(builtinFonts[1].file), upload)
+  await switchPage('模板')
+  await waitFor(`${uploaded}.length === 1 && ${uploaded}[0] !== window.testFace`)
+  assert.equal(await evaluate(`document.fonts.load('24px UploadTest', '春').then(faces => faces.length)`), 1, '同名替换后只加载新版本')
+  require('../electron/fonts.cjs').deleteFont('UploadTest.ttf')
+  await switchPage('底图制作')
+  await waitFor(`${uploaded}.length === 0`)
   const tpl = { pageSize: { id: 'custom', w: 210, h: 297 }, fields: builtinFonts.map((f, i) => ({
     column: 'name', x: 9, y: 12 + i * 15, fontFamily: f.family, fontSize: 25, bold: i === 1,
   })) }

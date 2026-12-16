@@ -3,6 +3,7 @@ import { draftAssetIds } from '../lib/asset-drafts.js'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { toUserMessage } from '../../electron/user-error.cjs'
 import ConfirmDialog from './ConfirmDialog.vue'
+import FeedbackNotice from './FeedbackNotice.vue'
 import { photoProcessingChanged } from '../lib/photo-processing.js'
 
 const props = defineProps({ datasetId: { type: String, required: true }, dataset: Object, columns: { type: Array, required: true }, matchColumn: { type: String, default: '' }, embedded: Boolean })
@@ -44,16 +45,32 @@ watch([filter, search, page, lastIssueRow, identifierKey], saveTableState)
 // Thumbnails are optional caches; fall back to the managed original once on load failure.
 const photoStates = ref({})
 const photoUrl = row => `pp://media/${row.processedAssetId || row.assetId}`
-const fileByAsset = computed(() => new Map((result.value?.files || []).filter(f => !f.error).map(f => [f.assetId, f])))
+// 报告只在导入或刷新时替换。选择、翻页和图片加载失败都无需重扫整份清单。
+const fileSummary = computed(() => {
+  const byAsset = new Map(), skipped = []
+  let imported = 0, failed = 0
+  for (const file of result.value?.files || []) {
+    if (file.error) {
+      failed++
+      if (skipped.length < 100) skipped.push(file)
+    } else if (file.assetId) {
+      byAsset.set(file.assetId, file)
+      imported++
+    }
+  }
+  const ignored = result.value?.ignored || []
+  skipped.push(...ignored.slice(0, 100 - skipped.length))
+  return { byAsset, imported, skipped, skippedCount:failed + ignored.length }
+})
 const rowPhotoUrl = row => {
   if (row.processedAssetId && row.processedAssetId !== row.assetId) return photoUrl(row)
-  const file = fileByAsset.value.get(row.assetId)
+  const file = fileSummary.value.byAsset.get(row.assetId)
   return file?.thumbFile && !photoStates.value[row.assetId] ? `pp://media/${file.thumbFile}` : photoUrl(row)
 }
 function onPhotoError(event, row) {
   // Several rows may share one photo; ignore errors from a thumbnail already replaced.
   if (event.currentTarget.src !== rowPhotoUrl(row)) return
-  const file = fileByAsset.value.get(row.assetId)
+  const file = fileSummary.value.byAsset.get(row.assetId)
   photoStates.value[row.assetId] = file?.thumbFile && !photoStates.value[row.assetId] ? 'original' : 'failed'
 }
 let generation = 0
@@ -62,11 +79,16 @@ const labels = { matched: '已匹配', empty: '未填写', missing: '找不到�
 const issueStatuses = ['empty', 'missing', 'ambiguous', 'invalid', 'broken']
 const taskLabels = { completed: '已完成', recovered: '重启后已完成收尾', 'rolled-back-after-restart': '重启后已回滚', 'rolled-back': '已回滚', canceled: '已取消', 'published-recovery-pending': '已提交，等待恢复', 'recovery-pending': '等待清理恢复', 'recovery-failed': '恢复失败' }
 const latestTask = computed(() => taskHistory.value[0] || null)
-const searchIndex = computed(() => (dsDetail.value?.rows || []).map(row => props.columns
-  .map(item => String(row[item.key] ?? '')).join('\u0000').normalize('NFC').toLocaleLowerCase()))
+const searchIndex = computed(() => {
+  const keys = props.columns.map(item => item.key)
+  return (dsDetail.value?.rows || []).map(row => keys
+    .map(key => String(row[key] ?? '')).join('\u0000').normalize('NFC').toLocaleLowerCase())
+})
 const filtered = computed(() => {
   const query = searchDebounced.value.trim().normalize('NFC').toLocaleLowerCase()
-  return (result.value?.results || []).filter(row =>
+  const rows = result.value?.results || []
+  if (!query && filter.value === 'all') return rows
+  return rows.filter(row =>
     (filter.value === 'all' || filter.value === 'problems' && row.status !== 'matched' || row.status === filter.value)
     && (!query || searchIndex.value[row.rowIndex]?.includes(query)))
 })
@@ -123,9 +145,8 @@ async function refresh() {
   }
 }
 function togglePhoto(name, checked) {
-  const next = new Set(selectedPhotos.value)
-  if (checked) next.add(name); else next.delete(name)
-  selectedPhotos.value = next
+  if (checked) selectedPhotos.value.add(name)
+  else selectedPhotos.value.delete(name)
 }
 function selectFiltered() { selectedPhotos.value = new Set([...selectedPhotos.value, ...filteredPhotoNames.value]) }
 function askDelete(all = false) { pendingDelete.value = { all, names: all ? [] : [...selectedPhotos.value] } }
@@ -265,10 +286,12 @@ async function cancelImport() {
       </div>
       <p v-if="!column" class="photo-note">请先到数据页，点击姓名、编号或其他列头的“配图”开关。每份名单只能启用一列；再次点击可关闭。</p>
       <p v-if="busy" role="status">{{ progress?.stage === 'scanning' ? '正在扫描照片目录…' : progress ? `已处理 ${progress.done} / ${progress.total}：${progress.name}` : '正在选择照片文件夹…' }}</p>
-      <p v-if="loading" role="status">正在检查所选文件夹并计算关联变化，尚未写入照片…</p>
+      <p v-if="loading && !result" role="status">正在检查所选文件夹并计算关联变化，尚未写入照片…</p>
       <p v-if="latestTask" class="photo-note">最近任务：{{ taskLabels[latestTask.state] || latestTask.state }} · {{ latestTask.updatedAt?.replace('T', ' ').slice(0, 19) }}<span v-if="latestTask.error"> · {{ toUserMessage(latestTask.error) }}</span></p>
-      <p v-if="error" class="photo-error" role="alert">{{ error }}</p>
-      <p v-if="notice" class="photo-note" role="status">{{ notice }}</p>
+      <Teleport to="#photo-feedback" :disabled="!embedded">
+        <FeedbackNotice :stacked="embedded" :class="error ? 'photo-error' : 'photo-note'"
+          :error="error" :message="notice" @close="error ? error = '' : notice = ''" />
+      </Teleport>
       <section v-if="pendingSelection" class="photo-plan" aria-label="导入预检结果">
         <h3>{{ pendingSelection.preview.mode === 'append' ? '补充结果预览' : '替换结果预览' }}</h3>
         <p>文件夹：{{ pendingSelection.preview.folderName }} · {{ pendingSelection.preview.candidateCount }} 个匹配候选。以下按文件名和内容哈希预估；图片解码异常仍会在导入时跳过。</p>
@@ -289,13 +312,13 @@ async function cancelImport() {
           <button class="btn-primary" @click="commitImport">{{ pendingSelection.preview.mode === 'append' ? '开始补充' : '确认替换并导入' }}</button>
         </footer>
       </section>
-      <template v-if="result && !loading">
+      <template v-if="result">
         <p v-if="!result.imported" class="photo-note">尚未扫描照片文件夹，当前匹配数为 0 不代表 PNG 匹配失败。请点击“导入照片”选择文件夹，再在预览中点击“开始补充”。名单可填写 1001、1001.jpg、1001.png 或 子目录/1001.png；同名多图会报告冲突。</p>
         <div class="photo-report">
           <p class="photo-note photo-match-summary">{{ result.imported ? `来源：${result.folderName}` : '尚未导入照片' }} · 匹配 {{ result.counts.matched }} / {{ result.total }} 行 · 待处理 {{ result.blocking }} 行 · 未填写 {{ result.counts.empty }} 行</p>
-          <p class="photo-note">已入库 {{ result.files.filter(f => f.assetId && !f.error).length }} 张 · 已跳过 {{ result.ignored.length + result.files.filter(f => f.error).length }} 个文件。切换配图列后，新匹配的照片需重新选择文件夹导入。</p>
+          <p class="photo-note">已入库 {{ fileSummary.imported }} 张 · 已跳过 {{ fileSummary.skippedCount }} 个文件。切换配图列后，新匹配的照片需重新选择文件夹导入。</p>
           <p v-if="result.duplicates.length" class="photo-warning">{{ result.duplicates.length }} 张照片被多行共用，请确认是否符合预期。<span v-for="(group, i) in result.duplicates.slice(0, 10)" :key="i"> 第 {{ group.rowIndexes.slice(0, 10).map(n => n + 1).join('、') }} 行{{ group.rowIndexes.length > 10 ? '等' : '' }}；</span></p>
-          <details v-if="result.ignored.length || result.files.some(f => f.error)"><summary>查看跳过或无法导入的文件</summary><ul><li v-for="(file, i) in [...result.files.filter(f => f.error), ...result.ignored].slice(0, 100)" :key="i">{{ file.name }}：{{ toUserMessage(file.error || file.reason) }}</li></ul><p>最多显示前 100 项；补充模式保留已有照片，替换操作会用本次匹配结果重建清单。</p></details>
+          <details v-if="fileSummary.skippedCount"><summary>查看跳过或无法导入的文件</summary><ul><li v-for="(file, i) in fileSummary.skipped" :key="i">{{ file.name }}：{{ toUserMessage(file.error || file.reason) }}</li></ul><p>最多显示前 100 项；补充模式保留已有照片，替换操作会用本次匹配结果重建清单。</p></details>
           <div class="photo-actions photo-table-tools">
             <input v-model="search" class="photo-search" type="search" placeholder="搜索姓名、编号或配图值" aria-label="搜索照片记录" />
             <label>显示 <select v-model="filter" aria-label="照片状态筛选">

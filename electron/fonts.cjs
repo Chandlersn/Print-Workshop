@@ -101,7 +101,10 @@ function uploadedFonts() {
     .filter((f) => FONT_EXTS.has(path.extname(f).toLowerCase()))
     .map((f) => {
       const family = f.replace(/\.[^.]+$/, '')
-      return { family, cssFamily: normalizeFamily(family), file: f }
+      // 同名上传会覆盖文件。两个编辑器按文件版本共用字体，不能仅按名称判断。
+      const stat = fs.statSync(path.join(UPLOAD_DIR, f), { bigint:true, throwIfNoEntry:false })
+      const revision = stat ? stat.ctimeNs + '-' + stat.mtimeNs + '-' + stat.size : ''
+      return { family, cssFamily: normalizeFamily(family), file: f, revision }
     })
 }
 

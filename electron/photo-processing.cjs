@@ -312,9 +312,11 @@ async function review({ datasetId, templateId, previewRows }) {
     design = require('./render-engine.cjs').resolveTemplateDesign(template)
     layers = design?.layers.filter(layer => layer.variable && layer.visible && !layer.editorOnly) || []
   }
-  const known = new Map(), meta = details(ds), rows = []
+  // report 刚验证过原件，只有另存的处理图还需单独核查。
+  const known = new Map(report.files.filter(f => f.width && f.height && !f.error).map(f => [f.assetId, f]))
+  const rows = []
   for (const row of report.results) {
-    const rowId = ds.recordIds[row.rowIndex], processing = row.status === 'matched' ? meta(row.assetId, rowId) : null
+    const rowId = ds.recordIds[row.rowIndex], processing = row.processing
     const issues = []
     if (row.status !== 'matched') issues.push({ code: row.status, message: ({ empty: '未填写照片名', missing: '找不到照片', ambiguous: '同名冲突', invalid: '照片名称无效', broken: '照片不可用' })[row.status], blocking: !['empty','missing'].includes(row.status) })
     if (row.processingError) issues.push({ code: 'pending', message: row.processingError, blocking: true })

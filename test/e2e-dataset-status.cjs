@@ -151,8 +151,8 @@ app.whenReady().then(async () => {
   await evaluate(`[...document.querySelectorAll('.ds-item.printed')].find(el => el.querySelector('.ds-meta').textContent.includes('2 行')).click()`)
   await waitFor(`document.querySelector('.detail-sub')?.textContent.includes('共 2 行')`, '切换到第二份同名名单')
   await openTemplates()
-  ok(await marked() === '乙班证书 × 名单1' && await evaluate(`!document.querySelector('.template-picker .cs-trigger .print-flag')`),
-    '切表后标记转到新表格，已选的旧模板不再显示印')
+  ok(await marked() === '乙班证书 × 名单1' && await evaluate(`document.querySelector('.template-picker .cs-option.selected .cs-option-label')?.textContent === '乙班证书 × 名单1' && !!document.querySelector('.template-picker .cs-trigger .print-flag')`),
+    '切表后自动带出新名单唯一的可用模板，同名的旧模板不再显示印')
   fs.writeFileSync(path.join(artifacts, 'current-table.png'), (await ui.webContents.capturePage()).toPNG())
   await click('.template-picker .cs-trigger')
   await evaluate(`document.querySelectorAll('.nav-label')[0].click()`)

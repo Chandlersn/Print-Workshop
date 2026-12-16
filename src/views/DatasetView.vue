@@ -13,6 +13,7 @@ import ConfirmDialog from '../components/ConfirmDialog.vue'
 import MergeDialog from '../components/MergeDialog.vue'
 import CodeGeneratorDialog from '../components/CodeGeneratorDialog.vue'
 import { toUserMessage } from '../../electron/user-error.cjs'
+import FeedbackNotice from '../components/FeedbackNotice.vue'
 
 const emit = defineEmits(['return-to-print'])
 const datasets = ref([])
@@ -32,6 +33,13 @@ const gridBusy = ref(false)
 const editingCell = ref(null) // { rowIndex, key }
 const editingValue = ref('')
 let pendingCellSave = null
+const cellSaveError = ref('')
+const vCellFocus = {
+  mounted(input) {
+    // 写入失败后输入框会重新挂载。只在焦点空闲时归还，保留表格滚动位置。
+    if (document.activeElement === document.body) input.focus({ preventScroll:true })
+  },
+}
 let datasetLoadSeq = 0
 const returnToPrintAvailable = ref(false)
 
@@ -500,14 +508,20 @@ function beginRename(col) {
 }
 
 // ---- 数据表格编辑 ----
-function beginEdit(rowIndex, key, value) {
+async function beginEdit(rowIndex, key) {
+  const source = detail.value
+  if (pendingCellSave && !(await pendingCellSave)) return
+  if (!source || detail.value !== source) return
+  if (editingCell.value && !(await commitEdit())) return
+  if (detail.value !== source) return
   editingCell.value = { rowIndex, key }
-  editingValue.value = String(value ?? '')
+  editingValue.value = String(source.rows[rowIndex]?.[key] ?? '')
 }
 
 function cancelEdit() {
   editingCell.value = null
   editingValue.value = ''
+  cellSaveError.value = ''
 }
 
 async function commitEdit() {
@@ -521,6 +535,7 @@ async function commitEdit() {
   const value = editingValue.value
   const original = detail.value.rows[cell.rowIndex]?.[cell.key]
   editingCell.value = null
+  cellSaveError.value = ''
   if (String(original ?? '') === value) return true // 未变化不写盘
   gridBusy.value = true
   const task = (async () => {
@@ -534,7 +549,7 @@ async function commitEdit() {
       }
       return true
     } catch (err) {
-      errorMsg.value = extractError(err)
+      cellSaveError.value = extractError(err)
       if (activeId.value === id && !editingCell.value) { editingCell.value = cell; editingValue.value = value }
       return false
     }
@@ -577,7 +592,7 @@ async function appendRow() {
     if (last < 0) return
     page.value = Math.floor(last / PAGE_SIZE)
     const firstKey = detail.value.columns[0]?.key
-    if (firstKey) beginEdit(last, firstKey, detail.value.rows[last][firstKey])
+    if (firstKey) beginEdit(last, firstKey)
   } catch (err) {
     errorMsg.value = extractError(err)
   } finally {
@@ -585,7 +600,8 @@ async function appendRow() {
   }
 }
 
-function goPage(p) {
+async function goPage(p) {
+  if (!(await prepareLeave())) return
   page.value = Math.min(Math.max(0, p), pageCount.value - 1)
 }
 
@@ -792,7 +808,7 @@ watch(() => cellNav.req, async (req) => {
     if (cellNav.req !== req || detail.value?.id !== req.datasetId) return
     const el = document.querySelector(`[data-ri="${req.rowIndex}"][data-ck="${CSS.escape(req.key)}"]`)
     if (el) el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' })
-    beginEdit(req.rowIndex, req.key, detail.value.rows[req.rowIndex][req.key])
+    await beginEdit(req.rowIndex, req.key)
     returnToPrintAvailable.value = true
     flashCell.value = { rowIndex: req.rowIndex, key: req.key }
     clearTimeout(flashTimer)
@@ -809,7 +825,7 @@ watch(() => cellNav.req, async (req) => {
 
 
 // 顶栏持有「导入表格」按钮：暴露动作与其状态，页面内不再重复一行。
-defineExpose({ startImport, importing, errorMsg, prepareLeave })
+defineExpose({ startImport, importing, prepareLeave })
 </script>
 
 <template>
@@ -821,6 +837,7 @@ defineExpose({ startImport, importing, errorMsg, prepareLeave })
     @dragleave="onDragLeave"
     @drop.prevent="onDrop"
   >
+    <FeedbackNotice class="dataset-feedback" :error="cellSaveError || errorMsg" @close="cellSaveError ? cellSaveError = '' : errorMsg = ''" />
     <div v-if="datasets.length === 0" class="empty-hint">
       <button class="dropzone" :disabled="importing" @click="startImport">
         <span class="dropzone-main">{{ importing ? '导入中…' : '把文件拖到这里，或点击选择' }}</span>
@@ -886,8 +903,8 @@ defineExpose({ startImport, importing, errorMsg, prepareLeave })
 
       <div v-if="detail" class="ds-detail">
         <div class="detail-head">
-          <div>
-            <div class="detail-title">{{ activeSummary.name }}</div>
+          <div class="detail-description">
+            <div class="detail-title" :title="activeSummary.name">{{ activeSummary.name }}</div>
             <div class="detail-sub">
               {{ detailSourceText }}
               · 共 {{ detail.rowCount }} 行
@@ -991,13 +1008,13 @@ defineExpose({ startImport, importing, errorMsg, prepareLeave })
                   :data-ri="pageStart + idx"
                   :data-ck="col.key"
                   :title="String(row[col.key] || '（空）点击填写')"
-                  @click="beginEdit(pageStart + idx, col.key, row[col.key])"
+                  @click="beginEdit(pageStart + idx, col.key)"
                 >
                   <input
                     v-if="editingCell && editingCell.rowIndex === pageStart + idx && editingCell.key === col.key"
                     v-model="editingValue"
                     class="cell-input"
-                    autofocus
+                    v-cell-focus
                     @click.stop
                     @keyup.enter="commitEdit"
                     @keyup.esc="cancelEdit"
@@ -1611,10 +1628,14 @@ defineExpose({ startImport, importing, errorMsg, prepareLeave })
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
   margin-bottom: 16px;
 }
 
-.detail-title { font-size: 16px; font-weight: 600; color: var(--ink); }
+.detail-description { flex: 1 1 232px; min-width: 0; overflow-wrap: anywhere; }
+.detail-head .btn-danger { margin-left: auto; white-space: nowrap; }
+.detail-title { font-size: 16px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .detail-sub { font-size: 12px; color: var(--stone); margin-top: 4px; }
 .printed-note { color: var(--ok); }
 

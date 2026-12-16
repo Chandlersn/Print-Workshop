@@ -177,8 +177,10 @@ console.log('== 6. 上传字体在画布与 PDF 使用同一字体名 ==')
   const layoutModule = fs.readFileSync(path.join(ROOT, 'electron/design-layout.cjs'), 'utf-8')
   const surfaceSrc = fs.readFileSync(path.join(ROOT, 'src/components/DesignSurface.vue'), 'utf-8')
   const designerSrc = fs.readFileSync(path.join(ROOT, 'src/views/BackgroundDesignerView.vue'), 'utf-8')
-  ok(/new FontFace\(font\.cssFamily/.test(tplSrc) && /document\.fonts\.add\(face\)/.test(tplSrc),
-    '画布注册并加载上传字体，而不是只在下拉菜单里列出')
+  const editorFonts = fs.readFileSync(path.join(ROOT, 'src/lib/editor-fonts.js'), 'utf-8')
+  ok([tplSrc, designerSrc].every(src => src.includes('useEditorFonts(') && src.includes('syncEditorFonts(fonts.value)'))
+    && /new FontFace\(cssFamily/.test(editorFonts) && /document\.fonts\.add\(face\)/.test(editorFonts),
+    '模板和底图画布共用上传字体注册，使用规范化的字体名')
   ok(/fontFamily: family \? JSON\.stringify\(family\)/.test(tplSrc),
     '画布字段使用规范化后的字体名')
   ok(/const normalizeFamily = fonts\.normalizeFamily/.test(engineSrc)

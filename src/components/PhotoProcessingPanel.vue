@@ -6,6 +6,7 @@ import PhotoSubjectLasso from './PhotoSubjectLasso.vue'
 import { normalizeRecipe } from '../../electron/photo-processing-pixels.cjs'
 import { photoProcessingChanged, photoProcessingDrafts, photoProcessingSample } from '../lib/photo-processing.js'
 import { toUserMessage } from '../../electron/user-error.cjs'
+import FeedbackNotice from './FeedbackNotice.vue'
 
 const props = defineProps({ datasetId: { type: String, required: true }, dataset: Object, report: Object, rowId: { type: String, default: '' }, expanded: Boolean })
 const emit = defineEmits(['preview', 'applied', 'navigate'])
@@ -251,7 +252,10 @@ onBeforeUnmount(() => { alive = false; generation++; clearTimeout(previewTimer);
       </fieldset>
     </div>
     <div v-if="opened && samples.length" class="processing-actions"><button class="btn-primary" data-testid="photo-processing-apply" :disabled="!canEdit || previewing || !previewAsset" @click="applyAll">{{ rowId ? '仅应用此人的设置' : `应用到全部 ${uniqueCount} 张照片` }}</button><button v-if="state?.enabled || singleSaved?.override" data-testid="photo-processing-reset" class="btn-ghost" :disabled="applying" @click="reset">{{ rowId ? '恢复统一样板' : '恢复全部原始照片' }}</button><span v-if="applying" role="status">{{ progress ? `${progress.index} / ${progress.total}` : '准备中…' }}</span><button v-if="applying && !rowId" class="btn-ghost" :disabled="canceling" @click="cancel">{{ canceling ? '当前照片完成后停止…' : '取消处理' }}</button></div>
-    <p v-if="error" class="processing-error" role="alert">{{ error }}</p><p v-if="notice" class="processing-notice" role="status">{{ notice }}</p>
+    <Teleport to="#photo-feedback" :disabled="!!rowId">
+      <FeedbackNotice :stacked="!rowId" :class="error ? 'processing-error' : 'processing-notice'"
+        :error="error" :message="notice" @close="error ? error = '' : notice = ''" />
+    </Teleport>
     <DesignImageEditor v-if="pixelEdit" :layer="pixelEdit.layer" :asset="pixelEdit.asset" :restore-asset="pixelEdit.restoreAsset" mode="mask" :busy="applying" :apply-error="error" @apply="applySingle" @cancel="!applying && (pixelEdit = null)" />
     <PhotoSubjectLasso v-if="lassoOpen" :src="originalUrl" :initial="subjectPolygon || legacyProtectPolygon" @apply="applyLasso" @cancel="lassoOpen = false" />
   </section>

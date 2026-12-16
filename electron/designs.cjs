@@ -80,6 +80,12 @@ const DATA_DIR = process.env.PRINTPRESS_DATA_DIR
 const LOCK_TTL_MS = 60 * 60 * 1000
 // Metadata only: source bytes are hashed on every read, but a known hash need not be inflated again.
 const VERIFIED_IMAGES = new Map()
+const VERIFIED_IMAGE_LIMIT = 4096
+function rememberImage(hash, measured) {
+  VERIFIED_IMAGES.delete(hash)
+  VERIFIED_IMAGES.set(hash, measured)
+  if (VERIFIED_IMAGES.size > VERIFIED_IMAGE_LIMIT) VERIFIED_IMAGES.delete(VERIFIED_IMAGES.keys().next().value)
+}
 
 function projectId(id) {
   if (typeof id !== 'string' || !DESIGN_ID.test(id)) throw new Error('底图工程标识无效')
@@ -191,29 +197,30 @@ function guardedFile(relative, directory) {
   return real
 }
 /**
- * 原件（图片或 `.json` 边车）的路径守卫：第一段必须是两个已知池名之一，
- * 再按 `guardedFile` 的 realpath 口径复核文件真在池内（符号链接绕不过去）。
+ * 一次同步读取共用已核验的池目录，边车和原图各自检查真实路径。
+ * 不跨请求缓存目录，确保后续目录或链接变化仍会被检测。
  */
-function guardedAssetFile(relative) {
-  const pool = String(relative).split('/')[0]
+function assetFileResolver(pool) {
   if (!ASSET_POOLS.includes(pool)) throw pathGuardError('素材路径不在素材目录内')
-  const absolute = assetStorage.resolveAssetPath(relative)
   const root = assetStorage.poolDir(pool)
-  if (pool === POOL_EPHEMERAL || pool === POOL_PHOTO || path.resolve(root) === path.resolve(assetStorage.legacyManagedDir())) assertRealDataPath(root)
-  const real = fs.realpathSync(absolute)
-  const realRoot = fs.realpathSync(root)
-  const inside = path.relative(realRoot, real)
-  if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) throw pathGuardError('素材路径越界')
-  return real
+  const local = pool === POOL_EPHEMERAL || pool === POOL_PHOTO || path.resolve(root) === path.resolve(assetStorage.legacyManagedDir())
+  const realRoot = local ? assertRealDataPath(root) : fs.realpathSync(root)
+  return file => {
+    const real = fs.realpathSync(assetStorage.resolveAssetPath(`${pool}/${file}`))
+    const inside = path.relative(realRoot, real)
+    if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) throw pathGuardError('素材路径越界')
+    return real
+  }
 }
 function assertRealDataPath(file) {
-  assertRealStoragePath(file, DATA_DIR)
+  return assertRealStoragePath(file, DATA_DIR)
 }
 function assertRealStoragePath(file, storageRoot) {
   const root = fs.realpathSync(storageRoot)
   const real = fs.realpathSync(file)
   const relative = path.relative(root, real)
   if (relative.startsWith('..') || path.isAbsolute(relative)) throw pathGuardError('存储路径越界（符号链接）')
+  return real
 }
 /**
  * 路径守卫错误的统一标记。
@@ -232,8 +239,11 @@ function readAsset(id, claimedPath) {
   const match = typeof id === 'string' && ASSET_ID.exec(id)
   if (!match) throw new Error('素材标识无效')
   const pool = locateAsset(match[1])
-  let asset
-  try { asset = JSON.parse(fs.readFileSync(guardedAssetFile(`${pool || POOL_MANAGED}/${match[1]}.json`), 'utf8')) } catch (err) {
+  let asset, resolveFile
+  try {
+    resolveFile = assetFileResolver(pool || POOL_MANAGED)
+    asset = JSON.parse(fs.readFileSync(resolveFile(match[1] + '.json'), 'utf8'))
+  } catch (err) {
     // 这里**故意不拼 id、也不拼 err.message**：id 是内部标识（64 位十六进制），
     // err.message 里带绝对路径与 errno。两者都会原样出现在用户的报错横幅上，
     // 而用户既读不懂、也无法据此做任何事（2026-10-13 实际被投诉过，见 I-48）。
@@ -243,18 +253,19 @@ function readAsset(id, claimedPath) {
     throw new Error('找不到底图素材，可能已被删除或尚未同步。')
   }
   if (!asset || asset.id !== id || !['image/png', 'image/jpeg'].includes(asset.mime)) throw new Error('底图素材记录损坏')
-  const expected = `${pool}/${match[1]}.${asset.mime === 'image/png' ? 'png' : 'jpg'}`
+  const file = `${match[1]}.${asset.mime === 'image/png' ? 'png' : 'jpg'}`
+  const expected = `${pool}/${file}`
   if (asset.path !== expected) throw new Error('底图素材路径不一致')
   // claimedPath 是工程文档里的声明：只当提示。分池迁移后旧文档会残留指向另一池的
   // 同 hash 路径，那是合法历史值（I-51）；真身由上面的 expected 说话，内容由哈希核对。
   if (claimedPath !== undefined && !claimedPathOk(claimedPath, match[1], expected)) throw new Error('底图素材路径不一致')
-  const abs = guardedAssetFile(expected)
+  const abs = resolveFile(file)
   const size = fs.statSync(abs).size
   if (size <= 0 || size > MAX_BYTES) throw new Error('底图素材文件大小无效')
   const bytes = fs.readFileSync(abs)
   if (crypto.createHash('sha256').update(bytes).digest('hex') !== match[1]) throw new Error('底图素材原件已改变，请重新导入')
   const measured = VERIFIED_IMAGES.get(match[1]) || validateImage(bytes)
-  VERIFIED_IMAGES.set(match[1], measured)
+  rememberImage(match[1], measured)
   if (asset.width !== measured.width || asset.height !== measured.height || asset.mime !== measured.mime) throw new Error('底图素材尺寸记录不一致')
   return { asset: { id, path: expected, name: String(asset.name || '图片').slice(0, 200), width: measured.width, height: measured.height, mime: measured.mime, orientation: measured.orientation || 1, source: normalizeSource(asset.source) }, bytes: size, buffer: bytes }
 }
@@ -271,15 +282,16 @@ function assetInfo(id) {
 function assetGeometry(id) {
   const hash = ASSET_ID.exec(assetIdOfExport(id))[1]
   const pool = locateAsset(hash)
-  const meta = JSON.parse(fs.readFileSync(guardedAssetFile(`${pool || POOL_MANAGED}/${hash}.json`), 'utf8'))
+  const resolveFile = assetFileResolver(pool || POOL_MANAGED)
+  const meta = JSON.parse(fs.readFileSync(resolveFile(hash + '.json'), 'utf8'))
   if (meta.id !== id || !['image/png', 'image/jpeg'].includes(meta.mime)
       || !Number.isInteger(meta.width) || !Number.isInteger(meta.height)
       || meta.width < 1 || meta.height < 1 || meta.width > 24000 || meta.height > 24000) {
     throw new Error('素材尺寸记录无效，无法估算')
   }
-  const expected = `${pool}/${hash}.${meta.mime === 'image/png' ? 'png' : 'jpg'}`
-  if (meta.path !== expected) throw new Error('素材路径不一致，无法估算')
-  guardedAssetFile(expected)
+  const file = `${hash}.${meta.mime === 'image/png' ? 'png' : 'jpg'}`
+  if (meta.path !== `${pool}/${file}`) throw new Error('素材路径不一致，无法估算')
+  resolveFile(file)
   // 估算只使用显示坐标的像素面积，不做编码，旧元数据无需补读整张 JPEG 的方向标记。
   return { width: meta.width, height: meta.height, orientation: 1, mime: meta.mime }
 }
@@ -294,7 +306,7 @@ function assetSource(id) {
   try {
     const pool = locateAsset(hash)
     if (!pool) return null
-    const metadata = JSON.parse(fs.readFileSync(guardedAssetFile(`${pool}/${hash}.json`), 'utf8'))
+    const metadata = JSON.parse(fs.readFileSync(assetFileResolver(pool)(hash + '.json'), 'utf8'))
     if (!metadata || metadata.id !== assetId || !Object.prototype.hasOwnProperty.call(metadata, 'source')) return null
     return normalizeSource(metadata.source)
   } catch (err) {
@@ -693,7 +705,7 @@ function jpegOrientation(buf) {
 function importBuffer(buf, name, source) {
   const size = validateImage(buf)
   const hash = crypto.createHash('sha256').update(buf).digest('hex')
-  VERIFIED_IMAGES.set(hash, size)
+  rememberImage(hash, size)
   const id = `asset_${hash}`
   // 同内容已在任一池子 → 直接返回既有记录：内容寻址去重（I-31 原则①）。
   // 绝不因为这次传了别的 source 就再存一份字节——升级 / 降级只改边车标记（见 setAssetSource）。

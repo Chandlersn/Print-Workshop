@@ -146,7 +146,27 @@ async function run() {
     assert.equal(built.pageCount, 4)
     assert.equal((built.html.match(/data-photo-column=/g) || []).length, 2)
     assert.ok(!built.html.includes('变量图'))
-    const fullCheck = await print.photoPreflight(dsId, tpl.id)
+    let secondReads = 0
+    const geometry = designs.assetGeometry
+    designs.assetGeometry = id => { secondReads++; return geometry(id) }
+    let fullCheck
+    try { fullCheck = await print.photoPreflight(dsId, tpl.id) }
+    finally { designs.assetGeometry = geometry }
+    assert.equal(secondReads, 0, '本轮预检按核验过的原件计算清晰度，不再逐张读取尺寸')
+    assert.equal(fullCheck.estimates, undefined, '普通出片和既有接口不增加体积预估')
+    for (const rows of [null, [1, 3]]) {
+      const fast = print.buildBatchHtml(dsId, tpl.id, rows, { previewPage:0, previewOnly:true, deferEstimate:true, encodeDerivatives:false })
+      assert.equal(fast.outputEstimateDeferred, true)
+      assert.equal(fast.outputEstimateBytes, undefined, '预检完成前不把单页体积当作整批体积')
+      const check = await print.photoPreflight(dsId, tpl.id, rows, { previewEstimates:true })
+      for (const outputDpi of [150, 300, 600, 'original']) {
+        const classic = print.buildBatchHtml(dsId, tpl.id, rows, { previewPage:0, previewOnly:true, encodeDerivatives:false, outputDpi })
+        assert.equal(fast.html, classic.html)
+        for (const key of ['output', 'outputEstimateBytes', 'outputOriginalEstimateBytes', 'outputEstimateIncomplete']) {
+          assert.deepEqual(check.estimates[outputDpi][key], classic[key], '整批及选行的预估必须与原先相同 ' + key)
+        }
+      }
+    }
     assert.deepEqual(fullCheck.counts, { matched: 2, empty: 1, missing: 1, ambiguous: 0, invalid: 0, broken: 0 })
     assert.equal(fullCheck.canOutput, true, '缺图和空值允许留白出片')
     assert.deepEqual(fullCheck.issues.map(item => item.rowIndex), [2])

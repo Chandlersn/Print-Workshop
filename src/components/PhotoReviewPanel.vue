@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import PhotoSingleEditor from './PhotoSingleEditor.vue'
 import { photoProcessingRevision } from '../lib/photo-processing.js'
 import { toUserMessage } from '../../electron/user-error.cjs'
+import FeedbackNotice from './FeedbackNotice.vue'
 import { gotoCell } from '../lib/cell-nav.js'
 const props = defineProps({ datasetId: { type: String, required: true }, column: { type: String, default: '' }, refreshKey: { type: Number, default: 0 } })
 const emit = defineEmits(['applied'])
@@ -54,7 +55,10 @@ onBeforeUnmount(() => { alive = false; generation++; previewGeneration++ })
         <button class="btn-ghost" :disabled="loading" @click="refresh">刷新检查</button>
       </div>
       <p v-if="counts" class="review-counts">共 {{ counts.total }} 人 · {{ counts.problems }} 人有提示 · {{ counts.blocking }} 人需处理后输出 · {{ counts.individual }} 人已单独修改</p>
-      <p v-if="loading" role="status">正在检查照片…</p><p v-if="error" role="alert" class="review-error">{{ error }}</p>
+      <p v-if="loading" role="status">正在检查照片…</p>
+      <Teleport to="#photo-feedback">
+        <FeedbackNotice stacked class="review-error" :error="error" @close="error = ''" />
+      </Teleport>
       <p v-if="mode === 'template' && !templateId">选择一个模板，预览会使用与打印相同的排版和变量照片。</p>
       <div class="review-grid">
         <article v-for="row in displayed" :key="row.rowId" :data-review-row="row.rowIndex" :class="{ problematic: row.issues.length }">

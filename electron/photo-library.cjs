@@ -707,7 +707,7 @@ async function report({ datasetId, column, rows, rowsOnly = false } = {}) {
 }
 
 /** Verify only photos used by the selected print rows. Return original dataset row numbers. */
-async function preflightRows(ds, rowIndexes) {
+async function preflightRows(ds, rowIndexes, geometry) {
   const selected = rowIndexes || ds.rows.map((_, index) => index)
   const column = ds.photoMatchColumn
   if (!column) return {
@@ -721,7 +721,11 @@ async function preflightRows(ds, rowIndexes) {
   const verified = new Map()
   function verify(id) {
     if (!verified.has(id)) {
-      try { designs.assetInfo(id); verified.set(id, null) }
+      try {
+        const asset = designs.assetInfo(id)
+        geometry?.set(id, { width:asset.width, height:asset.height, orientation:asset.orientation })
+        verified.set(id, null)
+      }
       catch (err) { verified.set(id, err.message) }
     }
     return verified.get(id)

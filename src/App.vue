@@ -3,9 +3,11 @@ import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, defineAsy
 import DatasetView from './views/DatasetView.vue'
 import AppIcon from './components/AppIcon.vue'
 import BrandLogo from './components/BrandLogo.vue'
+import FeedbackNotice from './components/FeedbackNotice.vue'
 import { ACCENT_PRESETS, readAccentPreference, saveAccentPreference, resolveAccent, accentVariables } from './lib/accent.js'
 import { toUserMessage } from '../electron/user-error.cjs'
 import { cellNav } from './lib/cell-nav.js'
+import { displayedDatasetId } from './lib/active-dataset.js'
 import { designerNav } from './lib/designer-nav.js'
 import { photoNav } from './lib/photo-nav.js'
 
@@ -42,6 +44,7 @@ const templateRef = ref(null)
 // 打印中心的临时编辑器与普通模板页分别缓存，创建副本时保留用户尚未保存的排版。
 const outputDraft = shallowRef(null)
 const draftResult = shallowRef(null)
+const previewRequest = shallowRef(null)
 function editOutputTemplate(request) {
   outputDraft.value = request
   activeTab.value = 'template'
@@ -53,11 +56,18 @@ function finishOutputTemplate(templateId) {
   activeTab.value = 'print'
 }
 let tabChangePending = false
-async function navigateTo(tab) {
+// 只有从数据页点顶栏进入打印中心时才带入表格。补录返回、示例和显式保存预览各自保留原目标。
+function navigateFromHeader(tab) {
+  const id = activeTab.value === 'dataset' && tab === 'print' && !datasetRef.value?.importing && displayedDatasetId.value
+  return navigateTo(tab, id ? { datasetId:id } : null)
+}
+
+async function navigateTo(tab, preview = null) {
   if (tab === activeTab.value || tabChangePending) return
   tabChangePending = true
   try {
     if (activeTab.value === 'dataset' && datasetRef.value && !(await datasetRef.value.prepareLeave())) return
+    previewRequest.value = preview
     activeTab.value = tab
   } finally { tabChangePending = false }
 }
@@ -153,10 +163,12 @@ async function onOpenDataDir() {
 // 首启三步引导
 const showOnboarding = ref(false)
 const onboardStep = ref(0)
+const demoAvailable = ref(false)
+const previewDemo = ref(false)
 const ONBOARD_STEPS = [
-  { title: '第一步 · 导入名单', desc: '在「数据」页导入 Excel 或 CSV 文件，自动识别 UTF-8 / GBK 编码，字段目录从真实数据派生。' },
-  { title: '第二步 · 设计模板', desc: '在「模板」页上传底图，拖拽字段到画布排版（吸附对齐、多选、撤销重做）；固定标题与边框可在「底图制作」里做成图层再引用。' },
-  { title: '第三步 · 批量出片', desc: '在「打印中心」选择数据与模板，一键导出 PDF 或直接打印；打印前自动检查空值，历史可回溯。' },
+  { title: '第一步 · 导入名单', desc: '在「数据」页导入 Excel 或 CSV，给姓名、奖项等需要打印的列开启「印」。' },
+  { title: '第二步 · 设计模板', desc: '在「模板」页选择内置版式，另存为常用模板。拖动姓名等字段，就能调整它们在纸上的位置。' },
+  { title: '第三步 · 批量出片', desc: '在「打印中心」选择模板，点「更换数据集」关联自己的名单。核对预览和出片预检结果后，再导出 PDF 或打印。' },
 ]
 
 function applyTheme(t) {
@@ -197,6 +209,13 @@ function nextOnboardStep() {
 function skipOnboarding() {
   showOnboarding.value = false
   persistSettings({ onboarded: true })
+}
+
+async function openDemo() {
+  previewDemo.value = true
+  skipOnboarding()
+  await navigateTo('print')
+  if (activeTab.value !== 'print') previewDemo.value = false
 }
 
 // 版本与更新：meta 来自主进程（URL 单一权威源在 electron/version-check.cjs）；
@@ -414,6 +433,7 @@ onMounted(async () => {
   try {
     const settings = await window.printpress.loadData('settings') || {}
     if (!themeChanged) applyTheme(settings.theme === 'dark' ? 'dark' : 'light')
+    demoAvailable.value = Boolean(settings.demoSeeded)
     if (!settings.onboarded) showOnboarding.value = true
   } catch { if (!themeChanged) applyTheme('light') }
   try {
@@ -438,7 +458,7 @@ onMounted(async () => {
           :key="tab.id"
           class="nav-item"
           :class="{ active: activeTab === tab.id }"
-          @click="navigateTo(tab.id)"
+          @click="navigateFromHeader(tab.id)"
         >
           <span class="nav-label"><AppIcon :name="{ dataset: 'table', photos: 'portrait', designer: 'brush', template: 'layout', print: 'print' }[tab.id]" :size="16" /> {{ tab.label }}</span>
           <span class="nav-hint">{{ tab.hint }}</span>
@@ -539,16 +559,16 @@ onMounted(async () => {
     </div>
 
     <main class="app-main">
-      <p v-if="activeTab === 'dataset' && datasetRef?.errorMsg" class="header-error" role="alert">{{ datasetRef.errorMsg }}</p>
-      <p v-if="dataDirError" class="header-error" role="alert">{{ dataDirError }}</p>
-      <p v-if="accentSaveError" class="header-error" role="status">{{ accentSaveError }}</p>
+      <FeedbackNotice class="header-error" :error="dataDirError" :message="accentSaveError" neutral
+        @close="dataDirError ? dataDirError = '' : accentSaveError = ''" />
       <KeepAlive include="TemplateView,BackgroundDesignerView,PrintCenterView">
         <DatasetView v-if="activeTab === 'dataset'" ref="datasetRef" @return-to-print="navigateTo('print')" />
         <PhotoLibraryView v-else-if="activeTab === 'photos'" @navigate="activeTab = $event" />
         <TemplateView v-else-if="activeTab === 'template'" ref="templateRef" :key="outputDraft ? 'output-template' : 'template'"
-          :output-draft="outputDraft" @finish-output="finishOutputTemplate" />
+          :output-draft="outputDraft" @finish-output="finishOutputTemplate" @preview="navigateTo('print', $event)" />
         <BackgroundDesignerView v-else-if="activeTab === 'designer'" />
-        <PrintCenterView v-else :pending-draft="outputDraft" :draft-result="draftResult"
+        <PrintCenterView v-else :pending-draft="outputDraft" :draft-result="draftResult" :preview-demo="previewDemo" @demo-read="previewDemo = false"
+          :preview-request="previewRequest" @preview-read="previewRequest = null"
           @edit-template="editOutputTemplate" @result-read="draftResult = null" />
       </KeepAlive>
     </main>
@@ -566,9 +586,10 @@ onMounted(async () => {
         </div>
         <h3 class="onboard-title">{{ ONBOARD_STEPS[onboardStep].title }}</h3>
         <p class="onboard-desc">{{ ONBOARD_STEPS[onboardStep].desc }}</p>
-        <p class="onboard-note">已为你准备了 5 套内置模板和示例名单，可直接体验</p>
+        <p v-if="demoAvailable" class="onboard-note">已备好 5 套内置模板和示例名单。预览不会打印或导出文件。</p>
         <div class="onboard-actions">
           <button class="onboard-skip" @click="skipOnboarding">跳过</button>
+          <button v-if="demoAvailable" class="btn-ghost" data-testid="onboard-preview-demo" @click="openDemo">预览示例成品</button>
           <button class="onboard-next" @click="nextOnboardStep">
             {{ onboardStep < ONBOARD_STEPS.length - 1 ? '下一步' : '开始使用' }}
           </button>
@@ -884,7 +905,7 @@ onMounted(async () => {
 
 /* ── 顶栏页面动作与配色 ─────────────────────────────────────────── */
 .header-action { display: inline-flex; align-items: center; gap: 6px; flex: none; white-space: nowrap; }
-.header-error { color: var(--danger); margin: 8px 0; overflow-wrap: anywhere; }
+.header-error.notice { top: 12px; bottom: auto; }
 
 .accent-picker { position: relative; flex: none; }
 .accent-trigger { display: inline-flex; align-items: center; gap: 6px; }

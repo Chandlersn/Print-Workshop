@@ -1,9 +1,9 @@
 <script setup>
 import { draftAssetIds, registerAssetDraft } from '../lib/asset-drafts.js'
-import { registerBuiltinFonts } from '../lib/builtin-fonts.js'
+import { useEditorFonts } from '../lib/editor-fonts.js'
 import { ref, shallowRef, reactive, computed, watch, nextTick, toRaw, onMounted, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
 import DimensionInput from '../components/DimensionInput.vue'
-import CanvasNotice from '../components/CanvasNotice.vue'
+import FeedbackNotice from '../components/FeedbackNotice.vue'
 import PageHeader from '../components/PageHeader.vue'
 import PrintGuideSettings from '../components/PrintGuideSettings.vue'
 import PrintGuideOverlay from '../components/PrintGuideOverlay.vue'
@@ -20,6 +20,7 @@ import { cropImageLayer, referenceImageLayer } from '../../electron/design-image
 import AssetLibrarySidebar from '../components/AssetLibrarySidebar.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import { designerNav } from '../lib/designer-nav.js'
+import { fingerprint, useDesignFingerprint } from '../lib/design-fingerprint.js'
 import { activeDataset } from '../lib/active-dataset.js'
 import { normalizeDesign, normalizeFamily, DEFAULT_FONT_STACK, BLEND_MODES, CROP_RATIOS, fitCropToRatio, LIMITS } from '../../electron/design-layout.cjs'
 // 体积显示只有一份实现（含 GB 档），出片体积提示与本页导出结果共用
@@ -165,16 +166,8 @@ const round = (n) => Math.round(n * 1000) / 1000
 function blank(w = 297, h = 210) {
   return { schemaVersion: 1, revision: 0, name: '未命名底图', artboard: { w, h, background: '#ffffff' }, layers: [], assets: {} }
 }
-// Save identity is independent of content: undo must never move the persisted revision backwards.
-function fingerprint(value) {
-  const { id, revision, createdAt, updatedAt, ...content } = value
-  // The main process rewrites asset metadata from trusted files. Property insertion order
-  // is not content: canonicalize keys so a successful save cannot appear perpetually dirty.
-  return JSON.stringify(content, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
-    ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item)
-}
 const design = ref(normalizeDesign(blank()))
-const currentFingerprint = computed(() => fingerprint(design.value))
+const currentFingerprint = useDesignFingerprint(design)
 const savedFingerprint = ref(currentFingerprint.value)
 const dirty = computed(() => currentFingerprint.value !== savedFingerprint.value)
 const boardOrientation = computed(() => {
@@ -657,8 +650,11 @@ const movePreviewCss = computed(() => {
 let lastTextDown = { id: '', at: 0 }
 let keyBefore = null
 let keyboardTimer = null
-const fontFaces = []
-const loadedFontFiles = new Set()
+const syncEditorFonts = useEditorFonts(family => {
+  if (active && design.value.layers.some(layer => layer.type === 'text' && layer.fontFamily === family)) {
+    fail(`字体“${family}”加载失败，请检查字体文件。`)
+  }
+})
 
 function fail(err) { error.value = toUserMessage(err); message.value = '' }
 function formatColor(value) { return value === 'transparent' ? '透明' : String(value || '').toUpperCase() }
@@ -868,18 +864,7 @@ function pickPreset(event) {
 }
 async function refreshFonts() {
   fonts.value = await window.printpress.listFonts()
-  registerBuiltinFonts(fonts.value.builtin)
-  for (const font of fonts.value.uploaded) {
-    if (loadedFontFiles.has(font.file)) continue
-    loadedFontFiles.add(font.file)
-    const family = font.cssFamily || normalizeFamily(font.family)
-    const face = new FontFace(family, `url("pp://media/print-fonts/${encodeURIComponent(font.file)}")`)
-    document.fonts.add(face); fontFaces.push(face)
-    face.load().catch(() => {
-      loadedFontFiles.delete(font.file)
-      if (design.value.layers.some((layer) => layer.type === 'text' && layer.fontFamily === font.family)) fail(`字体“${font.family}”加载失败，请检查字体文件。`)
-    })
-  }
+  syncEditorFonts(fonts.value)
 }
 async function loadProject(project) {
   if (!project?.id) return
@@ -1808,6 +1793,7 @@ function startTextColorPick() {
   const layerId = single.value.id
   pickingTextColor.value = true
   textColorPickListener = async (event) => {
+    if (event.target.closest?.('.feedback-notice')) return
     if (!event.target.closest?.('[data-testid="design-stage"]')) { stopTextColorPick(); return }
     event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation()
     stopTextColorPick()
@@ -2142,7 +2128,7 @@ function finishTextEdit() {
 
 // 点编辑框以外的地方就收工：画布、右侧面板、工具栏都算数。
 function onWindowPointerDown(event) {
-  if (!editingTextId.value) return
+  if (!editingTextId.value || event.target.closest?.('.feedback-notice')) return
   if (event.target === inlineTextEditor.value) return // 点编辑框内部是在挪光标，不收工
   finishTextEdit()
 }
@@ -2427,6 +2413,7 @@ function deactivate() {
 }
 /** 点外部收起菜单和素材库，保留各自开关的切换行为。 */
 function onDocPointerDown(event) {
+  if (event.target.closest?.('.feedback-notice')) return
   const menu = moreMenu.value
   if (menu?.open && !menu.contains(event.target)) menu.open = false
   if (layoutPanel.value?.open && !layoutPanel.value.contains(event.target) && !event.target.closest?.('[data-testid="layout-shortcut"]')) layoutPanel.value.open = false
@@ -2474,7 +2461,7 @@ onMounted(async () => {
 watch([() => portraitTarget.value?.id, () => portraitTarget.value?.photoMatchColumn, hasVariableLayers, photoProcessingRevision, photoProcessingSample], refreshVariablePhotoSample)
 onActivated(() => { activate(); refreshVariablePhotoSample(); nextTick(updateNavigator) })
 onDeactivated(deactivate)
-onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerDrag(); clearTimeout(draftTimer); clearTimeout(messageTimer); for (const face of fontFaces) document.fonts.delete(face) })
+onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerDrag(); clearTimeout(draftTimer); clearTimeout(messageTimer) })
 </script>
 
 <template>
@@ -2547,7 +2534,7 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
         <button v-if="context" data-testid="design-apply" class="primary" :disabled="busy || dimensionMismatch" @click="save(false, true)">{{ context.origin === 'print' ? '保存并应用到此人' : '保存并应用到模板' }}</button>
       </template>
     </PageHeader>
-    <CanvasNotice :error="error" :message="message" @close="clearFeedback" />
+    <FeedbackNotice class="canvas-feedback" :error="error" :message="message" @close="clearFeedback" />
     <!--
       导出完成条：刻意排在通用提示条**之后**——`.notice.success` 的选择器要优先命中
       通用提示（既有验收就是这么取文案的），抢在前面会把那些断言指错元素。

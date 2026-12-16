@@ -3,6 +3,7 @@ import { onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
 import PhotoImportPanel from '../components/PhotoImportPanel.vue'
 import PhotoProcessingPanel from '../components/PhotoProcessingPanel.vue'
 import PhotoReviewPanel from '../components/PhotoReviewPanel.vue'
+import FeedbackNotice from '../components/FeedbackNotice.vue'
 import PhotoSingleEditor from '../components/PhotoSingleEditor.vue'
 import { photoNav } from '../lib/photo-nav.js'
 import { gotoCell } from '../lib/cell-nav.js'
@@ -59,8 +60,11 @@ onMounted(async () => {
 
 <template>
   <section class="photo-library-view">
+    <div id="photo-feedback">
+      <FeedbackNotice v-if="detail" stacked :error="error" @close="error = ''" />
+    </div>
     <p v-if="loading" role="status">正在读取当前配图名单…</p>
-    <p v-if="error" role="alert">{{ error }}</p>
+    <p v-else-if="error && !detail" role="alert">{{ error }}</p>
     <p v-if="incoming?.mode === 'repair' && repairRowIndex >= 0 && !error" data-testid="photo-repair-context">正在处理第 {{ repairRowIndex + 1 }} 行「{{ incoming.label }}」的缺图，请在下方补充照片后返回打印预览。</p>
     <button v-if="incoming && !singleFromPrint" class="btn-ghost" data-testid="photo-return-print" :disabled="importPanel?.isBusy" @click="returnToPrint">返回打印预览</button>
     <div v-if="!loading && !detail && !error" class="empty-library"><h2>先在数据页确定配图名单</h2><p>{{ guidance }}</p><button class="btn-primary" @click="emit('navigate', 'dataset')">前往数据页</button></div>
@@ -73,6 +77,17 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+#photo-feedback {
+  position: fixed;
+  z-index: 60;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
 /* 头部那行只剩一个「前往底图制作」按钮，已删除（切页导航本来就覆盖这件事）。
    整行去掉后顶部只剩容器自身的内边距，会读成一条空带，一并收掉让内容上移。 */
 .photo-library-view{max-width:1440px;margin:auto;padding:0 16px 16px}.empty-library p{color:var(--stone);line-height:1.6;margin:6px 0}.matching-context{display:flex;gap:16px;justify-content:space-between;align-items:center;margin:16px 0;padding:12px 16px;border:1px solid var(--line);border-radius:8px;background:var(--paper-card)}.empty-library{text-align:center;padding:80px 20px;border:1px dashed var(--line);border-radius:16px}

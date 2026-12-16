@@ -16,6 +16,7 @@ import { displayedDatasetId } from '../lib/active-dataset.js'
 import { resolveReprintScope, layoutFallbackText, filterRowIndexes } from '../lib/print-scope.cjs'
 import { formatBytes } from '../lib/format-bytes.cjs'
 import { toUserMessage } from '../../electron/user-error.cjs'
+import FeedbackNotice from '../components/FeedbackNotice.vue'
 import { FORMATS } from '../../electron/export-formats.cjs'
 import { designerNav, openDesigner } from '../lib/designer-nav.js'
 import { openSinglePhoto, photoNav } from '../lib/photo-nav.js'
@@ -31,8 +32,12 @@ import TemplateBundle from '../components/TemplateBundle.vue'
 import ProductionTools from '../components/ProductionTools.vue'
 import { hasOutput, jointRosters } from '../lib/review-output.js'
 
-const props = defineProps({ pendingDraft: Object, draftResult: Object })
-const emit = defineEmits(['edit-template', 'result-read'])
+const props = defineProps({ pendingDraft: Object, draftResult: Object, previewDemo: Boolean, previewRequest: Object })
+const emit = defineEmits(['edit-template', 'result-read', 'demo-read', 'preview-read'])
+const pendingPreview = shallowRef(null)
+const openingPreview = ref(false)
+let activation = 0
+let printActive = false
 const bundleTools = ref(null)
 const bundleRosters = computed(() => jointRosters(templates.value))
 let pendingBundleId = ''
@@ -190,13 +195,33 @@ const hasUnprintableIssue = computed(() =>
 
 const dsOptions = computed(() =>
   datasets.value.map((d) => ({ value: d.id, label: `${d.name}（${d.rowCount} 行）` })))
-// 空白草稿不列出。只有固定底图的模板也可作为背面，每人重复一份。
-const tplOptions = computed(() =>
-  templates.value
-    .filter(hasOutput)
-    .map((t) => ({ value: t.id, label: t.datasetName ? `${t.name} × ${t.datasetName}` : t.name, template: t,
-      badge: t.fixedOnly ? '固定图' : t.photoCount > 0 ? '变量图' : '' })))
+// 数据页没有显示表格时不使用历史偏好。同名名单也必须按 ID 分组。
+const currentRoster = computed(() => datasets.value.find(d => d.id === displayedDatasetId.value))
+const templateGroups = computed(() => {
+  const current = [], others = []
+  for (const t of templates.value) {
+    if (!hasOutput(t)) continue
+    if (currentRoster.value && t.datasetId === currentRoster.value.id && !t.bundleIssue) current.push(t)
+    else others.push(t)
+  }
+  return { current, others }
+})
+const rosterHint = computed(() => {
+  if (!currentRoster.value?.rowCount) return '暂无人员'
+  const count = templateGroups.value.current.length
+  return count ? `${count} 个可用模板` : '暂无可用模板'
+})
+const tplOptions = computed(() => {
+  const { current, others } = templateGroups.value
+  const grouped = current.length && others.length
+  const option = (t, group) => ({ value:t.id, label:t.datasetName ? `${t.name} × ${t.datasetName}` : t.name,
+    template:t, group:grouped ? group : '', badge:t.fixedOnly ? '固定图' : t.photoCount > 0 ? '变量图' : '' })
+  return [...current.map(t => option(t, '当前名单')), ...others.map(t => option(t, '其他模板'))]
+})
 const ready = computed(() => Boolean(selDs.value && selTpl.value))
+// 以来源识别示例，避免误选与示例同名的正式名单。
+const demoTemplate = computed(() => templates.value.find(t => t.origin === 'builtin' && !t.bundleIssue && hasOutput(t)
+  && datasets.value.some(ds => ds.id === t.datasetId && ds.source?.type === 'demo' && ds.rowCount > 0)))
 const dsTotalRows = computed(() => datasets.value.find((d) => d.id === selDs.value)?.rowCount ?? 0)
 /** 当前选中模板（含绑定信息） */
 const boundTpl = computed(() => templates.value.find((t) => t.id === selTpl.value) || null)
@@ -516,38 +541,115 @@ watch(jobs, items => {
   for (const id of selectedJobIds.value) if (!valid.has(id)) selectedJobIds.value.delete(id)
 })
 
-async function refreshAll() {
-  // 三个清单各自独立 catch：任何一个失败都不该让整页空白（onMounted 直调，
-  // 一次 reject 就是白屏），也不该把「IPC 没连通」伪装成「还没导入任何数据」
-  try {
-    datasets.value = await window.printpress.listDatasets()
-  } catch (err) {
-    say(`数据集清单读取失败：${toUserMessage(err)}`)
-  }
-  try {
-    templates.value = await window.printpress.listTemplates()
-  } catch (err) {
-    say(`模板清单读取失败：${toUserMessage(err)}`)
-  }
-  try {
-    jobs.value = await window.printpress.listJobs()
-  } catch (err) {
-    say(`打印历史读取失败：${toUserMessage(err)}`)
-  }
-  if (!datasets.value.some((d) => d.id === selDs.value)) selDs.value = ''
-  if (!templates.value.some((t) => t.id === selTpl.value)) selTpl.value = ''
-  if (ready.value || selRowsMeta.value) {
-    await loadDetail()
-    guardScope()
+function selectRosterPreview(template) {
+  pendingPreview.value = null
+  const sameDataset = selDs.value === template.datasetId
+  const unchanged = sameDataset && selTpl.value === template.id && !selRows.value
+  selTpl.value = template.id
+  selDs.value = template.datasetId
+  setScope(null)
+  // 同一模板可能刚改过，不能沿用上一次的名单、预览或字段检查。
+  if (sameDataset) loadDetail()
+  if (unchanged) {
+    checkMatchingFields()
+    if (previewPage.value) previewPage.value = 0
+    else rebuildPreview()
+    loadPhotoPreflight()
   }
 }
 
+function cancelRosterPreview() {
+  pendingPreview.value = null
+  if (ready.value) {
+    rebuildPreview()
+    loadPhotoPreflight()
+  }
+}
+
+function startRosterPreview({ datasetId, templateId }) {
+  const editingPhoto = photoEditDirty.value || photoEditBusy.value || photoInteraction.value
+  if (editingPhoto || busy.value || props.pendingDraft || props.draftResult || showValidate.value || scopeOpen.value ||
+      historyOpen.value || rebindShow.value || reviewOpen.value || photoIssuesOpen.value || pendingDelete.value) {
+    if (templateId) say(editingPhoto ? '请先保存或撤销照片调整，再打开新的预览。' : '打印中心还有操作未完成，已保留原来的选择。', true)
+    return false
+  }
+  const replaceScope = Boolean(selRows.value || scopeNeedsReview.value)
+  // 顶栏切页只提供默认值。回到同一名单时保留模板和页码，有选行时始终走 guardScope。
+  if (!templateId) {
+    if (currentRoster.value?.id !== datasetId || replaceScope) return false
+    if (selTpl.value && selDs.value === datasetId && currentRoster.value.rowCount) {
+      checkMatchingFields()
+      return false
+    }
+    const { current } = templateGroups.value
+    // 切到另一份名单时，零个或多个候选都留给原有下拉框，避免误用上份名单的预览。
+    const next = currentRoster.value.rowCount && current.length === 1 ? current[0].id : ''
+    if (selTpl.value === next) return false
+    selTpl.value = next
+    return true
+  }
+
+  // 「保存并预览」只能打开刚保存的模板，且须在放弃原有选行前确认。
+  const dataset = datasets.value.find(d => d.id === datasetId)
+  if (!dataset?.rowCount) {
+    say('这份名单已删除或没有记录，无法预览。', true)
+    return false
+  }
+  const template = templates.value.find(t => t.id === templateId && t.datasetId === datasetId)
+  if (!template || template.bundleIssue || !hasOutput(template)) {
+    say(template?.bundleIssue || (template ? '模板中还没有可输出的内容。' : '刚保存的模板已不存在或已更换名单。'), true)
+    return false
+  }
+  if (!replaceScope) {
+    selectRosterPreview(template)
+    return true
+  }
+  pendingPreview.value = template
+  return false
+}
+
+async function refreshAll(request = null) {
+  const token = activation
+  // 三份清单彼此独立。等名单和模板都返回再切换选择，避免模板提前显示而找不到名单。
+  const lists = [
+    [datasets, '数据集清单', () => window.printpress.listDatasets()],
+    [templates, '模板清单', () => window.printpress.listTemplates()],
+    [jobs, '打印历史', () => window.printpress.listJobs()],
+  ]
+  const results = await Promise.allSettled(lists.map(async ([,, load]) => load()))
+  if (token !== activation) return
+  const errors = []
+  results.forEach((result, i) => {
+    const [target, label] = lists[i]
+    if (result.status === 'fulfilled') target.value = result.value
+    else errors.push(`${label}读取失败：${toUserMessage(result.reason)}`)
+  })
+  if (errors.length) say(errors.join('\n'), true)
+  if (!datasets.value.some((d) => d.id === selDs.value)) selDs.value = ''
+  if (!templates.value.some((t) => t.id === selTpl.value)) selTpl.value = ''
+  // 历史读取失败不妨碍预览。名单或模板读取失败时绝不能用上次的缓存自动匹配。
+  if (request && results[0].status === 'fulfilled' && results[1].status === 'fulfilled' && startRosterPreview(request)) return true
+  // 用户可以在旧范围重新定位期间选好模板，此时由选择或取消操作负责刷新，避免重复生成。
+  const picking = !!pendingPreview.value
+  if (ready.value || selRowsMeta.value) {
+    await loadDetail()
+    if (token === activation) guardScope()
+  }
+  return picking
+}
+
+function releasePreview() {
+  previewHtml.value = ''
+  paperHtml.value = ''
+  previewBuilding.value = false
+}
+
 async function rebuildPreview() {
+  if (!printActive || pendingPreview.value) return
   const seq = ++previewSeq
   if (!ready.value) {
-    previewHtml.value = ''
+    releasePreview()
     previewInfo.value = null
-    previewBuilding.value = false
     return
   }
   // 竞态守卫：快速连切模板/数据集时，先发的请求可能后到，不做序号校验就会
@@ -556,7 +658,7 @@ async function rebuildPreview() {
   previewBuilding.value = true
   try {
     const reference = boundTpl.value?.overprint && showPaper.value
-    const request = { ...buildPayload(), previewPage: previewPage.value, previewOnly: true }
+    const request = { ...buildPayload(), previewPage: previewPage.value, previewOnly: true, deferEstimate: true }
     // 校准时将纸面和墨迹分开。纸面不动，拖动只更新墨迹容器，不重复生成预览。
     const overlay = reference && !!printOffset.value
     const [built, paper] = await Promise.all([
@@ -564,14 +666,15 @@ async function rebuildPreview() {
       overlay ? window.printpress.printGenerate({ ...request, showPaper: true }) : null,
     ])
     if (seq !== previewSeq) return
+    const { html, ...info } = built
     paperHtml.value = paper ? paper.html.replace('</head>', '<style>.pf, [data-design-layer]:has([data-photo-layer-id]), .fold-line { visibility:hidden } .cell.cut { outline:none }</style></head>') : ''
-    previewHtml.value = overlay ? built.html.replace('</head>', '<style>body,.page {background:transparent}</style></head>') : built.html
-    previewInfo.value = built
+    previewHtml.value = overlay ? html.replace('</head>', '<style>body,.page {background:transparent}</style></head>') : html
+    previewInfo.value = info
     // 新选择预览成功：旧选择的失败提示已过时，立即清掉不让它挂在界面上
     if (toast.value.startsWith('预览失败：')) dismissToast()
   } catch (err) {
     if (seq !== previewSeq) return
-    previewHtml.value = ''
+    releasePreview()
     previewInfo.value = null
     say(`预览失败：${toUserMessage(err)}`, true)
   } finally { if (seq === previewSeq) previewBuilding.value = false }
@@ -600,13 +703,14 @@ async function actionPhotoPreflight(action) {
 }
 
 async function loadPhotoPreflight() {
+  if ((!printActive && !busy.value) || pendingPreview.value) return null
   const seq = ++photoPreflightSeq
   photoPreflight.value = null
   photoPreflightError.value = ''
   if (!ready.value) { photoPreflightLoading.value = false; return null }
   photoPreflightLoading.value = true
   try {
-    const result = await window.printpress.printPhotoPreflight(buildPayload())
+    const result = await window.printpress.printPhotoPreflight({ ...buildPayload(), previewEstimates:true })
     if (seq !== photoPreflightSeq) return null
     photoPreflight.value = result
     return result
@@ -892,10 +996,12 @@ const designHint = computed(() => {
 })
 
 const outputHint = computed(() => {
-  const o = previewInfo.value?.output
+  const estimate = previewInfo.value?.outputEstimateDeferred
+    ? photoPreflight.value?.estimates?.[outputDpi.value] : previewInfo.value
+  const o = estimate?.output
   if (!o) return null
-  const original = previewInfo.value.outputOriginalEstimateBytes
-  const partial = previewInfo.value.outputEstimateIncomplete ? '部分照片信息不全，未估体积' : ''
+  const original = estimate.outputOriginalEstimateBytes
+  const partial = estimate.outputEstimateIncomplete ? '部分照片信息不全，未估体积' : ''
   if (o.dpi == null) {
     const parts = ['原图出片']
     if (original) parts.push(`约 ${formatBytes(original)}`)
@@ -911,7 +1017,7 @@ const outputHint = computed(() => {
   if (o.keptOriginal) parts.push(`${o.keptOriginal} 张原件`)
   if (o.failed) parts.push(`${o.failed} 张${o.encoded ? '失败留原件' : '未估算'}`)
   if (partial) parts.push(partial)
-  const est = previewInfo.value.outputEstimateBytes
+  const est = estimate.outputEstimateBytes
   if (est) parts.push(`约 ${formatBytes(est)}${original ? `（原 ${formatBytes(original)}）` : ''}`)
   return {
     tone: 'dpi-good',
@@ -933,7 +1039,8 @@ watch(selTpl, () => {
 let mismatchSeq = 0
 const mismatch = ref(null)
 const mismatched = computed(() => Boolean(mismatch.value && !mismatch.value.ok))
-watch([selTpl, selDs], async () => {
+watch([selTpl, selDs], checkMatchingFields)
+async function checkMatchingFields() {
   const seq = ++mismatchSeq
   mismatch.value = null
   if (!selTpl.value || !selDs.value) return
@@ -943,7 +1050,7 @@ watch([selTpl, selDs], async () => {
     const r = await window.printpress.matchDataset(selTpl.value, selDs.value)
     if (seq === mismatchSeq) mismatch.value = r
   } catch { /* 校验失败不阻塞预览，导出时 validateBatch 仍会兜底 */ }
-})
+}
 
 function openRebind() {
   rebindDsId.value = ''
@@ -1429,12 +1536,30 @@ const modeLabel = { pdf: '导出 PDF', print: '打印', images: '导出图片', 
 const statusLabel = { ok: '完成', failed: '失败', canceled: '取消' }
 
 onActivated(async () => {
+  const token = ++activation
+  printActive = true
+  const request = props.previewRequest
+  openingPreview.value = !!request
+  if (request) emit('preview-read')
   window.addEventListener('pointerdown', onBlankPointerDown, true)
   window.addEventListener('keydown', onPreviewPageKey)
   refreshingRecords.value = true
   try {
-    await refreshAll()
-  } finally { refreshingRecords.value = false }
+    if (await refreshAll(request) || token !== activation) return
+  } finally {
+    if (token === activation) {
+      refreshingRecords.value = false
+      openingPreview.value = false
+    }
+  }
+  if (props.previewDemo) {
+    emit('demo-read')
+    if (!selTpl.value && demoTemplate.value) {
+      selTpl.value = demoTemplate.value.id
+      return // 模板监听器负责带出名单、预检并生成一次预览。
+    }
+    if (!selTpl.value && !toast.value) say('示例名单或模板不可用，请在上方选择自己的模板。', true)
+  }
   const result = props.draftResult
   if (result) {
     emit('result-read')
@@ -1459,14 +1584,29 @@ onActivated(async () => {
   rebuildPreview(); loadPhotoPreflight()
 })
 onDeactivated(() => {
+  printActive = false
+  activation++
+  previewSeq++
+  if (!busy.value) {
+    photoPreflightSeq++
+    photoPreflightLoading.value = false
+    if (!photoIssuesOpen.value) photoPreflight.value = null
+  }
+  pendingPreview.value = null
+  pendingDetail = null
   window.removeEventListener('pointerdown', onBlankPointerDown, true)
   window.removeEventListener('keydown', onPreviewPageKey)
   finishPhotoEditOnBlank()
+  // KeepAlive 保留页码、布局和编辑状态，离开就释放两个 iframe 及其大段 srcdoc。
+  releasePreview()
 })
 </script>
 
 <template>
-  <section class="page">
+  <section class="page" :inert="openingPreview || !!pendingPreview">
+    <ConfirmDialog v-if="pendingPreview" title="切换到整份名单？" :danger="false"
+      :message="`将用「${pendingPreview.name}」预览「${pendingPreview.datasetName}」的全部人员。取消可保留原来的打印范围。`"
+      confirm-text="预览全部" @confirm="selectRosterPreview(pendingPreview)" @cancel="cancelRosterPreview" />
     <PageHeader class="print-header" title="打印中心">
       <template #actions>
         <div class="toolbar-actions" aria-label="出片操作">
@@ -1511,6 +1651,9 @@ onDeactivated(() => {
           <CustomSelect v-model="selDs" :disabled="busy || photoEditBusy || photoEditDirty || photoInteraction" :options="dsOptions" placeholder="选择数据集" width="200px" />
           <span class="scope-note">旧模板未绑定数据集，建议回模板工坊保存一次完成绑定</span>
         </div>
+        <span v-else-if="currentRoster && !refreshingRecords" class="bound-ds">
+          当前名单「{{ currentRoster.name }}」 · {{ rosterHint }}
+        </span>
       </div>
 
       <PrintCalibration v-if="ready" :key="calibrationKey" :profile-key="calibrationKey" :offset="printOffset"
@@ -1588,6 +1731,7 @@ onDeactivated(() => {
       </span>
       <span class="scope-note">
         出片范围：{{ scopeLabel }}
+        <strong v-if="partialScope && currentRoster && currentRoster.id !== selDs" class="scope-retained"> · 已保留另一份名单的选行</strong>
         <template v-if="partialScope">· 不改数据集「已打」状态，仅留痕</template>
       </span>
       <span v-if="photoPreflight" class="scope-note range-count">本次 {{ photoPreflight.recordCount }} 人 · 预计 {{ photoPreflight.pageCount }} 页</span>
@@ -1657,6 +1801,8 @@ onDeactivated(() => {
     </div>
 
     <div v-if="!ready" class="empty-hint">
+      <button v-if="!selTpl && demoTemplate" class="btn-ghost" data-testid="print-preview-demo" :disabled="busy || refreshingRecords"
+        @click="selTpl = demoTemplate.id">预览示例成品 · {{ demoTemplate.name }}</button>
       <div v-if="bundleRosters.length && !selTpl" class="quick-bundles">
         <h3>可联合导出的名单</h3>
         <div v-for="group in bundleRosters" :key="group.id" class="quick-roster">
@@ -1970,7 +2116,7 @@ onDeactivated(() => {
     />
 
     <transition name="fade">
-      <div v-if="toast" class="toast" role="status">{{ toast }} <button type="button" aria-label="关闭提示" @click="dismissToast">×</button></div>
+      <FeedbackNotice v-if="toast" class="toast" :message="toast" neutral @close="dismissToast" />
     </transition>
   </section>
 </template>
@@ -2100,7 +2246,9 @@ onDeactivated(() => {
 .photo-edit-status{margin-left:auto;white-space:nowrap}
 .photo-edit-controls{display:flex;align-items:center;gap:6px}
 
+.scope-retained { color: var(--warn); }
 .bound-ds {
+  overflow-wrap: anywhere;
   font-size: 13px;
   color: var(--ink-2);
   padding: 4px 10px;
@@ -2557,19 +2705,10 @@ onDeactivated(() => {
   color: var(--stone);
 }
 
-.toast {
-  position: fixed;
+.toast.notice {
   bottom: 28px;
-  left: 50%;
-  transform: translateX(-50%);
-  padding: 8px 20px;
-  border-radius: 8px;
-  background: var(--ink);
-  color: var(--paper);
-  font-size: 13px;
   z-index: 120;
 }
-.toast button { color: inherit; background: transparent; border: 0; font-size: 18px; cursor: pointer; margin-left: 8px; }
 
 .fade-enter-active,
 .fade-leave-active {

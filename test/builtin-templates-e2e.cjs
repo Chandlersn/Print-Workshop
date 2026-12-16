@@ -57,6 +57,12 @@ async function verifyPicker() {
     throw Error(expr + ' ' + await evaluate(`document.querySelector('[role="alert"]')?.textContent || ''`))
   }
   await win.loadFile(path.join(root, 'dist/index.html'))
+  await waitFor(`!!document.querySelector('[data-testid="onboard-preview-demo"]')`)
+  await evaluate(`document.querySelector('[data-testid="onboard-preview-demo"]').click()`)
+  await waitFor(`!!document.querySelector('.preview-frame')?.contentDocument?.querySelector('.page .pf')`)
+  assert.ok(await evaluate(`document.querySelector('.toolbar-row-template').textContent.includes('示例名单')`), '首启一步预览示例名单')
+  assert.equal(require('../electron/print.cjs').listJobs().length, 0, '示例预览不会自动出片')
+  assert.equal(require('../electron/store.cjs').loadJson('settings').onboarded, true)
   await evaluate(`[...document.querySelectorAll('.nav-label')].find(el => el.textContent.trim() === '模板').click()`)
   await waitFor(`[...document.querySelectorAll('.tpl-item .tpl-preview')].filter(el => el.naturalWidth > 0).length === 5`)
   for (const [i, entry] of templates.listTemplates().entries()) {
@@ -124,7 +130,7 @@ async function verifyPicker() {
 
 async function run() {
   require('../electron/media-protocol.cjs').registerMediaProtocol(session.defaultSession)
-  require('../electron/store.cjs').saveJson('settings', { onboarded: true })
+  require('../electron/store.cjs').saveJson('settings', { onboarded: false })
   const result = require('../electron/seed-demo.cjs').seedIfFirstRun(path.join(root, 'build/seed'))
   assert.equal(result.templates, 5, result.reason)
   const ds = require('../electron/dataset.cjs').getDataset(result.datasetId)

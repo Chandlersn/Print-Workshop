@@ -19,7 +19,7 @@ const dataset = require('./dataset.cjs')
 const templates = require('./templates.cjs')
 const renderEngine = require('./render-engine.cjs')
 const { paperLayout, groupRows } = require('./output-plan.cjs')
-const { estimatePdfBytes } = require('./output-dpi.cjs')
+const { estimatePdfBytes, planDerivatives, OUTPUT_DPI_VALUES } = require('./output-dpi.cjs')
 const { isPlaceholder } = require('./placeholder.cjs')
 const { normalizeFormat, normalizeQuality } = require('./export-formats.cjs')
 const { fitField, usesFit } = require('./field-fit.cjs')
@@ -121,7 +121,7 @@ function resolveScope(ds, { rows, range } = {}) {
 }
 
 /** Full selected-scope photo check shared by the page and both output paths. */
-async function photoPreflight(datasetId, templateId, rows) {
+async function photoPreflight(datasetId, templateId, rows, { previewEstimates = false } = {}) {
   const ds = dataset.getDataset(String(datasetId))
   const tpl = templates.getTemplate(String(templateId))
   const scope = resolveScope(ds, { rows })
@@ -143,8 +143,10 @@ async function photoPreflight(datasetId, templateId, rows) {
   }
   const spec = renderEngine.pageSpec(tpl.pageSize)
   const layout = renderEngine.resolveLayout(tpl.layout, spec)
+  // 只在这次预检内复用哈希核验过的原图与处理图尺寸，下一次仍重新检查原件。
+  const geometry = new Map()
   const photo = sharedLayers.length || photoIndexes.length
-    ? await require('./photo-library.cjs').preflightRows(ds, photoIndexes)
+    ? await require('./photo-library.cjs').preflightRows(ds, photoIndexes, geometry)
     : { column: null, enabled: false, total: indexes.length,
       counts: { matched: 0, empty: 0, missing: 0, ambiguous: 0, invalid: 0, broken: 0 },
       results: [], bindingRevision: null }
@@ -160,9 +162,11 @@ async function photoPreflight(datasetId, templateId, rows) {
   const issues = photo.results.filter(item => !['matched', 'empty'].includes(item.status))
     .map(item => ({ ...item, rowId: ds.recordIds?.[item.rowIndex] || null,
       ...(item.reason ? { reason: toUserMessage(item.reason) } : {}) }))
-  const warnings = [], processingDetails = require('./photo-processing.cjs').details(ds), geometry = new Map()
+  const warnings = [], processingDetails = require('./photo-processing.cjs').details(ds)
   const processed = require('./photo-processing.cjs').resolver(ds)
   const preflightStyles = require('./photo-overrides.cjs').forRecords(ds, tpl.id, ds.rows, null, photo)
+  const byRecord = previewEstimates && sharedLayers.length && !recordDesigns.size ? new Map() : null
+  const columns = [...new Set(sharedLayers.map(layer => layer.bindColumn).filter(Boolean))]
   for (const item of photo.results) if (item.status === 'matched') {
     const meta = processingDetails(item.assetId, ds.recordIds[item.rowIndex]), reasons = []
     for (const code of meta.analysis.issues || []) reasons.push(({ 'no-face': '未识别人脸，请检查取景', 'multiple-faces': '检测到多人，请检查取景', 'face-clipped': '人脸可能被裁切', 'subject-clipped': '人物可能超出画面', upscaled: '照片放大较多，请检查清晰度' })[code] || code)
@@ -170,13 +174,26 @@ async function photoPreflight(datasetId, templateId, rows) {
     const id = processed(item.assetId, ds.recordIds[item.rowIndex])
     if (!geometry.has(id)) geometry.set(id, require('./designs.cjs').assetGeometry(id))
     const size = geometry.get(id)
+    if (byRecord) byRecord.set(ds.rows[item.rowIndex], Object.fromEntries(columns.map(key => [key, id])))
     const actualLayers = individualLayers.get(item.rowIndex) || sharedLayers
     const individual = recordDesigns.get(ds.recordIds[item.rowIndex])
     const styles = individual ? require('./record-designs.cjs').filteredPhotoStyles(individual.entry, preflightStyles.get(ds.rows[item.rowIndex])) : preflightStyles.get(ds.rows[item.rowIndex])
     if (actualLayers.some(layer => { const frame = styles?.[layer.id]?.size || layer; return Math.min(size.width / frame.w, size.height / frame.h) * 25.4 < 150 })) reasons.push('输出不足 150 dpi，建议检查清晰度')
     if (reasons.length) warnings.push({ rowIndex: item.rowIndex, rowId: ds.recordIds[item.rowIndex], name: item.name, reasons })
   }
+  // 用已核验的照片一次生成各档位统计。切换预览页或 DPI 不重复扫描整份名单。
+  let estimates
+  if (byRecord) {
+    const photos = { byRecord, geometry, overrides:preflightStyles }
+    estimates = {}
+    for (const dpi of [...OUTPUT_DPI_VALUES, 'original']) {
+      const { stats } = planDerivatives({ design, photos, dpi })
+      const incomplete = stats.failed > 0 || issues.some(item => item.status !== 'missing')
+      estimates[dpi] = outputEstimates(stats, incomplete)
+    }
+  }
   return {
+    ...(estimates && { estimates }),
     selectionFingerprint, templateRevision, bindingRevision: photo.bindingRevision, overrideRevision, fingerprint,
     paper: paperLayout(spec, layout),
     recordCount: indexes.length, pageCount: Math.ceil(indexes.length / (layout.enabled ? layout.perPage : 1)),
@@ -428,7 +445,7 @@ async function warmBatchBakes(templateId, outputDpi) {
  * `encodeDerivatives` 缺省 true（出片）。预览传 false：只规划、不生成派生件，
  * 整批预估为其他页读取尺寸元数据，不读取所有照片字节，也不为预览生成派生件。
  */
-function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outputDpi, encodeDerivatives, requirePrintableFields, forImages = false, forBatches = false, previewOnly = false, showPaper = false, printOffset, back, mirror, groupBy, previewMirror } = {}) {
+function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outputDpi, encodeDerivatives, requirePrintableFields, forImages = false, forBatches = false, previewOnly = false, deferEstimate = false, showPaper = false, printOffset, back, mirror, groupBy, previewMirror } = {}) {
   const ds = dataset.getDataset(String(datasetId))
   const savedTemplate = templates.getTemplate(String(templateId))
   // 只有单独请求的屏幕对照预览可以恢复预印纸图案。所有出片和历史快照都用真实墨迹。
@@ -473,10 +490,12 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
   const fullIndexes = fullScope.rowIndexes || fullScope.rows.map((_, index) => index)
   let outputEstimateIncomplete = shownPage === null ? variants.size > 0
     : require('./record-designs.cjs').hasForRows(ds.id, tpl.id, fullIndexes.map(index => ds.recordIds[index]))
-  if (shownPage !== null && doc && !outputEstimateIncomplete) {
+  const deferred = previewOnly && deferEstimate && shownPage !== null && photoColumns.length > 0 &&
+    !outputEstimateIncomplete && !preparedDesign.bake?.pixels
+  if (shownPage !== null && doc && !outputEstimateIncomplete && !deferred) {
     const allPhotos = require('./photo-library.cjs').prepareRows(ds.id, photoColumns, fullScope.rows, fullScope.rowIndexes,
       { estimateOnly: true, knownGeometry: photos.geometry, templateId: tpl.id })
-    output = require('./output-dpi.cjs').planDerivatives({ design: doc, photos: allPhotos, dpi: outputDpi }).stats
+    output = planDerivatives({ design: doc, photos: allPhotos, dpi: outputDpi }).stats
     outputEstimateIncomplete = outputEstimateIncomplete || allPhotos.unresolved > 0 || output.failed > 0
   }
   // 归档快照显式按「原图 + 不烘焙」再准备一次，不复用出片用的那份。
@@ -550,10 +569,7 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
     // 导出完成后一律用真实字节数覆盖它。
     // 烘焙件（I-50）只嵌一份，所以按 1 份计入——它恰好把「带效果的固定图片逐页各栅格化一份」
     // 那部分体积从预估里去掉（那部分以前根本没被算进来，等于对 9.8 GB 一声不吭）。
-    outputEstimateBytes: outputEstimateIncomplete ? null : estimatePdfBytes((output?.embeddedPixels || 0) + (preparedDesign.bake?.pixels || 0)),
-    outputOriginalEstimateBytes: outputEstimateIncomplete ? null : estimatePdfBytes(output?.originalEmbeddedPixels),
-    outputEstimateIncomplete,
-    output,
+    ...(deferred ? { outputEstimateDeferred:true } : outputEstimates(output, outputEstimateIncomplete, preparedDesign.bake?.pixels)),
     // 固定图片烘焙统计（I-50）：界面据此说明「几个带效果的底图已烘焙成单张图」
     bake: preparedDesign.bake,
     layout: layout.enabled
@@ -570,6 +586,15 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
     selection: scope.selection,
     historyRows: (forImages || forBatches) ? renderedIndexes.map(i => [ds.recordIds[i], rowDigest(ds.rows[i])]) : undefined,
     selectionIds: scope.selection === null ? null : scope.selection.map(index => ds.recordIds[index]),
+  }
+}
+
+function outputEstimates(output, outputEstimateIncomplete, bakedPixels = 0) {
+  return {
+    outputEstimateBytes: outputEstimateIncomplete ? null : estimatePdfBytes((output?.embeddedPixels || 0) + bakedPixels),
+    outputOriginalEstimateBytes: outputEstimateIncomplete ? null : estimatePdfBytes(output?.originalEmbeddedPixels),
+    outputEstimateIncomplete,
+    output,
   }
 }
 

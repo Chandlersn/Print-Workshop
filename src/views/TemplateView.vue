@@ -1,6 +1,6 @@
 <script setup>
 import { draftAssetIds, registerAssetDraft } from '../lib/asset-drafts.js'
-import { registerBuiltinFonts } from '../lib/builtin-fonts.js'
+import { useEditorFonts } from '../lib/editor-fonts.js'
 /**
  * 模板工坊：模板列表 + 画布编辑器。
  * - 底图上传：真实像素尺寸 → 纸张建议；比例差 >2% 变形预警
@@ -12,7 +12,8 @@ import { registerBuiltinFonts } from '../lib/builtin-fonts.js'
 import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, onActivated, onDeactivated } from 'vue'
 import CustomSelect from '../components/CustomSelect.vue'
 import DimensionInput from '../components/DimensionInput.vue'
-import CanvasNotice from '../components/CanvasNotice.vue'
+import FeedbackNotice from '../components/FeedbackNotice.vue'
+import { displayedDatasetId } from '../lib/active-dataset.js'
 import { isNonFunctionalArea } from '../lib/interaction-area.js'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import BaseDialog from '../components/BaseDialog.vue'
@@ -43,7 +44,7 @@ import { rulerTicks, guidePositionFromOffset } from '../lib/designer-aids.cjs'
 import { toUserMessage } from '../../electron/user-error.cjs'
 
 const props = defineProps({ outputDraft: Object })
-const emit = defineEmits(['finish-output'])
+const emit = defineEmits(['finish-output', 'preview'])
 const duplexDraft = computed(() => props.outputDraft?.kind === 'duplex')
 const savingOutput = ref(false)
 const simpleBack = ref(false)
@@ -276,14 +277,17 @@ const copyNameIssue = computed(() => {
   if (!name) return '请填写新模板名称'
   return templates.value.some(t => t.name.trim() === name) ? '名称已存在，请换一个便于区分的名称' : ''
 })
-function useSavedTemplate(t) {
+function rememberTemplate(t) {
   savedTemplate.value = { id: t.id, name: t.name, designId: t.backgroundDesign?.id }
-  activeTpl.value = t
   templateKey.value = t.id
-  selectedDesignId.value = ''
   saveDialog.value = null
 }
-function showSaveDialog(allowUpdate) {
+function useSavedTemplate(t) {
+  rememberTemplate(t)
+  activeTpl.value = t
+  selectedDesignId.value = ''
+}
+function showSaveDialog(allowUpdate, preview) {
   const t = activeTpl.value
   const input = t.name.trim()
   const project = designs.value.find(d => d.id === t.backgroundDesign?.id)
@@ -291,7 +295,7 @@ function showSaveDialog(allowUpdate) {
     || (changedDesign.value && project?.name) || (input || savedTemplate.value.name) + ' · 副本'
   let name = base
   for (let i = 2; templates.value.some(item => item.name.trim() === name); i++) name = base + ' ' + i
-  saveDialog.value = { name, allowUpdate, project: project?.name || '新底图' }
+  saveDialog.value = { name, allowUpdate, preview, project: project?.name || '新底图' }
 }
 let requestedDesignNonce = null
 let designReadToken = 0
@@ -617,23 +621,11 @@ const fontOptions = computed(() => [
 ])
 
 // PDF 会把上传字体内联为 @font-face；画布也必须加载同一字体，否则字宽不同会使预览位置看起来漂移。
-let uploadedFontFaces = []
-function syncUploadedFontFaces() {
-  registerBuiltinFonts(fonts.value.builtin)
-  for (const face of uploadedFontFaces) document.fonts.delete(face)
-  uploadedFontFaces = []
-  for (const font of fonts.value.uploaded) {
-    if (!font.cssFamily) continue
-    try {
-      const url = `pp://media/print-fonts/${encodeURIComponent(font.file)}`
-      const face = new FontFace(font.cssFamily, `url("${url}")`)
-      document.fonts.add(face)
-      uploadedFontFaces.push(face)
-    } catch (err) {
-      console.warn(`[font] 注册失败 ${font.file}:`, err)
-    }
+const syncEditorFonts = useEditorFonts(family => {
+  if (viewActive && activeTpl.value?.fields.some(f => f.fontFamily === family)) {
+    errorMsg.value = `字体“${family}”加载失败，请检查字体文件。`
   }
-}
+})
 
 const selectedField = computed(() => {
   if (!activeTpl.value || selectedIdx.value < 0) return null
@@ -696,12 +688,21 @@ function ptToPx(pt) {
   return ptToPxOf(pt, t.pageSize.w, canvasDisplayW.value)
 }
 
+let listReadToken = 0
 async function refreshLists() {
-  templates.value = await window.printpress.listTemplates()
-  fonts.value = await window.printpress.listFonts()
-  syncUploadedFontFaces()
-  datasets.value = await window.printpress.listDatasets()
-  designs.value = await window.printpress.listDesigns()
+  const token = ++listReadToken
+  const api = window.printpress
+  const targets = [templates, fonts, datasets, designs]
+  const results = await Promise.allSettled([api.listTemplates(), api.listFonts(), api.listDatasets(), api.listDesigns()])
+  if (token !== listReadToken) return false
+  const errors = []
+  results.forEach((result, i) => {
+    if (result.status === 'fulfilled') targets[i].value = result.value
+    else errors.push(extractError(result.reason))
+  })
+  if (results[1].status === 'fulfilled') syncEditorFonts(fonts.value)
+  if (errors.length) errorMsg.value = errors.join('\n')
+  return true
 }
 
 /**
@@ -742,7 +743,9 @@ const showStatusBand = computed(() => Boolean(
   || bgDpi.value,
 ))
 
+let templateReadToken = 0
 function newTemplate() {
+  templateReadToken++
   cancelRulerDrag()
   savedTemplate.value = null
   selectedDesignId.value = ''
@@ -767,9 +770,12 @@ function newTemplate() {
   bgSelected.value = false
   undoStack.value = []
   redoStack.value = []
-  activeDatasetId.value = ''
-  catalog.value = []
-  sample.value = null
+  // 仅新建时沿用刚才实际看过的名单。打开已有模板或制作背面时保留原绑定。
+  const preferred = !props.outputDraft && datasets.value.find(d => d.id === displayedDatasetId.value)
+  const id = preferred?.id || ''
+  activeTpl.value.datasetId = id
+  if (activeDatasetId.value === id) loadCatalog(id)
+  else activeDatasetId.value = id
 }
 
 let startedDraft = null
@@ -794,11 +800,14 @@ function finishDraft(id = '') {
 }
 
 async function openTemplate(id) {
+  const token = ++templateReadToken
   try {
     cancelRulerDrag()
     errorMsg.value = '' // 换模板即清掉旧报错——错误属于上一个模板，不该跟过来
     msg.value = ''
-    useSavedTemplate(await window.printpress.getTemplate(id))
+    const template = await window.printpress.getTemplate(id)
+    if (!viewActive || token !== templateReadToken) return
+    useSavedTemplate(template)
     ensureLayout() // 旧模板没有 layout 字段：补默认单页，避免下游读到 undefined
     selectedIdx.value = -1
     multiSel.value = new Set()
@@ -822,7 +831,7 @@ async function openTemplate(id) {
       sample.value = null
     }
   } catch (err) {
-    errorMsg.value = extractError(err)
+    if (token === templateReadToken) errorMsg.value = extractError(err)
   }
 }
 
@@ -1164,8 +1173,8 @@ function fieldStyle(f) {
   const side = f.kind === 'qr' ? Math.min(200, Math.max(8, Number(f.qrSize) || 20)) * (isGrid.value ? CSS_PX_PER_MM : pagePxPerMm.value) + 'px' : null
   const family = fonts.value.uploaded.find((font) => font.family === f.fontFamily)?.cssFamily || f.fontFamily
   return {
-    left: `${f.x}%`,
-    top: `${f.y}%`,
+    left: isGrid.value ? undefined : `${f.x}%`,
+    top: isGrid.value ? undefined : `${f.y}%`,
     transform: shift ? `translateX(-${shift * 100}%)` : 'none',
     fontSize: gridFit ? undefined : ptToPx(fit?.size ?? f.fontSize) + 'px',
     letterSpacing: fit?.spacing ? ptToPx(fit.spacing) + 'px' : undefined,
@@ -1243,16 +1252,12 @@ function fieldMissing(f) {
   return Boolean(col) && !catalogKeys.value.has(col)
 }
 
-// 成品变宽时缩字结果可能逐帧改变。整页共用一套字号和字距，只在内容或换行改变时更新各格。
-const gridFontCss = computed(() => {
-  const rules = []
-  activeTpl.value.fields.forEach((field, idx) => {
-    const fit = sampleFit(field)
-    if (!fit) return
-    rules.push(`.canvas-grid .grid-field-${idx}{font-size:${ptToPx(fit.size)}px;letter-spacing:${fit.spacing ? ptToPx(fit.spacing) + 'px' : 'normal'}}`)
-  })
-  return rules.join('\n')
-})
+// 一页最多 400 格。每个字段只改一条样式规则，拖动时不逐格重建节点和事件。
+const gridFieldCss = computed(() => activeTpl.value.fields.map((field, idx) => {
+  const fit = sampleFit(field)
+  const font = fit ? `font-size:${ptToPx(fit.size)}px;letter-spacing:${fit.spacing ? ptToPx(fit.spacing) + 'px' : 'normal'}` : ''
+  return `.canvas-grid .grid-field-${idx}{left:${Number(field.x)}%;top:${Number(field.y)}%;${font}}`
+}))
 const gridText = computed(previous => {
   const lines = activeTpl.value.fields.map(field => sampleFit(field)?.lines.join('\n') ?? fieldText(field))
   return previous?.length === lines.length && lines.every((line, i) => line === previous[i]) ? previous : lines
@@ -1497,7 +1502,7 @@ function onKeydown(e) {
   }
 }
 
-async function saveTemplate(mode = 'save') {
+async function saveTemplate(mode = 'save', preview = !!saveDialog.value?.preview) {
   if (!activeTpl.value || savingOutput.value) return
   errorMsg.value = ''
   if (designSizeWarning.value) {
@@ -1509,13 +1514,13 @@ async function saveTemplate(mode = 'save') {
     return
   }
   if (canSaveCopy.value && (mode === 'askCopy' || (mode === 'save' && changedDesign.value))) {
-    showSaveDialog(mode === 'save')
+    showSaveDialog(mode === 'save', preview)
     return
   }
   const copy = mode === 'copy'
   if (copy && (!canSaveCopy.value || !saveDialog.value || copyNameIssue.value)) return
   if (mode === 'update' && !saveDialog.value?.allowUpdate) return
-  if (props.outputDraft) {
+  if (props.outputDraft || preview) {
     const t = activeTpl.value
     const visibleLayers = activeDesign.value?.layers?.filter(l => l.visible && !l.editorOnly && l.opacity > 0) || []
     const variable = t.fields.length || visibleLayers.some(l => l.variable)
@@ -1525,8 +1530,12 @@ async function saveTemplate(mode = 'save') {
     }
   }
   savingOutput.value = true
+  const token = ++templateReadToken
+  const current = activeTpl.value
   try {
-    const payload = JSON.parse(JSON.stringify(activeTpl.value))
+    const snapshot = JSON.stringify(current)
+    const payload = JSON.parse(snapshot)
+    const savedName = payload.name
     payload.datasetId = activeDatasetId.value // 模板 × 数据集绑定：打印中心按模板直接带出
     const savingBuiltinCopy = activeIsBuiltin.value
     if (savingBuiltinCopy || copy) {
@@ -1536,17 +1545,35 @@ async function saveTemplate(mode = 'save') {
       if (copy) payload.name = saveDialog.value.name.trim()
     }
     const saved = await window.printpress.saveTemplate(payload)
+    if (current !== activeTpl.value) {
+      if (viewActive) await refreshLists()
+      return
+    }
+    if (JSON.stringify(current) !== snapshot) {
+      // 保存期间仍允许调整画布，主进程的回包只确认身份，不覆盖这段时间的新编辑。
+      Object.assign(current, { id:saved.id, origin:saved.origin })
+      if (copy && current.name === savedName) current.name = saved.name
+      rememberTemplate(saved)
+      templateTab.value = 'user'
+      await refreshLists()
+      flash('已保存之前的版本，刚才的改动仍在画布上，请再次保存。')
+      return
+    }
     if (props.outputDraft) {
       finishDraft(saved.id)
       return
     }
     useSavedTemplate(saved)
     templateTab.value = 'user'
+    if (preview && viewActive && token === templateReadToken) {
+      emit('preview', { datasetId:saved.datasetId, templateId:saved.id })
+      return
+    }
     await refreshLists()
     flash(copy ? `已另存为「${saved.name}」，原模板已保留。可在打印中心的「联合 PDF」中选择。`
       : savingBuiltinCopy ? '已另存为常用模板，内置模板保持不变' : '模板已保存')
   } catch (err) {
-    errorMsg.value = extractError(err)
+    if (current === activeTpl.value) errorMsg.value = extractError(err)
   } finally { savingOutput.value = false }
 }
 
@@ -1588,7 +1615,7 @@ async function uploadFont() {
     const result = await window.printpress.uploadFontDialog()
     if (result.canceled) return
     fonts.value = await window.printpress.listFonts()
-    syncUploadedFontFaces()
+    syncEditorFonts(fonts.value)
     flash(`字体「${result.family}」已上传`)
   } catch (err) {
     errorMsg.value = extractError(err)
@@ -1604,7 +1631,7 @@ async function removeFont(file) {
       try {
         await window.printpress.deleteFont(file)
         fonts.value = await window.printpress.listFonts()
-        syncUploadedFontFaces()
+        syncEditorFonts(fonts.value)
       } catch (err) {
         errorMsg.value = extractError(err)
       }
@@ -1644,7 +1671,8 @@ onActivated(() => {
   startOutputDraft()
   bindTemplateEvents()
   if (viewMounted) {
-    refreshLists().then(() => {
+    refreshLists().then(fresh => {
+      if (!fresh || !viewActive) return
       // KeepAlive 保留排版草稿，数据页改过的打印字段和样例仍需重新读取。
       return Promise.all([
         activeDatasetId.value ? loadCatalog(activeDatasetId.value) : Promise.resolve(),
@@ -1655,6 +1683,7 @@ onActivated(() => {
 })
 onDeactivated(() => {
   viewActive = false
+  templateReadToken++
   photoReadToken++
   catalogReadToken++
   clearSelection()
@@ -1678,8 +1707,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   viewActive = false
-  for (const face of uploadedFontFaces) document.fonts.delete(face)
-  uploadedFontFaces = []
+  listReadToken++
+  clearTimeout(msgTimer)
   unbindTemplateEvents()
 })
 
@@ -1690,7 +1719,7 @@ defineExpose({ newTemplate })
 <template>
   <section class="page">
 
-    <CanvasNotice :error="errorMsg" :message="msg" @close="errorMsg ? errorMsg = '' : msg = ''" />
+    <FeedbackNotice class="canvas-feedback" :error="errorMsg" :message="msg" @close="errorMsg ? errorMsg = '' : msg = ''" />
     <div v-if="outputDraft" class="draft-banner" data-testid="output-draft">
       <b>{{ duplexDraft ? '双面打印 · 制作背面' : '联合 PDF · 制作新模板' }}</b>
       <span>已关联「{{ outputDraft.datasetName }}」。保存后自动返回{{ duplexDraft ? '正反面预览' : '联合 PDF 并加入列表' }}。</span>
@@ -1860,6 +1889,8 @@ defineExpose({ newTemplate })
           <!-- 撤销/重做只走快捷键（Ctrl+Z / Ctrl+Shift+Z 或 Ctrl+Y），工具栏不放按钮：
                这一排已经十几个控件，而这两个操作的发现路径本来就是键盘。 -->
           <button class="btn-primary" :disabled="savingOutput" data-testid="save-template" @click="saveTemplate()">{{ outputDraft ? (duplexDraft ? '保存并用作背面' : '保存并加入联合 PDF') : activeIsBuiltin ? '另存为常用' : '保存' }}</button>
+          <button v-if="!outputDraft && !activeIsBuiltin" class="btn-ghost" :disabled="savingOutput"
+            data-testid="save-preview" title="保存模板，预览所关联名单的全部人员" @click="saveTemplate('save', true)">保存并预览</button>
           <button v-if="canSaveCopy" class="btn-ghost" :disabled="savingOutput" data-testid="save-template-as" @click="saveTemplate('askCopy')">另存为</button>
           <button
             v-if="!outputDraft"
@@ -2291,7 +2322,7 @@ defineExpose({ newTemplate })
               <!-- 多联：一页 M 列 × N 行格子，每格铺一张成品底图 + 同一套字段 -->
               <template v-else-if="isGrid">
                 <div v-if="gridCount" class="canvas-grid" :style="gridStyle">
-                  <component :is="'style'" v-if="gridFontCss">{{ gridFontCss }}</component>
+                  <component :is="'style'" v-for="(css, idx) in gridFieldCss" :key="idx">{{ css }}</component>
                   <div class="grid-items" v-memo="[gridCount, gridFields, cutMarks, activeDesign, samplePhotos, samplePhotoStyles, bgUrl, bgSelected]">
                     <div v-for="n in gridCount" :key="n" class="canvas-cell" :class="{ cut: cutMarks }"
                       v-memo="[gridFields, cutMarks, activeDesign, samplePhotos, samplePhotoStyles, bgUrl, bgSelected]">
@@ -2848,7 +2879,7 @@ defineExpose({ newTemplate })
 .canvas-cell {
   position: relative;
   overflow: hidden;
-  /* 格子宽高由网格轨道决定。屏幕外的成品无需跟着每次输入立即排字。 */
+  /* 格子尺寸由网格轨道决定，格内重排不影响相邻格子。 */
   contain: strict;
   content-visibility: auto;
 }

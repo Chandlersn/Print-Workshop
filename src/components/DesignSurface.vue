@@ -1,5 +1,5 @@
 <script setup>
-import { computed, getCurrentInstance, ref, toRaw, watch, watchPostEffect } from 'vue'
+import { computed, getCurrentInstance, onBeforeUnmount, ref, toRaw, watch, watchPostEffect } from 'vue'
 import { renderDesign, normalizeFamily, linearEndpoints } from '../../electron/design-layout.cjs'
 // 渲染抛的是本地错误（不经过 IPC），同样要走同一份整理逻辑（I-48）
 import { toUserMessage } from '../../electron/user-error.cjs'
@@ -23,24 +23,36 @@ const props = defineProps({
 const emit = defineEmits(['error'])
 const prefix = `design-surface-${getCurrentInstance().uid}`
 const assetUrl = (asset) => `pp://media/${asset.path.split('/').map(encodeURIComponent).join('/')}`
-const checkedAssets = new Set()
 // 只有主画布需要检查图片加载情况。多联格子和导航图共用相同的原件。
-if (props.checkAssets) watch(() => Object.values(props.design.assets || {}).map(assetUrl).join('\n'), () => {
-  // Artwork images use CSS backgrounds. Check source loading explicitly because their errors do not bubble.
-  for (const asset of Object.values(props.design.assets || {})) {
-    const url = assetUrl(asset)
-    if (checkedAssets.has(url)) continue
-    checkedAssets.add(url)
-    const picture = new Image()
-    picture.onerror = () => {
-      checkedAssets.delete(url)
-      if (Object.values(props.design.assets || {}).some(item => assetUrl(item) === url)) {
-        emit('error', `图片“${asset.name}”无法加载，请检查工程素材是否完整。`)
-      }
-    }
-    picture.src = url
+if (props.checkAssets) {
+  // CSS 背景不会冒泡加载错误。仅跟踪当前工程的 URL，加载完成后不再持有解码图片。
+  const checked = new Map()
+  function forget(url, image) {
+    checked.delete(url)
+    if (!image) return
+    image.onload = image.onerror = null
+    image.removeAttribute('src')
   }
-}, { immediate: true })
+  watch(() => Object.values(props.design.assets || {}).map(assetUrl).join('\n'), () => {
+    const assets = new Map(Object.values(props.design.assets || {}).map(asset => [assetUrl(asset), asset.name]))
+    for (const [url, image] of checked) if (!assets.has(url)) forget(url, image)
+    for (const [url, name] of assets) {
+      if (checked.has(url)) continue
+      const image = new Image()
+      checked.set(url, image)
+      image.onload = () => {
+        image.onload = image.onerror = null
+        checked.set(url, null)
+      }
+      image.onerror = () => {
+        forget(url, image)
+        emit('error', `图片“${name}”无法加载，请检查工程素材是否完整。`)
+      }
+      image.src = url
+    }
+  }, { immediate: true })
+  onBeforeUnmount(() => { for (const [url, image] of checked) forget(url, image) })
+}
 const content = computed(() => {
   try {
     // 图层全用绝对毫米坐标。编辑时宽高交给外框，调整时不必重建整段 HTML。

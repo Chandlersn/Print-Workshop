@@ -1438,8 +1438,9 @@ const OPS = {
       datasetId: { required: true, desc: '数据集 id' },
       templateId: { required: true, desc: '模板 id' },
       rows: { required: false, desc: '行级勾选索引集合（0 基）；缺省 = 全量' },
+      previewEstimates: { required: false, desc: '用本次预检的照片尺寸计算各档位的整批预估' },
     },
-    run: p => printDomain.photoPreflight(String(p.datasetId), String(p.templateId), p.rows),
+    run: p => printDomain.photoPreflight(String(p.datasetId), String(p.templateId), p.rows, { previewEstimates:p.previewEstimates === true }),
   },
 
   'print:listPrinters': {
@@ -1458,6 +1459,7 @@ const OPS = {
       rows: { required: false, desc: '行级勾选索引集合（0 基）；缺省 = 全量' },
       previewPage: { required: false, desc: '仅生成指定物理纸张的预览，0 基；保留全作业统计' },
       previewOnly: { required: false, desc: '仅需预览时省略归档 HTML' },
+      deferEstimate: { required: false, desc: '分页预览时允许由照片预检另行提供整批体积预估' },
       previewMirror: { required: false, desc: '双面预览的背面格位翻转轴 x / y' },
       showPaper: { required: false, desc: '套打时显示预印纸对照图，仅用于屏幕预览' },
       printOffset: { required: false, desc: '预览直接打印的位置补偿，单位毫米' },
@@ -1466,6 +1468,7 @@ const OPS = {
     run: (p) => printDomain.buildBatchHtml(String(p.datasetId), String(p.templateId), p.rows, {
       previewPage: p.previewPage,
       previewOnly: p.previewOnly === true,
+      deferEstimate: p.deferEstimate === true,
       previewMirror: p.previewOnly === true ? p.previewMirror : undefined,
       showPaper: p.showPaper === true,
       printOffset: p.previewOnly === true ? p.printOffset : undefined,

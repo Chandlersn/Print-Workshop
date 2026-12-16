@@ -9,11 +9,17 @@ const env = { ...process.env }
 for (const name of Object.keys(env)) {
   if (/^PRINTPRESS_|^ELECTRON_RUN_AS_NODE$|^NODE_OPTIONS$/i.test(name)) delete env[name]
 }
-const tasks = Object.keys(scripts).filter(name => name === 'test:e2e' || name.endsWith('-e2e'))
+// 复用本次构建。交互套件含多个独立的 Node 命令，每条单独验参、运行和报告。
+const tasks = Object.entries(scripts)
+  .filter(([name]) => name === 'test:e2e' || (name.startsWith('test:') && name.endsWith('-e2e')))
+  .flatMap(([name, script]) => {
+    const commands = script.split(' && ')
+    return commands.map((command, i) => [commands.length > 1 ? name + ' #' + (i + 1) : name, command])
+  })
 const results = []
-for (const name of tasks) {
-  const args = scripts[name].split(' ')
-  if (args.shift() !== 'node' || !args[0]?.startsWith('test/') || args.length > 2)
+for (const [name, command] of tasks) {
+  const args = command.split(' ')
+  if (args.shift() !== 'node' || !args[0]?.startsWith('test/') || (args.length > 2 && !(args.length === 3 && args[2] === '--compact')))
     throw Error('请检查验收脚本的启动参数 ' + name)
   const start = Date.now()
   console.log('[desktop] start', name)
