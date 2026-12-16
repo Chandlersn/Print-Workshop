@@ -204,7 +204,7 @@ async function restore({ dataDir, assetDir, source, destination, version, progre
     throw Error('缺失素材清单不完整')
   // These releases share backup formats. All current reference checks still apply.
   const beta = value => Number(/^1\.4\.0-beta\.(\d+)$/.exec(value)?.[1])
-  const stableVersions = ['0.9.0', '1.0.0', '1.0.1', '1.0.2']
+  const stableVersions = ['0.9.0', '1.0.0', '1.0.1', '1.0.2', '1.0.3']
   const savedVersion = stableVersions.indexOf(manifest.version)
   const compatible = (savedVersion >= 0 && savedVersion < stableVersions.indexOf(version)) ||
     (beta(version) >= 9 && beta(manifest.version) <= beta(version))

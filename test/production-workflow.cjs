@@ -287,7 +287,7 @@ async function main() {
   const before = fs.readFileSync(manifestPath)
   await assert.rejects(backup.restore({ ...opts, source:independent.path, version:'0.8.0' }),/版本不匹配/)
   const previous = [{ version:'0.9.0', path:independent.path }]
-  for (const version of ['1.0.0', '1.0.1', '1.0.2']) {
+  for (const version of ['1.0.0', '1.0.1', '1.0.2', '1.0.3']) {
     const saved = await backup.backup({ ...opts, version })
     for (const older of previous) {
       const restored = await backup.restore({ ...opts, source:older.path, version })
