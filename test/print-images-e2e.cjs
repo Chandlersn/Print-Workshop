@@ -710,6 +710,9 @@ async function main() {
   await waitFor(`Array.from(document.querySelectorAll('.tpl-name')).some(el=>el.textContent==='PNG 20 rows review')`, 'user template')
   await evaluate(`Array.from(document.querySelectorAll('.tpl-item')).find(el=>el.querySelector('.tpl-name')?.textContent==='PNG 20 rows review').click()`)
   await waitFor(`!!document.querySelector('.palette-toggle') && document.querySelectorAll('.palette-chip').length>0`, 'field panel')
+  check(await evaluate(`document.querySelector('.template-canvas-frame .field-box')?.textContent.includes('Review1') &&
+    !document.querySelector('[data-testid="template-sample-row"], [aria-label="上一条样张"], [aria-label="下一条样张"]')`),
+    '模板页使用首条记录排版，不显示样张切换控件')
   await evaluate(`document.querySelector('.palette-toggle').click()`)
   await waitFor(`document.querySelector('.palette-toggle').getAttribute('aria-expanded')==='false'`, 'fields collapsed')
   check(await evaluate(`document.querySelectorAll('.palette-chip').length===0 && document.querySelector('.palette-toggle').textContent==='展开字段'`), 'one-click collapse hides the field list')
@@ -723,8 +726,8 @@ async function main() {
   await fieldInput('[data-testid="condition-op"]','eq')
   await fieldInput('[data-testid="condition-value"]','2')
   await waitFor(`document.querySelector('[data-testid="field-rule-result"]')?.textContent.includes('不输出') && document.querySelector('.field-box.selected .qr-code')?.naturalWidth > 0`, '模板中淡显未命中条件的二维码')
-  await fieldInput('[data-testid="template-sample-row"]', 2)
-  check(await evaluate(`document.querySelector('[data-testid="field-rule-result"]').textContent.includes('满足条件') && document.querySelector('.field-box.selected').style.opacity===''`), '切换样张后即时显示条件命中结果')
+  await fieldInput('[data-testid="condition-value"]','1')
+  check(await evaluate(`document.querySelector('[data-testid="field-rule-result"]').textContent.includes('满足条件') && document.querySelector('.field-box.selected').style.opacity===''`), '调整显示条件后，同一条排版示例即时更新二维码状态')
   // Exercise the new dialogs over real preload/IPC. Use isolated test data only.
   const clickLabel = (label, selector = 'button') => evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(el=>el.textContent.trim()===${JSON.stringify(label)}).click()`)
   await evaluate(`document.querySelectorAll('.nav-label')[4].click()`)

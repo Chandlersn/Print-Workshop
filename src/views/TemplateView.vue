@@ -6,7 +6,7 @@ import { registerBuiltinFonts } from '../lib/builtin-fonts.js'
  * - 底图上传：真实像素尺寸 → 纸张建议；比例差 >2% 变形预警
  * - 画布：百分比坐标系拖拽排版，字号存 pt
  * - 字段属性：字体（分组：默认/系统/上传）/ 字号 / 颜色 / 对齐 / 加粗
- * - 预览：选中数据集首行真实数据，空值半透明提示（打印时将留空）
+ * - 排版示例：取名单首条非空记录，空值半透明提示（打印时将留空）
  * 吸附对齐 / 多选 / 撤销重做在 M4。
  */
 import { ref, computed, watch, onMounted, onBeforeUnmount, onActivated, onDeactivated } from 'vue'
@@ -212,17 +212,8 @@ const activeIsBuiltin = computed(() => Boolean(activeTpl.value && (
 )))
 const activeDatasetId = ref('')
 const catalog = ref([])
-const sampleRow = ref(null)
-const sampleRowIndex = ref(0)
-const sampleRowId = ref('')
-let samples = null
-const sampleCount = ref(0)
-function chooseSample(i) {
-  if (!samples?.rows.length) return
-  sampleRowIndex.value = Math.min(samples.rows.length - 1, Math.max(0, Math.trunc(i) || 0))
-  sampleRowId.value = samples.recordIds?.[sampleRowIndex.value] || ''
-  sampleRow.value = samples.rows[sampleRowIndex.value]
-}
+const sample = ref(null)
+const sampleRow = computed(() => sample.value?.row ?? null)
 const samplePhotos = ref({})
 const samplePhotoStyles = ref({})
 let photoReadToken = 0
@@ -234,25 +225,27 @@ const dragState = ref(null)
 const canvasEl = ref(null)
 const designs = ref([])
 const activeDesign = ref(null)
-watch(() => [activeDatasetId.value, sampleRow.value, activeDesign.value, activeTpl.value?.id, photoProcessingRevision.value], async () => {
+watch([activeDatasetId, sample, activeDesign, () => activeTpl.value?.id, photoProcessingRevision], async ([datasetId, example, design, templateId]) => {
   const token = ++photoReadToken
   samplePhotos.value = {}
   samplePhotoStyles.value = {}
-  if (!activeDatasetId.value || !sampleRow.value || !activeDesign.value) return
-  const columns = [...new Set(activeDesign.value.layers.filter(l => l.variable && l.visible && !l.editorOnly).map(l => l.bindColumn))]
+  if (!datasetId || !example || !design) return
+  const layers = design.layers.filter(l => l.variable && l.visible && !l.editorOnly)
+  const columns = [...new Set(layers.map(l => l.bindColumn))]
   const entries = await Promise.all(columns.map(async column => {
     try {
-      const report = await window.printpress.photoReport({ datasetId: activeDatasetId.value, column, rows: [sampleRowIndex.value] })
+      const report = await window.printpress.photoReport({ datasetId, column, rows: [example.index] })
       const row = report.results[0]
-      if (row?.processingError) { errorMsg.value = row.processingError; return [column, ''] }
+      if (row?.processingError) { if (token === photoReadToken) errorMsg.value = row.processingError; return [column, ''] }
       return [column, row?.status === 'matched' ? `pp://media/${row.processedAssetId || row.assetId}` : '']
     } catch { return [column, ''] }
   }))
-  if (token === photoReadToken) samplePhotos.value = Object.fromEntries(entries)
-  if (activeTpl.value?.id && sampleRowId.value) {
-    const styles = await Promise.all(activeDesign.value.layers.filter(layer => layer.variable && layer.visible && !layer.editorOnly).map(async layer => {
+  if (token !== photoReadToken) return
+  samplePhotos.value = Object.fromEntries(entries)
+  if (templateId && example.id) {
+    const styles = await Promise.all(layers.map(async layer => {
       try {
-        const value = await window.printpress.getPhotoOverride({ datasetId: activeDatasetId.value, templateId: activeTpl.value.id, rowId: sampleRowId.value, layerId: layer.id })
+        const value = await window.printpress.getPhotoOverride({ datasetId, templateId, rowId: example.id, layerId: layer.id })
         return [layer.id, value.state === 'active' ? { fit: value.fit, focal: value.focal } : null]
       } catch { return [layer.id, null] }
     }))
@@ -720,7 +713,7 @@ function newTemplate() {
   redoStack.value = []
   activeDatasetId.value = ''
   catalog.value = []
-  sampleRow.value = null
+  sample.value = null
 }
 
 let startedDraft = null
@@ -761,7 +754,7 @@ async function openTemplate(id) {
     if (activeTpl.value.datasetId && !datasets.value.some((d) => d.id === activeTpl.value.datasetId)) {
       activeDatasetId.value = ''
       catalog.value = []
-      sampleRow.value = null
+      sample.value = null
       errorMsg.value = '该模板关联的数据集已被删除：请重新选择数据集，并删除画布上的失效字段后保存'
       return
     }
@@ -771,7 +764,7 @@ async function openTemplate(id) {
     } else {
       activeDatasetId.value = ''
       catalog.value = []
-      sampleRow.value = null
+      sample.value = null
     }
   } catch (err) {
     errorMsg.value = extractError(err)
@@ -782,9 +775,7 @@ let catalogReadToken = 0
 async function loadCatalog(dsId) {
   const token = ++catalogReadToken
   catalog.value = []
-  sampleRow.value = null
-  samples = null
-  sampleCount.value = 0
+  sample.value = null
   if (!dsId) return
   try {
     const [fields, ds] = await Promise.all([
@@ -792,9 +783,9 @@ async function loadCatalog(dsId) {
     ])
     if (token !== catalogReadToken || dsId !== activeDatasetId.value) return
     catalog.value = fields
-    samples = ds
-    sampleCount.value = ds.rows.length
-    chooseSample(ds.rows.findIndex((r) => Object.values(r).some((v) => String(v).trim())))
+    // 模板只保留一条排版示例，照片和文字共用同一条记录。逐人预览在打印中心。
+    const index = ds.rows.findIndex(row => Object.values(row).some(value => String(value ?? '').trim()))
+    if (index >= 0) sample.value = { row: ds.rows[index], index, id: ds.recordIds?.[index] }
   } catch (err) {
     if (token === catalogReadToken && dsId === activeDatasetId.value) errorMsg.value = extractError(err)
   }
@@ -1945,11 +1936,6 @@ defineExpose({ newTemplate })
             @click="stepCanvasZoomBy(1)"
           >＋</button>
           <button class="btn-ghost" type="button" title="按当前可用宽度缩放画布" @click="fitCanvasToWidth">适合宽度</button>
-          <div v-if="sampleRow && sampleCount > 1" class="sample-switch">
-            <button class="btn-ghost" :disabled="!sampleRowIndex" aria-label="上一条样张" @click="chooseSample(sampleRowIndex - 1)">‹</button>
-            样张 <input type="number" data-testid="template-sample-row" min="1" :max="sampleCount" :value="sampleRowIndex + 1" @change="chooseSample(Number($event.target.value) - 1); $event.target.value = sampleRowIndex + 1"> / {{ sampleCount }}
-            <button class="btn-ghost" :disabled="sampleRowIndex >= sampleCount - 1" aria-label="下一条样张" @click="chooseSample(sampleRowIndex + 1)">›</button>
-          </div>
         </div>
         <details class="template-guide-panel">
           <summary>参考线（{{ activeTpl.editorGuides?.length || 0 }}）与印刷辅助<span>仅供编辑定位，不会打印</span></summary>
@@ -1967,7 +1953,7 @@ defineExpose({ newTemplate })
           </div>
         </details>
 
-        <p v-if="unsafeFields.length" class="overprint-note" data-testid="template-safety-warning">当前样张有 {{ unsafeFields.length }} 个字段超出安全区 · {{ unsafeFields.slice(0, 6).join('、') }}</p>
+        <p v-if="unsafeFields.length" class="overprint-note" data-testid="template-safety-warning">排版示例有 {{ unsafeFields.length }} 个字段超出安全区 · {{ unsafeFields.slice(0, 6).join('、') }}</p>
         <p v-if="unsafeLayers.length" class="overprint-note" data-testid="template-layer-warning">底图有 {{ unsafeLayers.length }} 个图层超出安全区 · {{ unsafeLayers.slice(0, 6).join('、') }}</p>
         <div class="workbench">
           <div v-if="activeDatasetId || selectedField || bgSelected" class="field-dock">
@@ -2033,7 +2019,7 @@ defineExpose({ newTemplate })
                   </select>
                 </label>
                 <ColumnCondition v-model="selectedField.when" label="显示条件" :columns="catalog" @edit="pushUndo" />
-                <p v-if="selectedField.when" class="prop-meta" data-testid="field-rule-result">{{ matchesCondition(selectedField.when, sampleRow) ? '当前样张满足条件，会输出' : '当前样张不输出，淡显供编辑' }}</p>
+                <p v-if="selectedField.when && sampleRow" class="prop-meta" data-testid="field-rule-result">{{ matchesCondition(selectedField.when, sampleRow) ? '示例满足条件，会输出' : '示例不输出，淡显供编辑' }}</p>
                 <template v-if="selectedField.kind === 'qr'">
                   <label class="prop-row"><span class="prop-label">边长 mm</span><input type="number" class="prop-input" min="8" max="200" step="1" v-model.number="selectedField.qrSize" data-testid="field-qr-size" @focus="pushUndo"></label>
                   <label class="prop-row"><span class="prop-label">内容前缀</span><input class="prop-input" placeholder="可选，如网址" v-model="selectedField.qrPrefix" data-testid="field-qr-prefix" @focus="pushUndo"></label>
@@ -2863,8 +2849,6 @@ defineExpose({ newTemplate })
   cursor: move;
   user-select: none;
 }
-.sample-switch { display:flex; align-items:center; gap:5px; font-size:12px; }
-.sample-switch input { width:64px; color:var(--ink); background:var(--input-bg); border:1px solid var(--line); padding:4px; border-radius:5px; }
 
 .field-box:hover {
   outline: 1px dashed var(--line-strong);
