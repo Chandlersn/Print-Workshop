@@ -88,23 +88,47 @@ function markLegacyBuiltinTemplates(ids) {
 }
 
 function listTemplates() {
-  const dsList = dataset.listDatasets()
+  const sources = dataset.templateSources()
+  const engine = require('./render-engine.cjs')
+  const { paperLayout } = require('./output-plan.cjs')
   return loadAll().map((t) => {
-    const ds = dsList.find((d) => d.id === t.datasetId)
+    const ds = sources.get(t.datasetId)
+    const spec = engine.pageSpec(t.pageSize)
     let photoCount = 0
+    let fixed = Boolean(t.background)
+    let designMissing = false
     if (t.backgroundDesign) {
-      try { photoCount = designs.getDesign(t.backgroundDesign.id, t.backgroundDesign.revision).layers.filter(l => l.variable && l.visible && !l.editorOnly).length }
-      catch { /* Missing artwork is diagnosed when the template is opened. */ }
+      try {
+        const visible = designs.getDesign(t.backgroundDesign.id, t.backgroundDesign.revision).layers
+          .filter(l => l.visible && !l.editorOnly && l.opacity > 0)
+        photoCount = visible.filter(l => l.variable).length
+        fixed = visible.some(l => !l.variable)
+      }
+      catch { designMissing = true }
     }
+    const keys = [...new Set((t.fields || []).map(f => f.column || f.key).filter(Boolean))]
+    const missing = ds ? matchFields(t, ds).missing : []
+    const invalidRule = ds && t.fields?.some(f => f.when && !ds.columns.some(c => c.key === f.when.column))
+    const issue = !ds ? '未关联有效名单'
+      : designMissing ? '底图工程不可用'
+      : missing.length ? '字段缺失或未启用打印 · ' + [...new Set(missing.map(f => f.label))].join('、')
+      : invalidRule ? '显示条件引用的列已删除' : ''
+    const labels = keys.map(key => ds?.columns.find(c => c.key === key)?.alias || key)
+    if (photoCount) labels.push('变量照片')
     return {
       id: t.id,
       name: t.name,
       origin: t.origin === 'builtin' ? 'builtin' : 'user',
       ...(t.origin === 'builtin' && t.format ? { format: t.format, preview: t.background } : {}),
       pageSize: t.pageSize,
+      paper: paperLayout(spec, engine.resolveLayout(t.layout, spec)),
+      fixedOnly: !t.overprint && fixed && !photoCount && !t.fields?.length,
       fieldCount: (t.fields || []).length,
+      bundleFields: labels,
+      bundleIssue: issue,
       photoCount,
       hasBackground: Boolean(t.background || t.backgroundDesign),
+      overprint: t.overprint === true,
       datasetId: t.datasetId || '',
       datasetName: ds ? ds.name : '',
       updatedAt: t.updatedAt,
@@ -177,6 +201,7 @@ function removeBgFile(bgPath) {
 
 function saveTemplate(template) {
   if (!template || typeof template !== 'object') throw new Error('模板数据为空')
+  if (template.overprint !== undefined && typeof template.overprint !== 'boolean') throw new Error('套打设置无效')
   if (!template.name || !String(template.name).trim()) throw new Error('模板名称不能为空')
   // 参考线只用于编辑视图；仍需校验持久化数据，避免损坏的坐标进入模板快照。
   if (template.editorGuides !== undefined) {
@@ -453,6 +478,17 @@ function matchFields(tpl, ds) {
 }
 
 function assertPrintableFields(template, ds) {
+  const { validateCondition, qrBox } = require('./variable-fields.cjs')
+  for (const field of template.fields || []) {
+    validateCondition(field.when, ds.columns)
+    if (field.kind === 'qr') {
+      const engine = require('./render-engine.cjs')
+      const spec = engine.pageSpec(template.pageSize)
+      const layout = engine.resolveLayout(template.layout, spec)
+      if (qrBox(field, layout.enabled ? layout.itemW : spec.w, layout.enabled ? layout.itemH : spec.h).overflow)
+        throw Error(`「${field.label || field.column}」二维码超出成品边界，请缩小或移动到纸张内`)
+    }
+  }
   const m = matchFields(template, ds)
   if (!m.ok) {
     throw new Error(

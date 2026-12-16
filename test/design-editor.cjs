@@ -17,6 +17,66 @@ const layerIds = doc => doc.layers.map(layer => layer.id)
 const geometry = doc => Object.fromEntries(doc.layers.map(({ id, x, y, w, h, rotation }) => [id, { x, y, w, h, rotation }]))
 function grouped() { return edit.createGroup(document(), ['b', 'c'], { id: 'group-bc', name: '标题与边框' }) }
 try {
+  check('分布按旋转外框计算间距，完整组保持内部几何，支持固定间距', () => {
+    const doc = grouped()
+    for (const layer of doc.layers) Object.assign(layer, { rotation: 0, w: 10, h: 20 })
+    doc.layers.find(layer => layer.id === 'd').x = 100
+    doc.layers.find(layer => layer.id === 'a').rotation = 90
+    const ids = ['d', 'a', 'b', 'c']
+    const result = edit.distributeSelection(doc, ids, 'x')
+    const after = geometry(result)
+    assert.equal(after.a.x, 0)
+    assert.equal(after.d.x, 100)
+    assert.equal(after.b.x, 47.5)
+    assert.equal(after.c.x, 57.5)
+    assert.equal(geometry(doc).b.x, 10)
+    const vertical = geometry(edit.distributeSelection(doc, ids, 'y', 5))
+    assert.equal(vertical.b.y, 4)
+    assert.equal(vertical.a.y, 28)
+    assert.equal(vertical.d.y, 48)
+    assert.throws(() => edit.distributeSelection(doc, ['a','b','d'], 'x'), /完整分组/)
+    doc.layers.find(layer => layer.id === 'b').locked = true
+    assert.throws(() => edit.distributeSelection(doc, ids, 'x'), /未锁定/)
+  })
+  check('按原尺寸阵列复制整组，保留透明度、间距及旋转，超界和超限拒绝应用', () => {
+    const doc = grouped()
+    doc.groups[0].opacity = 0.6
+    const ids = ['b', 'c']
+    const options = { columns: 3, rows: 2, gapX: 4, gapY: 5 }
+    const before = JSON.stringify(doc)
+    let index = 0
+    const result = edit.arraySelection(doc, ids, options, kind => kind + index++)
+    assert.equal(result.design.layers.length, 15)
+    assert.equal(result.selectedIds.length, 12)
+    assert.equal(result.design.groups.length, 6)
+    const boxes = result.design.groups.map(group => {
+      assert.equal(group.opacity, 0.6)
+      return edit.union(result.design.layers.filter(layer => group.layerIds.includes(layer.id)))
+    })
+    assert.ok(Math.abs(boxes[1].x - boxes[0].x - boxes[0].w - 4) < 0.001)
+    assert.ok(Math.abs(boxes[3].y - boxes[0].y - boxes[0].h - 5) < 0.001)
+    assert.equal(JSON.stringify(doc), before)
+    assert.throws(() => edit.planArray(doc, ids, { ...options, gapX: 200 }), /超出画布/)
+    assert.throws(() => edit.planArray(doc, ids, { ...options, rows: 100 }), /300/)
+    assert.throws(() => edit.planArray(doc, ids, { ...options, rows: 0 }), /正整数/)
+  })
+  check('按均分网格缩放居中，矩阵按原有图层顺序排布且不复制', () => {
+    const doc = document()
+    const grid = require('../src/lib/designer-aids.cjs').dividedGrid(doc.artboard, 2, 2, 10, 6)
+    let id = 0
+    const copies = edit.arraySelection(doc, ['a'], { grid, fit: true }, () => 'item' + id++)
+    const first = copies.design.layers[0]
+    assert.equal(first.h, 61)
+    assert.equal(first.w, 91.5)
+    assert.equal(first.x, 10.25)
+    assert.equal(first.y, 10)
+    assert.equal(copies.design.layers.at(-1).x, 108.25)
+    const matrix = edit.arraySelection(doc, ['c','b','a'], { grid, arrange: true })
+    assert.deepEqual(layerIds(matrix.design), layerIds(doc))
+    assert.equal(matrix.design.layers[0].x, 41)
+    assert.equal(matrix.design.layers[0].w, 30)
+    assert.throws(() => edit.planArray(doc, layerIds(doc), { grid, arrange: true }), /位置不足/)
+  })
   check('旧工程保持 schema 1，非空分组或参考线升级到 2；移除功能后不降级', () => {
     const legacy = document()
     assert.equal(legacy.schemaVersion, 1)

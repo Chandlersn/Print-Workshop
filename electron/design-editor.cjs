@@ -1,5 +1,5 @@
 /** Pure editing operations. Inputs are untouched; geometry remains in absolute mm. */
-const { normalizeDesign } = require('./design-layout.cjs')
+const { normalizeDesign, LIMITS } = require('./design-layout.cjs')
 
 function groupForLayer(doc, layerId) {
   return (doc.groups || []).find(group => group.layerIds.includes(layerId)) || null
@@ -63,25 +63,40 @@ function duplicateSelection(input, ids, { makeId, dx = 3, dy = 3, expandGroups =
   if (!selectedIds.length) return { design: doc, selectedIds: [] }
   if (typeof makeId !== 'function') throw new Error('复制图层需要新的标识生成函数')
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) throw new Error('复制偏移必须为有效数值')
-  const selected = new Set(selectedIds)
+  const chosen = doc.layers.filter(layer => selectedIds.includes(layer.id))
+  const copy = copyFactory(doc, chosen, makeId)
+  const copies = copy()
+  for (const layer of copies) {
+    layer.x = roundGeometry(layer.x + dx)
+    layer.y = roundGeometry(layer.y + dy)
+  }
+  return { design: normalizeDesign(doc), selectedIds: copies.map(layer => layer.id) }
+}
+
+// 整个阵列共用一次标识检查和一次最终校验。每格独立重建组和变量照片的样图关联。
+function copyFactory(doc, chosen, makeId) {
+  const selected = new Set(chosen.map(layer => layer.id))
+  const groups = doc.groups.filter(group => group.layerIds.every(id => selected.has(id)))
   const allIds = new Set([...doc.layers.map(layer => layer.id), ...doc.groups.map(group => group.id)])
-  const newIds = new Map()
   function fresh(kind) {
     const id = makeId(kind)
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id) || allIds.has(id)) throw new Error('复制时产生了无效或重复的标识')
     allIds.add(id)
     return id
   }
-  const copies = doc.layers.filter(layer => selected.has(layer.id)).map(layer => {
-    const id = fresh('layer')
-    newIds.set(layer.id, id)
-    return { ...layer, id, name: `${layer.name.slice(0, 117)} 副本`, x: Math.round((layer.x + dx) * 1000) / 1000, y: Math.round((layer.y + dy) * 1000) / 1000, locked: false }
-  })
-  for (const copy of copies) if (newIds.has(copy.referenceFor)) copy.referenceFor = newIds.get(copy.referenceFor)
-  const copiedGroups = doc.groups.filter(group => group.layerIds.every(id => selected.has(id))).map(group => ({ id: fresh('group'), name: `${group.name.slice(0, 117)} 副本`, layerIds: group.layerIds.map(id => newIds.get(id)) }))
-  doc.layers.push(...copies)
-  doc.groups.push(...copiedGroups)
-  return { design: normalizeDesign(doc), selectedIds: copies.map(layer => layer.id) }
+  return () => {
+    const newIds = new Map(chosen.map(layer => [layer.id, fresh('layer')]))
+    const copies = chosen.map(layer => {
+      const copy = { ...layer, id: newIds.get(layer.id), name: `${layer.name.slice(0, 117)} 副本`, locked: false }
+      if (newIds.has(copy.referenceFor)) copy.referenceFor = newIds.get(copy.referenceFor)
+      return copy
+    })
+    doc.layers.push(...copies)
+    for (const group of groups) doc.groups.push({
+      ...group, id: fresh('group'), name: `${group.name.slice(0, 117)} 副本`, layerIds: group.layerIds.map(id => newIds.get(id)),
+    })
+    return copies
+  }
 }
 function removeSelection(input, ids, { expandGroups = true } = {}) {
   const doc = normalizeDesign(input)
@@ -190,6 +205,131 @@ function applyLayerStyle(input, ids, style) {
 }
 
 const roundGeometry = value => Math.round(value * 1000) / 1000 || 0
+function bounds(layer) {
+  const angle = layer.rotation * Math.PI / 180
+  const w = Math.abs(Math.cos(angle)) * layer.w + Math.abs(Math.sin(angle)) * layer.h
+  const h = Math.abs(Math.sin(angle)) * layer.w + Math.abs(Math.cos(angle)) * layer.h
+  return { x: layer.x + (layer.w - w) / 2, y: layer.y + (layer.h - h) / 2, w, h }
+}
+function union(layers) {
+  const boxes = layers.map(bounds)
+  const x = Math.min(...boxes.map(b => b.x)), y = Math.min(...boxes.map(b => b.y))
+  return { x, y, w: Math.max(...boxes.map(b => b.x + b.w)) - x, h: Math.max(...boxes.map(b => b.y + b.h)) - y }
+}
+
+function layoutUnits(doc, layers) {
+  const units = new Map()
+  for (const layer of layers) {
+    const id = groupForLayer(doc, layer.id)?.id || layer.id
+    if (!units.has(id)) units.set(id, [])
+    units.get(id).push(layer)
+  }
+  return [...units.values()]
+}
+
+function checkedSelection(doc, ids) {
+  const chosen = doc.layers.filter(layer => ids.includes(layer.id))
+  if (!chosen.length || editableSelection(doc, ids).length !== chosen.length || expandSelection(doc, ids).length !== chosen.length) {
+    throw new Error('请选中未锁定的图层或完整分组')
+  }
+  return chosen
+}
+
+function distributeSelection(input, ids, axis, gap = null) {
+  const doc = normalizeDesign(input)
+  const size = axis === 'x' ? 'w' : 'h'
+  const units = layoutUnits(doc, checkedSelection(doc, ids)).map(layers => ({ layers, box: union(layers) }))
+    .sort((a, b) => a.box[axis] - b.box[axis])
+  if (units.length < (gap === null ? 3 : 2)) throw new Error('均匀分布需要至少三个对象，指定间距需要至少两个对象')
+  let cursor = units[0].box[axis]
+  if (gap === null) {
+    const last = units.at(-1).box
+    const free = last[axis] + last[size] - cursor - units.reduce((sum, unit) => sum + unit.box[size], 0)
+    if (free < -0.001) throw new Error('两端之间空间不足，请拉开距离或指定间距')
+    gap = Math.max(0, free / (units.length - 1))
+  }
+  if (!Number.isFinite(gap) || gap < 0) throw new Error('间距须为非负数')
+  for (const { layers, box } of units) {
+    for (const layer of layers) layer[axis] = roundGeometry(layer[axis] + cursor - box[axis])
+    cursor += box[size] + gap
+  }
+  return normalizeDesign(doc)
+}
+
+function scaleLayer(layer, scale) {
+  layer.w = roundGeometry(layer.w * scale)
+  layer.h = roundGeometry(layer.h * scale)
+  if (layer.type === 'text') {
+    layer.fontSize = roundGeometry(layer.fontSize * scale)
+    layer.letterSpacing = roundGeometry(layer.letterSpacing * scale)
+  }
+  if (layer.strokeWidth !== undefined) layer.strokeWidth = roundGeometry(layer.strokeWidth * scale)
+  if (layer.radius !== undefined) layer.radius = roundGeometry(layer.radius * scale)
+  if (layer.shadow) {
+    layer.shadow = { ...layer.shadow }
+    for (const key of ['dxMm', 'dyMm', 'blurMm']) layer.shadow[key] = roundGeometry(layer.shadow[key] * scale)
+  }
+}
+
+// 阵列的行列数含原件。矩阵排列只重排现有对象，完整组始终占一个位置。
+function planArray(doc, ids, { columns, rows, gapX = 0, gapY = 0, grid = null, fit = false, arrange = false }) {
+  const chosen = checkedSelection(doc, ids)
+  const units = arrange ? layoutUnits(doc, chosen) : [chosen]
+  if (grid) {
+    columns = grid.columns
+    rows = grid.rows
+    gapX = gapY = grid.gap
+  }
+  if (![columns, rows].every(n => Number.isInteger(n) && n >= 1) ||
+      ![gapX, gapY].every(n => Number.isFinite(n) && n >= 0)) throw new Error('请填写正整数行列数和非负间距')
+  const count = arrange ? units.length : columns * rows
+  if (count < 2) throw new Error('至少需要两个位置')
+  if (arrange && count > columns * rows) throw new Error('网格位置不足，请增加行数或列数')
+  const added = arrange ? 0 : (count - 1) * chosen.length
+  if (doc.layers.length + added > LIMITS.layers) throw new Error(`阵列后超过 ${LIMITS.layers} 个图层，请减少行列数`)
+  const origin = union(chosen)
+  const boxes = units.map(union)
+  const width = grid ? grid.spacingX : Math.max(...boxes.map(b => b.w))
+  const height = grid ? grid.spacingY : Math.max(...boxes.map(b => b.h))
+  const left = grid ? grid.margin : origin.x, top = grid ? grid.margin : origin.y
+  const slots = Array.from({ length: count }, (_, i) => {
+    const box = boxes[arrange ? i : 0]
+    const scale = grid && fit ? Math.min(width / box.w, height / box.h) : 1
+    const w = box.w * scale, h = box.h * scale
+    if (w > width + 0.001 || h > height + 0.001) throw new Error('单格放不下原件，请选择等比适应或减少行列数')
+    const x = left + (i % columns) * (width + gapX) + (width - w) / 2
+    const y = top + Math.floor(i / columns) * (height + gapY) + (height - h) / 2
+    if (x < -0.001 || y < -0.001 || x + w > doc.artboard.w + 0.001 || y + h > doc.artboard.h + 0.001) {
+      throw new Error('排列会超出画布，请减少间距、行列数或改用均分画布')
+    }
+    return { x, y, w, h, scale }
+  })
+  return { slots, added, width, height, columns, rows }
+}
+
+function arraySelection(input, ids, options, makeId) {
+  const doc = normalizeDesign(input)
+  const plan = planArray(doc, ids, options)
+  const chosen = checkedSelection(doc, ids)
+  const units = options.arrange ? layoutUnits(doc, chosen) : [chosen]
+  const copy = copyFactory(doc, chosen, makeId)
+  const selectedIds = []
+  // 先复制所有原始几何，再移动第一格，防止后面各格重复缩放。
+  if (!options.arrange) while (units.length < plan.slots.length) units.push(copy())
+  units.forEach((layers, i) => {
+    const box = union(layers)
+    const { x, y, scale } = plan.slots[i]
+    for (const layer of layers) {
+      const cx = x + (layer.x + layer.w / 2 - box.x) * scale
+      const cy = y + (layer.y + layer.h / 2 - box.y) * scale
+      if (scale !== 1) scaleLayer(layer, scale)
+      layer.x = roundGeometry(cx - layer.w / 2)
+      layer.y = roundGeometry(cy - layer.h / 2)
+      selectedIds.push(layer.id)
+    }
+  })
+  return { design: normalizeDesign(doc), selectedIds }
+}
 /** Apply one uniform scale and/or rotation about the visible group's shared box. */
 function transformGroup(input, groupId, { scale = 1, rotation = 0 } = {}) {
   const doc = normalizeDesign(input)
@@ -214,20 +354,13 @@ function transformGroup(input, groupId, { scale = 1, rotation = 0 } = {}) {
     const dy = (layer.y + layer.h / 2 - pivotY) * scale
     const centerX = pivotX + dx * cos - dy * sin
     const centerY = pivotY + dx * sin + dy * cos
-    layer.w = roundGeometry(layer.w * scale)
-    layer.h = roundGeometry(layer.h * scale)
+    scaleLayer(layer, scale)
     layer.x = roundGeometry(centerX - layer.w / 2)
     layer.y = roundGeometry(centerY - layer.h / 2)
     layer.rotation = roundGeometry(layer.rotation + rotation)
-    if (layer.type === 'text') {
-      layer.fontSize = roundGeometry(layer.fontSize * scale)
-      layer.letterSpacing = roundGeometry(layer.letterSpacing * scale)
-    }
-    if (layer.strokeWidth !== undefined) layer.strokeWidth = roundGeometry(layer.strokeWidth * scale)
-    if (layer.radius !== undefined) layer.radius = roundGeometry(layer.radius * scale)
-    if (layer.shadow) for (const key of ['dxMm', 'dyMm', 'blurMm']) layer.shadow[key] = roundGeometry(layer.shadow[key] * scale)
   }
   return normalizeDesign(doc)
 }
 
-module.exports = { groupForLayer, selectionIds, expandSelection, editableSelection, selectLayer, createGroup, ungroupSelection, duplicateSelection, removeSelection, reorderSelection, moveSelection, copyLayerStyle, applyLayerStyle, transformGroup }
+module.exports = { groupForLayer, selectionIds, expandSelection, editableSelection, selectLayer, createGroup, ungroupSelection, duplicateSelection, removeSelection, reorderSelection, moveSelection, copyLayerStyle, applyLayerStyle, transformGroup,
+  bounds, union, layoutUnits, distributeSelection, planArray, arraySelection }

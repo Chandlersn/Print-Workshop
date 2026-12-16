@@ -101,6 +101,85 @@ async function run() {
   const subset = await api.call('print:send', { ...params, rows: ['1'] }, ctx)
   check(subset.scope.selected === 1 && subset.scope.partial, '数字字符串数组仍按指定人员出片')
 
+  const templates = require('../electron/templates.cjs')
+  const over = templates.saveTemplate({ ...gridTpl, id: undefined, name: '多联套打', background: 'print-bg/preprint.png',
+    overprint: true, layout: { ...gridTpl.layout, showCutMarks: true } })
+  const selected = { datasetId: ds.id, templateId: over.id, rows: [8, 9], showPaper: true }
+  const reference = api.call('print:generate', { ...selected, previewOnly: true }, ctx)
+  check(reference.showPaper && reference.html.includes('preprint.png') && reference.html.includes('class="cell cut"'), '套打对照预览可显示预印纸和多联裁线')
+  const printOffset = { x: -2, y: 1.5 }
+  const ink = api.call('print:generate', { ...selected, printOffset }, ctx)
+  const image = domain.buildBatchHtml(ds.id, over.id, [8], { forImages: true, showPaper: true }).renderImageRow(0)
+  for (const html of [ink.html, ink.snapshotHtml, image.html]) {
+    assert.match(html, /人员8/)
+    assert.doesNotMatch(html, /preprint.png|class="cell cut"|sheet-content/)
+  }
+  check(ink.overprint && !ink.showPaper, '正式出片、历史和图片不带对照底图、裁线或预览偏移')
+  const submitted = []
+  const deviceCtx = { allowWrite: true, printer: { sendToPrinter: async html => { submitted.push(html); return { ok: true } } } }
+  const trial = { ...selected, trial: true, printOffset }
+  const printCount = require('../electron/dataset.cjs').getDataset(ds.id).printCount
+  await assert.rejects(api.call('print:send', { ...trial, rows: null }, deviceCtx), /试打/)
+  await assert.rejects(api.call('print:send', { ...trial, rows: Array.from({ length: 9 }, (_, i) => i) }, deviceCtx), /试打/)
+  await assert.rejects(api.call('print:send', { ...trial, printOffset: { x: 21, y: 0 } }, deviceCtx), /偏移/)
+  const trialResult = await api.call('print:send', trial, deviceCtx)
+  check(trialResult.ok && submitted.length === 1 && pageCount(submitted[0]) === 1 &&
+    (submitted[0].match(/class="sheet-content"/g) || []).length === 1 && submitted[0].includes('left: -2mm; top: 1.5mm') &&
+    submitted[0].includes('人员8') && submitted[0].includes('人员9') && !submitted[0].includes('preprint.png'),
+    '试打只提交当前一张纸，多联整体偏移一次，阻止错误范围和非法偏移')
+  const trialJob = domain.listJobs()[0]
+  assert.deepEqual(trialJob.printOffset, printOffset)
+  assert.deepEqual(trialJob.selection, selected.rows)
+  check(trialJob.trial && require('../electron/dataset.cjs').getDataset(ds.id).printCount === printCount,
+    '试打历史明确标记且不改变名单的打印次数')
+  const blank = templates.saveTemplate({ ...over, id: undefined, name: '只有预印纸图案', fields: [] })
+  await assert.rejects(api.call('print:send', { ...trial, templateId: blank.id }, deviceCtx), /套打没有可输出的内容/)
+  check(submitted.length === 1, '没有名单字段和变量照片时阻止空白套打')
+
+  const { matchesCondition, qrSvg } = require('../electron/variable-fields.cjs')
+  const onlyOne = { column: 'name', op: 'eq', value: '人员1' }
+  const others = { ...onlyOne, op: 'ne' }
+  check(matchesCondition(onlyOne, { name: ' 人员1 ' }) && !matchesCondition(others, { name: '人员1' }) &&
+    matchesCondition({ ...onlyOne, op: 'contains', value: '员' }, ds.rows[0]) &&
+    matchesCondition({ ...onlyOne, op: 'empty' }, { name: ' ' }) && matchesCondition({ ...onlyOne, op: 'filled' }, { name: 0 }),
+    '条件在同一行比较，首尾空白会清理，数字零算有值')
+  const conditional = { ...template, id: undefined, fields: [{ ...template.fields[0], when: onlyOne }] }
+  const ruleTpl = templates.saveTemplate(conditional)
+  const ruleHtml = domain.buildBatchHtml(ds.id, ruleTpl.id, [0, 1])
+  check(ruleHtml.html.includes('人员1') && !ruleHtml.html.includes('人员0') && pageCount(ruleHtml.html) === 2,
+    '字段条件仅隐藏内容，保留名单页序')
+  assert.throws(() => templates.saveTemplate({ ...conditional, fields: [{ ...conditional.fields[0], when: { ...onlyOne, column: 'missing' } }] }), /条件/)
+  assert.throws(() => templates.saveTemplate({ ...conditional, fields: [{ ...conditional.fields[0], kind: 'qr', x: 99 }] }), /超出成品/)
+  assert.throws(() => qrSvg({}, '文'.repeat(800)), /字节/)
+  check(!qrSvg({ qrPrefix: 'prefix' }, '  ') && !qrSvg({}, '<script>').includes('<script>'), '二维码空值留白，SVG 不写入名单原文')
+
+  async function part(tpl, rows, when) {
+    return { templateId: tpl.id, recordIds: rows.map(i => ds.recordIds[i]), when,
+      preflightFingerprint: (await domain.photoPreflight(ds.id, tpl.id, rows)).fingerprint }
+  }
+  const bundlePath = path.join(tmp, 'joint.pdf')
+  const templateParts = [await part(gridTpl, [0, 2], others), await part(template, [1], onlyOne)]
+  const bundle = { ...params, savePath: bundlePath, rows: [0, 1, 2], templateParts }
+  const bundleResult = await api.call('print:exportPdf', bundle, { ...ctx, printer: printer() })
+  const [last, first] = domain.listJobs()
+  check(bundleResult.pages === 2 && bundleResult.covered === 3 && first.templateId === gridTpl.id && last.templateId === template.id &&
+    first.selection.join() === '0,2' && last.selection.join() === '1' && first.bundle.id === last.bundle.id &&
+    require('../electron/dataset.cjs').getDataset(ds.id).printCount === printCount,
+    '同一名单按条件联合，顺序与多联纸张正确，部分输出不改全量状态')
+  const previousPdf = fs.readFileSync(bundlePath)
+  await assert.rejects(api.call('print:exportPdf', { ...bundle, templateParts: [templateParts[0], templateParts[0]] }, ctx), /联合输出/)
+  await assert.rejects(api.call('print:exportPdf', { ...bundle, rows: [0, 1] }, ctx), /范围已变化/)
+  await assert.rejects(api.call('print:exportPdf', { ...bundle, templateParts: [templateParts[0], { ...templateParts[1], preflightFingerprint: 'stale' }] }, ctx), /预检/)
+  await assert.rejects(api.call('print:exportPdf', bundle, { ...ctx, printer: printer({ failOn: 2 }) }), /injected/)
+  await assert.rejects(api.call('print:exportPdf', bundle, { ...ctx, printer: printer(), emit: (_, e) => {
+    if (e.phase === 'batch-done') api.call('print:cancel', { jobKey: params.jobKey }, ctx)
+  } }), e => e.canceled)
+  check(fs.readFileSync(bundlePath).equals(previousPdf) && !fs.readdirSync(tmp).some(f => f.startsWith('.printpress-tmp-')),
+    '联合导出拒绝重复模板和过期预检，失败及取消时不覆盖旧文件')
+  const remainingRows = ds.rows.map((_, i) => i).filter(i => i !== 1)
+  await api.call('print:exportPdf', { ...bundle, rows: null, templateParts: [await part(gridTpl, remainingRows, others), templateParts[1]] }, { ...ctx, printer: printer() })
+  check(require('../electron/dataset.cjs').getDataset(ds.id).printCount === printCount + 1, '多份条件模板合计覆盖全员时，名单只记一次完整输出')
+
   let lateCancellation
   const beforePrint = require('../electron/dataset.cjs').getDataset(ds.id).printCount
   const complete = await api.call('print:send', params, { ...ctx, emit: (_, event) => {
@@ -133,6 +212,52 @@ async function run() {
   }
   assert.throws(() => api.call('print:generate', disabled, ctx), /未激活打印/)
   check(sends.sends.length === 4 && fs.readdirSync(imageDir).length === 0, '停用的模板字段拦截打印、PDF、图片与 HTML 输出')
+  await productionChecks(ctx)
   console.log(`分批出片：${checks} 项通过`)
+}
+async function productionChecks(ctx) {
+  const data = require('../electron/dataset.cjs'), templates = require('../electron/templates.cjs')
+  const { id } = data.createDemoDataset([['编号','组'], ...Array.from({length:12}, (_,i) =>
+    ['员工' + i, ['A/B','A:B','  ','未填写'][i] ?? 'A/B'])], '工作证名单', new Set(['编号']))
+  const card = { datasetId:id, pageSize:'a4-portrait', layout:{mode:'grid',itemW:90,itemH:60},
+    fields:[{ column:'编号', x:30, y:20, fontSize:12 }] }
+  const front = templates.saveTemplate({ ...card, name:'工作证正面' })
+  const back = templates.saveTemplate({ ...card, name:'工作证背面' })
+  const base = { datasetId:id, templateId:front.id, batchRows:3, jobKey:'cards' }
+  const pair = { ...base, duplex:{ backTemplateId:back.id, edge:'longEdge' } }
+  const toPdf = (p, options) => api.call('print:exportPdf', p, { ...ctx, printer:printer(), ...options })
+  const pdf = await toPdf({ ...pair, savePath:path.join(tmp,'cards.pdf') })
+  const job = domain.listJobs()[0], html = fs.readFileSync(domain.resolveSnapshot(job.id),'utf8')
+  check(pdf.pages===4 && pdf.batches===2 && job.recordCount===12 && job.duplex.backTemplateId===back.id,
+    '双面多联按整张纸切批，正反面不拆开且只计一次人数')
+  const pages = html.split('<div class="page">').slice(1)
+  check(pages.length===4 && pages[0].includes('left:15mm;top:28.5mm;') &&
+    pages[1].includes('left:105mm;top:28.5mm;') && pages[3].includes('员工8') &&
+    (pages[3].match(/class="cell/g)||[]).length===4, '长边翻页对调列且末纸保留空位')
+  const sent = []
+  await api.call('print:send', { ...base, rows:[0,1,2,3,4,5,6,7,8], printOffset:{x:-2,y:1},
+    duplex:{backTemplateId:back.id,edge:'shortEdge'} }, { ...ctx, printer:{
+      sendToPrinter: async (html, options) => { sent.push({html,options}); return {ok:true} },
+    } })
+  check(sent.length===2 && sent.every(s=>s.options.duplexMode==='shortEdge' && pageCount(s.html)===2) &&
+    sent[1].html.includes('left:15mm;top:208.5mm;') && sent[1].html.includes('left: -2mm; top: 1mm;'),
+    '短边翻页对调行，尾纸单人位置正确，两批均传递翻页和校准参数')
+  const wrong = templates.saveTemplate({ ...card, name:'错尺寸', layout:{mode:'grid',itemW:95,itemH:60} })
+  await assert.rejects(toPdf({ ...base, duplex:{backTemplateId:wrong.id,edge:'longEdge'} }), /单格尺寸/)
+  await assert.rejects(toPdf({ ...base, duplex:{...pair.duplex,preflightFingerprint:'stale'} }), /已变化/)
+  await assert.rejects(toPdf({ ...pair, groupBy:'组' }), /双面/)
+  const folder = path.join(tmp,'groups')
+  fs.mkdirSync(folder)
+  const split = { ...base, groupBy:'组', outputDir:folder }
+  const result = await toPdf(split)
+  check(result.groupCount===4 && result.pages===5 && fs.readdirSync(result.path).sort().join()===
+    '001-A_B.pdf,002-A_B.pdf,003-未填写.pdf,004-未填写.pdf', '非法字符清理、空值和同名组均不互相覆盖')
+  check(countPdfPagesFromFile(path.join(result.path,'001-A_B.pdf'))===2 && domain.listJobs()[0].groupBy==='组' &&
+    pageCount(fs.readFileSync(domain.resolveSnapshot(result.jobId),'utf8'))===5, '分组多联重起一页且历史快照保留该分页')
+  await assert.rejects(toPdf(split,{printer:printer({failOn:2})}),/injected/)
+  await assert.rejects(toPdf(split,{emit:(_,e)=>{ if (e.phase==='group' && e.index===2) api.call('print:cancel',base,ctx) }}),e=>e.canceled)
+  await assert.rejects(toPdf({ ...split,groupBy:'不存在' }), /分组列/)
+  check(fs.readdirSync(folder).length===1 && data.getDataset(id).printCount===2,
+    '分组失败和取消均清理临时成品，保留上次输出且不计数')
 }
 run().catch(err => { console.error(err); process.exitCode = 1 }).finally(() => rmDeep(tmp))

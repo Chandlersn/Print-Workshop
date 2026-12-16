@@ -14,6 +14,11 @@ import CustomSelect from '../components/CustomSelect.vue'
 import { isNonFunctionalArea } from '../lib/interaction-area.js'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import DesignSurface from '../components/DesignSurface.vue'
+import PrintGuideSettings from '../components/PrintGuideSettings.vue'
+import PrintGuideOverlay from '../components/PrintGuideOverlay.vue'
+import ColumnCondition from '../components/ColumnCondition.vue'
+import { matchesCondition } from '../../electron/variable-fields.cjs'
+import { printInsets, exceedsSafeArea, unsafeLayerNames } from '../lib/print-guides.js'
 import TemplateFieldText from '../components/TemplateFieldText.vue'
 import { designerNav, openDesigner } from '../lib/designer-nav.js'
 import { photoProcessingRevision } from '../lib/photo-processing.js'
@@ -33,6 +38,11 @@ import {
 import { rulerTicks, guidePositionFromOffset } from '../lib/designer-aids.cjs'
 import { toUserMessage } from '../../electron/user-error.cjs'
 
+const props = defineProps({ outputDraft: Object })
+const emit = defineEmits(['finish-output'])
+const duplexDraft = computed(() => props.outputDraft?.kind === 'duplex')
+const savingOutput = ref(false)
+const simpleBack = ref(false)
 const CANVAS_W = 760 // 画布基准宽度 px，缩放只改变编辑视图
 const canvasZoom = ref(1)
 const canvasViewportEl = ref(null)
@@ -48,7 +58,10 @@ function stepCanvasZoomBy(direction) {
 }
 
 function fitCanvasToWidth() {
-  canvasZoom.value = fitCanvasZoom((canvasViewportEl.value?.clientWidth || 0) - (showRulers.value ? 20 : 0), CANVAS_W)
+  const extra = bleedPx.value ? 2 * (showRulers.value ? 22 : 3) : (showRulers.value ? 20 : 0)
+  const width = (canvasViewportEl.value?.clientWidth || 0) - extra
+  const widthWithBleed = CANVAS_W * (1 + 2 * (printArea.value?.bleed || 0) / activeTpl.value.pageSize.w)
+  canvasZoom.value = fitCanvasZoom(width, widthWithBleed)
 }
 
 // ---- 多联版式 ----
@@ -189,7 +202,7 @@ const visibleTemplates = computed(() => templates.value.filter((template) =>
 const fonts = ref({ builtin: [], system: [], uploaded: [] })
 const datasets = ref([])
 const activeTpl = ref(null)
-registerAssetDraft('template', () => {
+registerAssetDraft(props.outputDraft ? 'output-template' : 'template', () => {
   const background = activeTpl.value?.background
   return typeof background === 'string' && background.startsWith('asset_') ? [background] : []
 })
@@ -202,6 +215,14 @@ const catalog = ref([])
 const sampleRow = ref(null)
 const sampleRowIndex = ref(0)
 const sampleRowId = ref('')
+let samples = null
+const sampleCount = ref(0)
+function chooseSample(i) {
+  if (!samples?.rows.length) return
+  sampleRowIndex.value = Math.min(samples.rows.length - 1, Math.max(0, Math.trunc(i) || 0))
+  sampleRowId.value = samples.recordIds?.[sampleRowIndex.value] || ''
+  sampleRow.value = samples.rows[sampleRowIndex.value]
+}
 const samplePhotos = ref({})
 const samplePhotoStyles = ref({})
 let photoReadToken = 0
@@ -296,6 +317,7 @@ const applyDesignButton = computed(() => {
     return { text: '应用工程', match: false, disabled: true, title: `${issue.text}，请先调整纸张或成品尺寸` }
   }
   if (issue) {
+    if (duplexDraft.value) return { text: '尺寸与正面不符', match: false, disabled: true, title: issue.text }
     return {
       text: '匹配工程尺寸并应用',
       match: true,
@@ -415,6 +437,31 @@ const newGuideAxis = ref('x')
 const newGuidePosition = ref(50)
 const rulerDrag = ref(null)
 const pagePxPerMm = computed(() => canvasDisplayW.value / Number(activeTpl.value?.pageSize?.w || 1))
+const printArea = computed(() => activeTpl.value && printInsets(outputItemSpec.value))
+const bleedPx = computed(() => (printArea.value?.bleed || 0) * pagePxPerMm.value)
+const guideFrames = computed(() => {
+  if (isGrid.value && gridInfo.value?.ok) return gridCells.value.map(c => ({
+    left: c.left + '%', top: c.top + '%', width: c.w + '%', height: c.h + '%',
+  }))
+  if (isFold.value) return [{ bottom: '50%', transform: 'rotate(180deg)' }, { top: '50%' }]
+  return [{}]
+})
+const unsafeFields = ref([])
+const unsafeLayers = computed(() => designSizeWarning.value ? [] : unsafeLayerNames(activeDesign.value, printArea.value, activeTpl.value?.overprint))
+// 读样张中排版后的实际文字框，兼容自动缩字、竖排及右对齐。多联只检查一格。
+watch([printArea, canvasEl, pagePxPerMm, () => activeTpl.value?.fields, sampleRow, outputItemSpec], () => {
+  const frame = printArea.value && refFrameEl()
+  if (!frame) { unsafeFields.value = []; return }
+  const rect = frame.getBoundingClientRect()
+  const scale = pagePxPerMm.value
+  const fields = activeTpl.value.fields
+  unsafeFields.value = [...frame.querySelectorAll('.field-box')].flatMap((el, i) => {
+    if (!fields[i] || !matchesCondition(fields[i].when, sampleRow.value)) return []
+    const r = el.getBoundingClientRect()
+    const box = { x: (r.left - rect.left) / scale, y: (r.top - rect.top) / scale, w: r.width / scale, h: r.height / scale }
+    return exceedsSafeArea(box, outputItemSpec.value, printArea.value) ? [fields[i].column || fields[i].key] : []
+  })
+}, { deep: true, flush: 'post' })
 const rulerTicksX = computed(() => showRulers.value ? rulerTicks(activeTpl.value?.pageSize?.w, pagePxPerMm.value) : [])
 const rulerTicksY = computed(() => showRulers.value ? rulerTicks(activeTpl.value?.pageSize?.h, pagePxPerMm.value) : [])
 const visibleEditorGuides = computed(() => showGuides.value ? (activeTpl.value?.editorGuides || []).filter(guide =>
@@ -676,6 +723,27 @@ function newTemplate() {
   sampleRow.value = null
 }
 
+let startedDraft = null
+function startOutputDraft() {
+  const request = props.outputDraft
+  if (!request || startedDraft === request) return
+  startedDraft = request
+  simpleBack.value = request.mode === 'image'
+  newTemplate()
+  selectedDesignId.value = ''
+  activeTpl.value = { ...activeTpl.value, ...structuredClone(request.seed) }
+  ensureLayout()
+  activeDatasetId.value = request.datasetId
+  activeCellIdx.value = 0
+  canvasZoom.value = 1
+}
+function finishDraft(id = '') {
+  activeTpl.value = null
+  activeDatasetId.value = ''
+  startedDraft = null
+  emit('finish-output', id)
+}
+
 async function openTemplate(id) {
   try {
     cancelRulerDrag()
@@ -715,6 +783,8 @@ async function loadCatalog(dsId) {
   const token = ++catalogReadToken
   catalog.value = []
   sampleRow.value = null
+  samples = null
+  sampleCount.value = 0
   if (!dsId) return
   try {
     const [fields, ds] = await Promise.all([
@@ -722,9 +792,9 @@ async function loadCatalog(dsId) {
     ])
     if (token !== catalogReadToken || dsId !== activeDatasetId.value) return
     catalog.value = fields
-    sampleRowIndex.value = Math.max(0, ds.rows.findIndex((r) => Object.values(r).some((v) => String(v).trim())))
-    sampleRowId.value = ds.recordIds?.[sampleRowIndex.value] || ''
-    sampleRow.value = ds.rows[sampleRowIndex.value] || null
+    samples = ds
+    sampleCount.value = ds.rows.length
+    chooseSample(ds.rows.findIndex((r) => Object.values(r).some((v) => String(v).trim())))
   } catch (err) {
     if (token === catalogReadToken && dsId === activeDatasetId.value) errorMsg.value = extractError(err)
   }
@@ -788,6 +858,10 @@ async function applyBackgroundResult(result) {
   bgSelected.value = false
   // 换底图 = 先把旧图按「不再被引用就删」的规则处理掉
   if (prev && prev !== result.background) await discardBackgroundFile(prev)
+  if (duplexDraft.value) {
+    flash('已应用底图，纸张和成品尺寸与正面保持一致')
+    return
+  }
   if (result.suggest.matched) {
     t.pageSize = { id: result.suggest.page.id, w: result.suggest.page.w, h: result.suggest.page.h }
     flash(`底图已上传，纸张匹配为${result.suggest.page.name}`)
@@ -1031,12 +1105,14 @@ function removeField() {
  */
 import { fitField, usesFit } from '../../electron/field-fit.cjs'
 function sampleFit(f) {
+  if (f.kind === 'qr') return null
   const { w, h } = outputItemSpec.value
   return usesFit(f) ? fitField(f, fieldText(f), w, h) : null
 }
 function fieldStyle(f) {
   const fit = sampleFit(f)
   const shift = anchorRatio(f)
+  const side = f.kind === 'qr' ? Math.min(200, Math.max(8, Number(f.qrSize) || 20)) * pagePxPerMm.value + 'px' : null
   const family = fonts.value.uploaded.find((font) => font.family === f.fontFamily)?.cssFamily || f.fontFamily
   return {
     left: `${f.x}%`,
@@ -1050,8 +1126,9 @@ function fieldStyle(f) {
     fontFamily: family ? JSON.stringify(family) : 'inherit',
     fontWeight: f.bold ? 700 : 400,
     textAlign: f.align === 'center' || f.align === 'right' ? f.align : 'left',
-    width: Number(f.boxWidth) > 0 ? `${f.boxWidth}%` : undefined,
-    height: Number(f.boxHeight) > 0 ? `${f.boxHeight}%` : undefined,
+    width: side || (Number(f.boxWidth) > 0 ? `${f.boxWidth}%` : undefined),
+    height: side || (Number(f.boxHeight) > 0 ? `${f.boxHeight}%` : undefined),
+    opacity: matchesCondition(f.when, sampleRow.value) ? undefined : .2,
   }
 }
 
@@ -1100,12 +1177,13 @@ function stopFieldResize() {
 }
 
 function fieldText(f) {
-  const v = sampleRow.value ? String(sampleRow.value[f.column || f.key] || '').trim() : ''
+  const v = String(sampleRow.value?.[f.column || f.key] ?? '').trim()
+  if (f.kind === 'qr') return v
   return v || f.label
 }
 
 function fieldEmpty(f) {
-  return !sampleRow.value || !String(sampleRow.value[f.column || f.key] || '').trim()
+  return !sampleRow.value || !String(sampleRow.value[f.column || f.key] ?? '').trim()
 }
 
 // 失效字段：模板字段的列在当前数据集中不存在（如旧模板残留字段）——画布标红，定位打印中心「字段不匹配」警告的来源
@@ -1342,7 +1420,7 @@ function onKeydown(e) {
 }
 
 async function saveTemplate() {
-  if (!activeTpl.value) return
+  if (!activeTpl.value || savingOutput.value) return
   errorMsg.value = ''
   if (designSizeWarning.value) {
     errorMsg.value = `${designSizeWarning.value}，请调整尺寸后保存`
@@ -1351,6 +1429,16 @@ async function saveTemplate() {
   if (!activeDatasetId.value) {
     errorMsg.value = '模板必须关联数据集：请先在工具栏选择数据集，再保存'
     return
+  }
+  if (props.outputDraft) {
+    const t = activeTpl.value
+    const visibleLayers = activeDesign.value?.layers?.filter(l => l.visible && !l.editorOnly && l.opacity > 0) || []
+    const variable = t.fields.length || visibleLayers.some(l => l.variable)
+    if (!variable && (t.overprint || !(t.background || visibleLayers.length))) {
+      errorMsg.value = t.overprint ? '套打只输出名单字段和变量照片，请先添加内容。' : '请添加名单字段或底图，避免输出空白页。'
+      return
+    }
+    savingOutput.value = true
   }
   try {
     const payload = JSON.parse(JSON.stringify(activeTpl.value))
@@ -1362,6 +1450,10 @@ async function saveTemplate() {
       payload.origin = 'user'
     }
     const saved = await window.printpress.saveTemplate(payload)
+    if (props.outputDraft) {
+      finishDraft(saved.id)
+      return
+    }
     activeTpl.value = saved
     templateKey.value = saved.id
     if (savingBuiltinCopy) templateTab.value = 'user'
@@ -1369,7 +1461,7 @@ async function saveTemplate() {
     flash(savingBuiltinCopy ? '已另存为常用模板，内置模板保持不变' : '模板已保存')
   } catch (err) {
     errorMsg.value = extractError(err)
-  }
+  } finally { savingOutput.value = false }
 }
 
 // ---- 危险操作确认（应用内统一弹窗，替代原生 confirm） ----
@@ -1468,6 +1560,7 @@ function unbindTemplateEvents() {
 }
 onActivated(() => {
   viewActive = true
+  startOutputDraft()
   bindTemplateEvents()
   if (viewMounted) {
     refreshLists().then(() => {
@@ -1524,9 +1617,14 @@ defineExpose({ newTemplate })
       {{ errorMsg }}<button class="notice-close" @click="errorMsg = ''">关闭</button>
     </div>
     <div v-else-if="msg" class="notice success" role="status">{{ msg }}</div>
+    <div v-if="outputDraft" class="draft-banner" data-testid="output-draft">
+      <b>{{ duplexDraft ? '双面打印 · 制作背面' : '联合 PDF · 制作新模板' }}</b>
+      <span>已关联「{{ outputDraft.datasetName }}」。保存后自动返回{{ duplexDraft ? '正反面预览' : '联合 PDF 并加入列表' }}。</span>
+      <button :disabled="savingOutput" data-testid="draft-cancel" @click="finishDraft()">不保存，返回</button>
+    </div>
 
     <div class="layout">
-      <aside class="side">
+      <aside v-if="!outputDraft" class="side">
         <div class="tpl-tabs" role="tablist" aria-label="模板分类">
           <button
             type="button"
@@ -1593,7 +1691,27 @@ defineExpose({ newTemplate })
         <p class="hint-sub">上传底图 → 选数据集 → 摆放字段 → 保存</p>
       </div>
 
-      <div v-else class="editor">
+      <div v-else-if="simpleBack" class="fixed-back">
+        <div class="fixed-preview">
+          <img :src="bgUrl" alt="固定背面印刷效果" :style="{
+            width: 'min(40vw, 460px, ' + (52 * outputItemSpec.w / outputItemSpec.h) + 'vh)',
+            aspectRatio: outputItemSpec.w + '/' + outputItemSpec.h,
+          }">
+        </div>
+        <div>
+          <h2>确认固定背面</h2>
+          <p>每个人的背面都用这张图片。{{ isGrid ? '每格' : '纸张' }}尺寸沿用正面，宽 {{ outputItemSpec.w }} mm，高 {{ outputItemSpec.h }} mm。</p>
+          <p v-if="bgRatioWarn" class="warn-line warn-strong">{{ bgRatioWarn }}</p>
+          <p v-if="bgDpi">{{ bgDpi.text }} · {{ bgDpi.advice }}</p>
+          <label>模板名称<input v-model="activeTpl.name" class="name-input" placeholder="背面模板名称"></label>
+          <div class="tb-row">
+            <button :disabled="savingOutput" @click="uploadBackground">更换图片</button>
+            <button :disabled="savingOutput" @click="simpleBack=false">添加字段</button>
+            <button class="btn-primary" :disabled="savingOutput || !bgUrl" data-testid="save-template" @click="saveTemplate">保存并用作背面</button>
+          </div>
+        </div>
+      </div>
+      <div v-else class="editor" :class="{ 'draft-editor': outputDraft }">
         <!--
           工具栏分两行（.tb-row）。此前是一条 flex-wrap 长龙：多联态下 17 个控件随机折行，
           把「保存 / 删除」甩到第二行左边、「撤销 / 重做」留在第一行末尾——同一个操作组被劈成两半。
@@ -1604,6 +1722,8 @@ defineExpose({ newTemplate })
         <div class="toolbar">
           <div class="tb-row">
           <input v-model="activeTpl.name" class="name-input" placeholder="模板名称" />
+          <span v-if="duplexDraft" class="tb-label">沿用正面纸张 {{ activeTpl.pageSize.w }} × {{ activeTpl.pageSize.h }} mm{{ isGrid ? ' · 每格 ' + itemSpec.w + ' × ' + itemSpec.h + ' mm' : '' }}</span>
+          <template v-else>
           <span class="tb-label">纸张</span>
           <CustomSelect
             :model-value="activeTpl.pageSize.id"
@@ -1677,11 +1797,13 @@ defineExpose({ newTemplate })
               裁切线
             </label>
           </template>
+          </template>
           <!--
             数据集下拉放在第 1 行末尾：它和纸张/版式一样是「选什么」，而保存/删除是「做什么」。
             此前它独占第二行行首，把「保存 / 删除」孤零零甩到右边，两头都不成组。
           -->
           <CustomSelect
+            v-if="!outputDraft"
             v-model="activeDatasetId"
             :options="datasetOptions"
             placeholder="选择数据集"
@@ -1691,8 +1813,9 @@ defineExpose({ newTemplate })
           <div class="tb-row tb-row-actions">
           <!-- 撤销/重做只走快捷键（Ctrl+Z / Ctrl+Shift+Z 或 Ctrl+Y），工具栏不放按钮：
                这一排已经十几个控件，而这两个操作的发现路径本来就是键盘。 -->
-          <button class="btn-primary" @click="saveTemplate">{{ activeIsBuiltin ? '另存为常用' : '保存' }}</button>
+          <button class="btn-primary" :disabled="savingOutput" data-testid="save-template" @click="saveTemplate">{{ outputDraft ? (duplexDraft ? '保存并用作背面' : '保存并加入联合 PDF') : activeIsBuiltin ? '另存为常用' : '保存' }}</button>
           <button
+            v-if="!outputDraft"
             class="btn-danger"
             :disabled="activeIsBuiltin"
             :title="activeIsBuiltin ? '内置模板不可删除；另存为常用模板后可删除副本' : '删除这个常用模板'"
@@ -1716,7 +1839,13 @@ defineExpose({ newTemplate })
           >{{ activeTpl.backgroundDesign ? '编辑底图工程' : bgUrl ? '将底图转为图层编辑' : '制作新底图' }}</button>
           <button v-if="hasBackground" class="btn-ghost" @click="uploadBackground">更换为图片</button>
           <button v-if="activeTpl.backgroundDesign" class="btn-ghost" @click="removeBackground">移除工程底图</button>
+          <label class="template-ruler-toggle" title="预印纸已包含固定内容，只输出名单字段和变量照片">
+            <input v-model="activeTpl.overprint" type="checkbox" data-testid="tpl-overprint"> 预印纸套打
+          </label>
         </div>
+        <p v-if="activeTpl.overprint" class="overprint-note" data-testid="tpl-overprint-note">
+          底图仅供定位。保存后，打印、PDF 和逐条图片只输出名单字段和变量照片，固定图层、裁切线及折线均隐藏。
+        </p>
 
         <!--
           状态条带：把原先散落的 4–8 行裸 `.warn-line` 收进一个有边框底色的容器里。
@@ -1816,9 +1945,15 @@ defineExpose({ newTemplate })
             @click="stepCanvasZoomBy(1)"
           >＋</button>
           <button class="btn-ghost" type="button" title="按当前可用宽度缩放画布" @click="fitCanvasToWidth">适合宽度</button>
+          <div v-if="sampleRow && sampleCount > 1" class="sample-switch">
+            <button class="btn-ghost" :disabled="!sampleRowIndex" aria-label="上一条样张" @click="chooseSample(sampleRowIndex - 1)">‹</button>
+            样张 <input type="number" data-testid="template-sample-row" min="1" :max="sampleCount" :value="sampleRowIndex + 1" @change="chooseSample(Number($event.target.value) - 1); $event.target.value = sampleRowIndex + 1"> / {{ sampleCount }}
+            <button class="btn-ghost" :disabled="sampleRowIndex >= sampleCount - 1" aria-label="下一条样张" @click="chooseSample(sampleRowIndex + 1)">›</button>
+          </div>
         </div>
         <details class="template-guide-panel">
-          <summary>参考线（{{ activeTpl.editorGuides?.length || 0 }}）<span>可从标尺拖出；仅供编辑定位，不会打印</span></summary>
+          <summary>参考线（{{ activeTpl.editorGuides?.length || 0 }}）与印刷辅助<span>仅供编辑定位，不会打印</span></summary>
+          <PrintGuideSettings class="template-print-guides" :size="outputItemSpec" />
           <div class="template-guide-controls">
             <label>方向<select v-model="newGuideAxis" data-testid="template-guide-axis"><option value="x">垂直线（X）</option><option value="y">水平线（Y）</option></select></label>
             <label>位置 mm<input v-model.number="newGuidePosition" data-testid="template-guide-position" type="number" min="-10000" max="10000" step="0.1"></label>
@@ -1832,6 +1967,8 @@ defineExpose({ newTemplate })
           </div>
         </details>
 
+        <p v-if="unsafeFields.length" class="overprint-note" data-testid="template-safety-warning">当前样张有 {{ unsafeFields.length }} 个字段超出安全区 · {{ unsafeFields.slice(0, 6).join('、') }}</p>
+        <p v-if="unsafeLayers.length" class="overprint-note" data-testid="template-layer-warning">底图有 {{ unsafeLayers.length }} 个图层超出安全区 · {{ unsafeLayers.slice(0, 6).join('、') }}</p>
         <div class="workbench">
           <div v-if="activeDatasetId || selectedField || bgSelected" class="field-dock">
             <!-- 字段面板：固定悬浮在窗口右侧，不占画布布局空间 -->
@@ -1888,6 +2025,21 @@ defineExpose({ newTemplate })
                   <span class="prop-label">显示名</span>
                   <input v-model="selectedField.label" class="prop-input" @focus="pushUndo" />
                 </label>
+                <label class="prop-row">
+                  <span class="prop-label">显示为</span>
+                  <select class="prop-input" data-testid="field-kind" :value="selectedField.kind || 'text'" @focus="pushUndo"
+                    @change="selectedField.kind = $event.target.value; if (selectedField.kind === 'qr') selectedField.qrSize ??= 20">
+                    <option value="text">文字</option><option value="qr">二维码</option>
+                  </select>
+                </label>
+                <ColumnCondition v-model="selectedField.when" label="显示条件" :columns="catalog" @edit="pushUndo" />
+                <p v-if="selectedField.when" class="prop-meta" data-testid="field-rule-result">{{ matchesCondition(selectedField.when, sampleRow) ? '当前样张满足条件，会输出' : '当前样张不输出，淡显供编辑' }}</p>
+                <template v-if="selectedField.kind === 'qr'">
+                  <label class="prop-row"><span class="prop-label">边长 mm</span><input type="number" class="prop-input" min="8" max="200" step="1" v-model.number="selectedField.qrSize" data-testid="field-qr-size" @focus="pushUndo"></label>
+                  <label class="prop-row"><span class="prop-label">内容前缀</span><input class="prop-input" placeholder="可选，如网址" v-model="selectedField.qrPrefix" data-testid="field-qr-prefix" @focus="pushUndo"></label>
+                  <p class="prop-meta">扫码内容为前缀加本行「{{ selectedField.column || selectedField.key }}」，空值留白。请先试扫样张。</p>
+                </template>
+                <template v-else>
                 <div class="prop-row">
                   <span class="prop-label">字体</span>
                   <CustomSelect data-testid="template-font" v-model="selectedField.fontFamily" :options="fontOptions" width="130px" @open="pushUndo" />
@@ -1953,6 +2105,7 @@ defineExpose({ newTemplate })
                   <span class="prop-label">加粗</span>
                   <input v-model="selectedField.bold" type="checkbox" class="prop-check" @pointerdown="pushUndo" />
                 </label>
+                </template>
                 <div class="prop-row">
                   <span class="prop-label">位置</span>
                   <span class="prop-meta">x {{ selectedField.x }}% · y {{ selectedField.y }}%</span>
@@ -1966,6 +2119,7 @@ defineExpose({ newTemplate })
             ref="canvasViewportEl"
             class="canvas-wrap"
             :class="{ 'drop-active': dragging, 'rulers-on': showRulers }"
+            :style="bleedPx ? { padding: (bleedPx + (showRulers ? 22 : 3)) + 'px', '--bleed-space': bleedPx + 'px' } : null"
             @dragenter.prevent="onDragEnter"
             @dragover.prevent="onDragOver"
             @dragleave="onDragLeave"
@@ -2152,6 +2306,9 @@ defineExpose({ newTemplate })
                 {{ bgSelected ? '按 Delete 键移除底图' : '点击底图选中，再按 Delete 移除' }}
               </p>
             </div>
+            <template v-if="printArea">
+              <PrintGuideOverlay v-for="(frame, i) in guideFrames" :key="i" :style="frame" :inset="printArea" :scale="pagePxPerMm" />
+            </template>
             <template v-if="showRulers">
               <div class="template-ruler template-ruler-h" :style="{ width: `${canvasDisplayW}px` }" data-testid="template-ruler-h" @pointerdown="onRulerPointerDown($event, 'x')">
                 <span v-for="tick in rulerTicksX" :key="`x-${tick.mm}`" class="template-ruler-tick" :class="{ major: tick.major }" :style="{ left: `${tick.mm * pagePxPerMm}px` }"><span v-if="tick.major" class="template-ruler-label">{{ tick.mm }}</span></span>
@@ -2180,6 +2337,7 @@ defineExpose({ newTemplate })
 </template>
 
 <style scoped>
+.overprint-note { margin: 6px 0; padding: 8px 12px; border-left: 3px solid var(--cinnabar); background: var(--cinnabar-soft); color: var(--accent-ink); font-size: 12px; line-height: 1.6; }
 /* 提示条：与底图制作页 `.notice` 同一套（整条带底色、按钮靠右） */
 .notice {
   display: flex;
@@ -2241,6 +2399,19 @@ defineExpose({ newTemplate })
 
 .layout { display: flex; gap: 20px; align-items: flex-start; }
 
+.draft-banner { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 10px 14px; margin-bottom: 12px; background: var(--cinnabar-soft); color: var(--ink); border-radius: 8px; font-size: 13px; }
+.draft-banner b { color: var(--accent-ink); }
+.draft-banner button { margin-left: auto; }
+.fixed-back { width: min(960px, 100%); margin: 2vh auto; padding: 22px; display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(300px, 1fr); gap: 24px; align-items: center; border: 1px solid var(--line); border-radius: 12px; background: var(--paper-card); }
+.fixed-preview { background: var(--paper); padding: 20px; border-radius: 8px; min-height: 300px; display: grid; place-items: center; }
+.fixed-preview img { display: block; max-width: 100%; object-fit: fill; box-shadow: var(--shadow); background: white; }
+.fixed-back h2 { font-size: 18px; margin: 0 0 12px; }
+.fixed-back p { font-size: 13px; line-height: 1.7; }
+.fixed-back label { display: grid; gap: 6px; margin: 20px 0; font-size: 13px; }
+.fixed-back .name-input { width: 100%; }
+.draft-editor .toolbar { flex-flow: row wrap; justify-content: space-between; }
+.draft-editor .name-input { width: min(280px, 42vw); }
+@media (max-width: 750px) { .fixed-back { grid-template-columns: 1fr; margin: 0; } }
 .side { width: 230px; flex-shrink: 0; }
 
 .side-title {
@@ -2475,6 +2646,9 @@ defineExpose({ newTemplate })
 .template-ruler-toggle input { margin: 0; }
 .template-guide-panel { margin: 0 0 10px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper-card); font-size: 12px; }
 .template-guide-panel summary { cursor: pointer; font-weight: 600; }
+.template-print-guides { margin: 10px 0; }
+.canvas-wrap .template-ruler-h { bottom: calc(100% + var(--bleed-space, 0px)); }
+.canvas-wrap .template-ruler-v { right: calc(100% + var(--bleed-space, 0px)); }
 .template-guide-panel summary span { margin-left: 8px; font-weight: 400; color: var(--stone); }
 .template-guide-controls, .template-guide-row { display: flex; align-items: end; gap: 8px; margin-top: 8px; }
 .template-guide-controls label { display: flex; flex-direction: column; gap: 3px; color: var(--ink-2); }
@@ -2689,6 +2863,8 @@ defineExpose({ newTemplate })
   cursor: move;
   user-select: none;
 }
+.sample-switch { display:flex; align-items:center; gap:5px; font-size:12px; }
+.sample-switch input { width:64px; color:var(--ink); background:var(--input-bg); border:1px solid var(--line); padding:4px; border-radius:5px; }
 
 .field-box:hover {
   outline: 1px dashed var(--line-strong);

@@ -3,11 +3,15 @@ import { draftAssetIds, registerAssetDraft } from '../lib/asset-drafts.js'
 import { registerBuiltinFonts } from '../lib/builtin-fonts.js'
 import { ref, reactive, computed, watch, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
 import PageHeader from '../components/PageHeader.vue'
+import PrintGuideSettings from '../components/PrintGuideSettings.vue'
+import PrintGuideOverlay from '../components/PrintGuideOverlay.vue'
+import { printInsets, unsafeLayerNames } from '../lib/print-guides.js'
 import DesignSurface from '../components/DesignSurface.vue'
 import { isNonFunctionalArea } from '../lib/interaction-area.js'
 import DesignImageEditor from '../components/DesignImageEditor.vue'
 import DesignTextColorPicker from '../components/DesignTextColorPicker.vue'
 import TemplateFieldText from '../components/TemplateFieldText.vue'
+import { matchesCondition } from '../../electron/variable-fields.cjs'
 import { photoProcessingRevision, photoProcessingSample } from '../lib/photo-processing.js'
 import AppIcon from '../components/AppIcon.vue'
 import { cropImageLayer, referenceImageLayer } from '../../electron/design-image-edit.cjs'
@@ -15,7 +19,7 @@ import AssetLibrarySidebar from '../components/AssetLibrarySidebar.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import { designerNav } from '../lib/designer-nav.js'
 import { activeDataset } from '../lib/active-dataset.js'
-import { normalizeDesign, normalizeFamily, DEFAULT_FONT_STACK, BLEND_MODES, CROP_RATIOS, fitCropToRatio } from '../../electron/design-layout.cjs'
+import { normalizeDesign, normalizeFamily, DEFAULT_FONT_STACK, BLEND_MODES, CROP_RATIOS, fitCropToRatio, LIMITS } from '../../electron/design-layout.cjs'
 // 体积显示只有一份实现（含 GB 档），出片体积提示与本页导出结果共用
 import { formatBytes } from '../lib/format-bytes.cjs'
 // 格式表与体积估算在纯模块里——出图实现读的是同一份，界面不抄第二遍（见 I-41）。
@@ -27,10 +31,13 @@ import {
   expandSelection, editableSelection, selectLayer as selectGroupedLayer, groupForLayer,
   createGroup, ungroupSelection, duplicateSelection, removeSelection, reorderSelection, moveSelection,
   copyLayerStyle, applyLayerStyle, transformGroup,
+  bounds, union, layoutUnits, distributeSelection, planArray, arraySelection,
 } from '../../electron/design-editor.cjs'
 // 标尺刻度 / 布局网格 / 吸附目标的纯算术都在这里——DOM 测量留在本组件，见 I-45。
 import {
-  DEFAULT_SNAP_TARGETS, rulerTicks, gridPixelSteps, snapTargets, computeSnap, guidePositionFromOffset,
+  DEFAULT_SNAP_TARGETS, rulerTicks, MAX_GRID_COUNT, gridCount, dividedGrid, gridPixelSteps,
+  gridEdges, missingGridGuides, measureGaps,
+  snapTargets, computeSnap, guidePositionFromOffset,
 } from '../lib/designer-aids.cjs'
 // 吸附阈值只有一份定义（6px，模板页拖拽用的是同一个数），别在这里再写一个 6。
 import { SNAP_PX } from '../lib/field-edit.cjs'
@@ -274,6 +281,7 @@ registerAssetDraft('designer', () => [design.value, ...history.value, ...future.
 const error = ref('')
 const message = ref('')
 const busy = ref(false)
+const moreMenu = ref(null)
 const imageMenu = ref(null)
 const imageEdit = ref(null)
 function openImageMenu(event, layer) {
@@ -477,6 +485,10 @@ const itemSizes = ref([])
 /** 尺寸/比例下拉的当前值。选完立刻回位成空串，好让同一个预设能连点两次。 */
 const sizePreset = ref('')
 const guides = ref({ x: null, y: null })
+const layoutPanel = ref(null)
+const showArray = ref(false)
+const guidesLocked = ref(false)
+const smartSpacing = ref(true)
 const guidesVisible = ref(true)
 const newGuideAxis = ref('x')
 const newGuidePosition = ref(50)
@@ -492,6 +504,29 @@ const rulers = ref(false)
 const gridVisible = ref(false)
 const gridSpacing = ref(10)
 const gridSubdivisions = ref(5)
+const gridLayout = ref('spacing')
+const gridPresets = [[1, 2], [2, 1], [2, 2], [2, 3], [3, 2], [3, 3], [3, 4], [4, 3], [4, 4], [4, 5]]
+const gridColumns = ref(3)
+const gridRows = ref(3)
+const gridMargin = ref(0)
+const gridGap = ref(0)
+const gridDivision = computed(() => {
+  if (gridLayout.value === 'spacing') return null
+  const [columns, rows] = gridLayout.value === 'custom'
+    ? [gridColumns.value, gridRows.value]
+    : gridLayout.value.split('x')
+  return dividedGrid(design.value.artboard, columns, rows, gridMargin.value, gridGap.value)
+})
+const activeGrid = computed(() => {
+  if (!gridVisible.value) return null
+  if (gridLayout.value !== 'spacing') return gridDivision.value
+  if (gridSpacing.value < 0.5 || gridSpacing.value > 200 || !Number.isInteger(gridSubdivisions.value)
+    || gridSubdivisions.value < 1 || gridSubdivisions.value > 20) return null
+  return { spacing: gridSpacing.value }
+})
+const gridBoundaries = computed(() => gridEdges(design.value.artboard, activeGrid.value))
+const newGridGuides = computed(() => missingGridGuides(design.value.artboard, gridBoundaries.value, design.value.guides))
+const guideOverflow = computed(() => newGridGuides.value.length + design.value.guides.length > LIMITS.guides)
 /** 从标尺往外拖时的预览线（松手才真正落成参考线）。 */
 const rulerDrag = ref(null)
 /**
@@ -552,12 +587,18 @@ const inputEpoch = ref(0)
 const canvasWidth = computed(() => 720 * zoom.value)
 const pxPerMm = computed(() => canvasWidth.value / design.value.artboard.w)
 const canvasHeight = computed(() => design.value.artboard.h * pxPerMm.value)
+const printArea = computed(() => printInsets(design.value.artboard))
+const bleedPx = computed(() => (printArea.value?.bleed || 0) * pxPerMm.value)
+const unsafeLayers = computed(() => unsafeLayerNames(design.value, printArea.value))
+watch(bleedPx, () => nextTick(updateNavigator))
 function recordFieldStyle(field) {
+  if (!matchesCondition(field.when, context.value?.previewRecord)) return { display: 'none' }
+  const side = field.kind === 'qr' ? (field.qrSize || 20) * pxPerMm.value + 'px' : null
   const align = ['center','right'].includes(field.align) ? field.align : 'left'
   const family = fonts.value.uploaded.find(font => font.family === field.fontFamily)?.cssFamily || field.fontFamily
   const size = Math.max(1, Math.min(500, Number(field.fontSize) || 12))
   return { left:`${field.x}%`, top:`${field.y}%`, transform:align === 'center' ? 'translateX(-50%)' : align === 'right' ? 'translateX(-100%)' : 'none',
-    width:Number(field.boxWidth)>0 ? `${field.boxWidth}%` : undefined, height:Number(field.boxHeight)>0 ? `${field.boxHeight}%` : undefined,
+    width:side || (Number(field.boxWidth)>0 ? `${field.boxWidth}%` : undefined), height:side || (Number(field.boxHeight)>0 ? `${field.boxHeight}%` : undefined),
     fontSize:`${size * 25.4 / 72 * pxPerMm.value}px`, color:/^#[0-9a-f]{3,8}$/i.test(field.color || '') ? field.color : undefined,
     fontFamily:family ? JSON.stringify(family) : 'inherit', fontWeight:field.bold ? 700 : 400, textAlign:align }
 }
@@ -571,15 +612,14 @@ watch([zoom, focusCanvas, canvasWidth, canvasHeight], () => nextTick(updateNavig
 const rulerTicksX = computed(() => (rulers.value ? rulerTicks(design.value.artboard.w, pxPerMm.value) : []))
 const rulerTicksY = computed(() => (rulers.value ? rulerTicks(design.value.artboard.h, pxPerMm.value) : []))
 /**
- * 网格用 CSS 重复渐变画，而不是每格一个 div：300 图层工程里几百个额外节点会明显拖慢，
- * 而「间距 0.5mm / 细分数 20」这种配置下按格生成会是上千个节点。
- * 步长由纯模块的 `gridPixelSteps` 给出——界面画的线与吸附用的线必须出自同一份算术（见 I-45）。
+ * 密集的固定间距网格用 CSS 重复渐变。均分网格只画两轴的分界，共用吸附位置。
  * 主格线写在前面：CSS 里**先声明的背景在最上层**，反过来次格线会盖住主格线。
  */
 const gridOverlayStyle = computed(() => {
+  if (!activeGrid.value || gridDivision.value) return {}
+  const band = (color, size) => `repeating-linear-gradient(to right, ${color} 0 1px, transparent 1px ${size}px), repeating-linear-gradient(to bottom, ${color} 0 1px, transparent 1px ${size}px)`
   const steps = gridPixelSteps(Number(gridSpacing.value), Number(gridSubdivisions.value), pxPerMm.value, design.value.artboard.w)
   if (!steps) return { display: 'none' }
-  const band = (color, size) => `repeating-linear-gradient(to right, ${color} 0 1px, transparent 1px ${size}px), repeating-linear-gradient(to bottom, ${color} 0 1px, transparent 1px ${size}px)`
   return { backgroundImage: `${band('rgba(38,137,201,.5)', steps.major)}, ${band('rgba(38,137,201,.16)', steps.minor)}` }
 })
 const fontNames = computed(() => [...new Set([...fonts.value.system, ...fonts.value.uploaded].map((font) => font.family))])
@@ -661,6 +701,8 @@ function restoreHistory(snapshot) {
 }
 function replaceDesign(value, source = null, saved = true) {
   endGesture(); finishKeyboardMove()
+  rulerPointerCancel()
+  showArray.value = false
   imageEdit.value = null; imageMenu.value = null
   sessionToken.value++ // 切换工程：作废进行中的素材插入
   design.value = normalizeDesign(value)
@@ -1061,15 +1103,30 @@ function toggleGroup(group, key) {
     for (const layer of doc.layers.filter(layer => group.layerIds.includes(layer.id))) layer[key] = next
   })
 }
+function convertGrid() {
+  const additions = newGridGuides.value
+  if (guidesLocked.value || guideOverflow.value || !additions.length) return
+  if (commit(doc => doc.guides.push(...additions.map(line => ({ ...line, id: uid('guide') }))))) {
+    guidesVisible.value = true
+    gridVisible.value = false
+    message.value = `已添加 ${additions.length} 条参考线，可拖动调整或按 Ctrl+Z 撤销`
+  }
+}
+function clearGuides() {
+  if (guidesLocked.value || !design.value.guides.length) return
+  commit(doc => { doc.guides = [] })
+}
 function addGuide() {
-  commit(doc => {
+  if (guidesLocked.value) return
+  if (commit(doc => {
     doc.guides = [...(doc.guides || []), { id: uid('guide'), axis: newGuideAxis.value, position: Number(newGuidePosition.value) }]
-  })
+  })) guidesVisible.value = true
 }
 function editGuide(id, value) {
+  if (guidesLocked.value) return
   commit(doc => { doc.guides.find(guide => guide.id === id).position = Number(value) })
 }
-function removeGuide(id) { commit(doc => { doc.guides = doc.guides.filter(guide => guide.id !== id) }) }
+function removeGuide(id) { if (!guidesLocked.value) commit(doc => { doc.guides = doc.guides.filter(guide => guide.id !== id) }) }
 function guideOutside(guide) {
   return guide.position < 0 || guide.position > design.value.artboard[guide.axis === 'x' ? 'w' : 'h']
 }
@@ -1080,12 +1137,13 @@ function guideOutside(guide) {
  * 一条**垂直线**（`axis: 'x'`，位置是「距左边多少毫米」）；左侧标尺量 Y，拖出来的是水平线。
  * 拖的时候只画预览，**松手才 `commit`**——否则整段拖拽会在撤销栈里留下几十条中间态。
  */
-function rulerPointerDown(event, axis) {
+function rulerPointerDown(event, axis, guide = null) {
+  if (guidesLocked.value || event.button !== 0) return
   const rect = stage.value?.getBoundingClientRect()
   if (!rect) return
   // 拖出参考线是「在标尺上按下」的手势，别让它同时触发画布上的取消选中 / 文本失焦。
   event.preventDefault()
-  rulerDrag.value = { axis, position: mmAtPointer(event, axis, rect) }
+  rulerDrag.value = { axis, id: guide?.id, position: guide?.position ?? mmAtPointer(event, axis, rect) }
   window.addEventListener('pointermove', rulerPointerMove)
   window.addEventListener('pointerup', rulerPointerUp, { once: true })
   window.addEventListener('pointercancel', rulerPointerCancel, { once: true })
@@ -1099,17 +1157,18 @@ function rulerPointerMove(event) {
   if (!rulerDrag.value) return
   const rect = stage.value?.getBoundingClientRect()
   if (!rect) return
-  rulerDrag.value = { axis: rulerDrag.value.axis, position: mmAtPointer(event, rulerDrag.value.axis, rect) }
+  rulerDrag.value.position = mmAtPointer(event, rulerDrag.value.axis, rect)
 }
 function rulerPointerUp() {
   const pending = rulerDrag.value
   rulerDrag.value = null
   detachRulerDrag()
-  if (!pending) return
-  if ((design.value.guides?.length || 0) >= 100) { fail(new Error('最多支持 100 条参考线')); return }
-  commit((doc) => {
+  if (!pending || guidesLocked.value) return
+  if (pending.id) return editGuide(pending.id, pending.position)
+  if (design.value.guides.length >= LIMITS.guides) { fail(new Error(`最多支持 ${LIMITS.guides} 条参考线`)); return }
+  if (commit((doc) => {
     doc.guides = [...(doc.guides || []), { id: uid('guide'), axis: pending.axis, position: pending.position }]
-  })
+  })) guidesVisible.value = true
 }
 function rulerPointerCancel() {
   rulerDrag.value = null
@@ -1168,7 +1227,7 @@ const openExportedFile = () => runExportAction(() => window.printpress.openDesig
  * 单独收成一个 computed 而不是到处补条件：每加一个浮层就要改五处判断，
  * 迟早漏一个——漏了的表现是「弹窗开着按 Ctrl+Z 却把画布改了」这种难复现的毛病。
  */
-const modalOpen = computed(() => Boolean(pending.value || showExport.value || showPackageExport.value || packageSummary.value || imageEdit.value))
+const modalOpen = computed(() => Boolean(pending.value || showArray.value || showExport.value || showPackageExport.value || packageSummary.value || imageEdit.value))
 /**
  * 导出的是「**已保存的那一版**」，不是当前草稿：版本文件不可变，所以导出期间
  * 继续编辑不会影响包的内容。有未保存修改时让用户二选一（保存后导出 / 直接导出已保存版本），
@@ -1848,28 +1907,69 @@ function reorder(direction) {
   if (hasPartialGroup.value) { fail('请点击组名选择完整分组，再调整层级。'); return }
   commit(doc => Object.assign(doc, reorderSelection(doc, selectedIds.value, direction)))
 }
-function bounds(layer) {
-  const angle = layer.rotation * Math.PI / 180
-  const w = Math.abs(Math.cos(angle)) * layer.w + Math.abs(Math.sin(angle)) * layer.h
-  const h = Math.abs(Math.sin(angle)) * layer.w + Math.abs(Math.cos(angle)) * layer.h
-  return { x: layer.x + (layer.w - w) / 2, y: layer.y + (layer.h - h) / 2, w, h }
+const unitsSelected = computed(() => layoutUnits(design.value, editable.value))
+const layoutReady = computed(() => editable.value.length > 0 && editable.value.length === selected.value.length && !hasPartialGroup.value)
+const fixedDistribution = ref(false)
+const distributionGap = ref(5)
+function distribute(axis) {
+  const gap = fixedDistribution.value ? distributionGap.value : null
+  commit(doc => Object.assign(doc, distributeSelection(doc, selectedIds.value, axis, gap)))
 }
-function union(layers) {
-  const boxes = layers.map(bounds)
-  const x = Math.min(...boxes.map((b) => b.x)), y = Math.min(...boxes.map((b) => b.y))
-  return { x, y, w: Math.max(...boxes.map((b) => b.x + b.w)) - x, h: Math.max(...boxes.map((b) => b.y + b.h)) - y }
+function matchSize(mode) {
+  if (!layoutReady.value || hasSelectedGroup.value) return
+  commit(doc => {
+    const source = doc.layers.find(l => l.id === selectedIds.value[0])
+    for (const layer of doc.layers) {
+      if (!selectedIds.value.includes(layer.id) || layer === source) continue
+      if (mode !== 'height') layer.w = source.w
+      if (mode !== 'width') layer.h = source.h
+    }
+  })
+}
+
+const arrayError = ref('')
+const arraySettings = reactive({ columns: 2, rows: 2, gapX: 5, gapY: 5, margin: 0, gap: 0, mode: 'page', fit: true, arrange: false })
+function openArray(arrange) {
+  if (!layoutReady.value) return
+  const grid = gridVisible.value && gridDivision.value
+  const columns = grid ? grid.columns : arrange ? Math.ceil(Math.sqrt(unitsSelected.value.length)) : 2
+  Object.assign(arraySettings, {
+    arrange, columns, rows: grid ? grid.rows : arrange ? Math.ceil(unitsSelected.value.length / columns) : 2,
+    mode: 'page', margin: grid ? grid.margin : 0, gap: grid ? grid.gap : 0, fit: !arrange,
+  })
+  arrayError.value = ''
+  showArray.value = true
+  nextTick(() => arrayDialog.value?.focus())
+}
+const arrayDialog = ref(null)
+const arrayPreview = computed(() => {
+  if (!showArray.value) return null
+  const { columns, rows, margin, gap, mode } = arraySettings
+  const grid = mode === 'page' ? dividedGrid(design.value.artboard, columns, rows, margin, gap) : null
+  if (mode === 'page' && (!grid || grid.columns !== columns || grid.rows !== rows)) {
+    return { error: '请检查行列数（1–100）、边距和格间距，确保每格都有可用空间' }
+  }
+  const options = { ...arraySettings, grid }
+  try {
+    return { options, ...planArray(design.value, selectedIds.value, options) }
+  } catch (err) { return { error: toUserMessage(err) } }
+})
+function applyArray() {
+  const preview = arrayPreview.value
+  if (!preview?.options || busy.value) return
+  let result
+  if (commit(doc => {
+    result = arraySelection(doc, selectedIds.value, preview.options, uid)
+    Object.assign(doc, result.design)
+  })) {
+    showArray.value = false
+    selectedIds.value = result.selectedIds
+    message.value = `已排列 ${preview.slots.length} 个位置，可按 Ctrl+Z 撤销`
+  } else arrayError.value = error.value
 }
 function align(mode) {
   if (!editable.value.length) return
-  // A group is one alignment unit so aligning it never collapses the members onto each other.
-  const units = [], seen = new Set()
-  for (const layer of editable.value) {
-    const group = groupForLayer(design.value, layer.id)
-    const id = group?.id || layer.id
-    if (seen.has(id)) continue
-    seen.add(id)
-    units.push(group ? editable.value.filter(item => group.layerIds.includes(item.id)) : [layer])
-  }
+  const units = unitsSelected.value
   const target = units.length > 1 ? union(editable.value) : { x: 0, y: 0, ...design.value.artboard }
   commit((doc) => {
     for (const unit of units) {
@@ -2073,6 +2173,7 @@ function pointerDown(event, layer, corner = null) {
 }
 function snapDelta(originals, dx, dy) {
   const moving = union(originals)
+  const others = design.value.layers.filter(layer => layer.visible && !gesture.ids.has(layer.id)).map(bounds)
   /*
    * 四类目标按各自开关汇总（纯逻辑在 src/lib/designer-aids.cjs）：
    * 画布边缘与中线 / 参考线 / 布局网格主格线 / 其他图层的边缘与中心。
@@ -2082,14 +2183,20 @@ function snapDelta(originals, dx, dy) {
     artboard: design.value.artboard,
     enabled: snapTargetsOn,
     guides: visibleGuides.value,
-    grid: { spacing: Number(gridSpacing.value) },
-    others: design.value.layers
-      .filter((layer) => layer.visible && !gesture.ids.has(layer.id))
-      .map((layer) => bounds(layer)),
+    grid: activeGrid.value,
+    others,
   })
   const result = computeSnap({ moving, dx, dy, targets, threshold: SNAP_PX / pxPerMm.value })
-  guides.value = { x: result.x, y: result.y }
-  return { dx: result.dx, dy: result.dy }
+  guides.value = smartSpacing.value && snapTargetsOn.layers
+    ? measureGaps(moving, others, result, SNAP_PX / pxPerMm.value)
+    : result
+  return { dx: guides.value.dx, dy: guides.value.dy }
+}
+function gapStyle(gap) {
+  const px = n => `${n * pxPerMm.value}px`
+  return gap.axis === 'x'
+    ? { left: px(gap.start), top: px(gap.cross), width: px(gap.end - gap.start) }
+    : { top: px(gap.start), left: px(gap.cross), height: px(gap.end - gap.start) }
 }
 function pointerMove(event) {
   if (!gesture) return
@@ -2165,6 +2272,11 @@ function finishKeyboardMove() {
   }
 }
 function onKeyDown(event) {
+  if (active && event.key === 'Escape' && !event.isComposing) {
+    if (showArray.value) { event.preventDefault(); showArray.value = false; return }
+    if (layoutPanel.value?.open) { event.preventDefault(); layoutPanel.value.open = false; return }
+    if (rulerDrag.value) { event.preventDefault(); rulerPointerCancel(); return }
+  }
   if (pickingTextColor.value && event.key === 'Escape') { event.preventDefault(); stopTextColorPick(); return }
   if (!active || modalOpen.value || event.isComposing) return
   if (layerDrag.value) {
@@ -2231,6 +2343,8 @@ function activate() {
   })
 }
 function deactivate() {
+  showArray.value = false
+  if (layoutPanel.value) layoutPanel.value.open = false
   stopTextColorPick()
   photoSampleRequest++
   active = false
@@ -2255,9 +2369,12 @@ function deactivate() {
   dropDepth = 0
   dropActive.value = false
 }
-/** 素材库抽屉点外部收起：开关按钮与抽屉内部除外（开关自己 toggle，别打架） */
+/** 点外部收起菜单和素材库，保留各自开关的切换行为。 */
 function onDocPointerDown(event) {
-  if (event.button === 0 && !imageEdit.value && !portraitPicker.value && !pickingTextColor.value && isNonFunctionalArea(event.target, '.layer-hit, .layer-row, .inspector, .layer-actions, .style-actions, .canvas-navigator, .ruler, .workspace-resizer, [data-testid="design-image-menu"]')) selectedIds.value = []
+  const menu = moreMenu.value
+  if (menu?.open && !menu.contains(event.target)) menu.open = false
+  if (layoutPanel.value?.open && !layoutPanel.value.contains(event.target) && !event.target.closest?.('[data-testid="layout-shortcut"]')) layoutPanel.value.open = false
+  if (event.button === 0 && !modalOpen.value && !portraitPicker.value && !pickingTextColor.value && isNonFunctionalArea(event.target, '.layer-hit, .layer-row, .inspector, .layer-actions, .style-actions, .canvas-navigator, .ruler, .persistent-guide, .guide-panel, .workspace-resizer, [data-testid="design-image-menu"]')) selectedIds.value = []
   if (!event.target?.closest?.('[data-testid="design-image-menu"]')) imageMenu.value = null
   if (!showAssets.value) return
   const t = event.target
@@ -2361,7 +2478,7 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
         </label>
         <button data-testid="design-toggle-assets" :class="{ on: showAssets }" :disabled="busy" :title="showAssets ? '隐藏素材库侧栏' : '显示素材库侧栏（v0.5 本地素材库）'" @click="showAssets = !showAssets"><AppIcon name="library" /> 素材库</button>
         <button data-testid="design-export-png" :disabled="busy" title="导出 PNG / JPEG / WebP 图片" @click="openExport"><AppIcon name="download" /> 导出图片</button>
-        <details class="designer-more">
+        <details ref="moreMenu" class="designer-more">
           <summary title="更多工程操作"><AppIcon name="more" /> 更多</summary>
           <div class="designer-more-menu">
             <button v-if="!editingIndividual" data-testid="design-copy" :disabled="busy" @click="save(true); $event.currentTarget.closest('details').open = false"><AppIcon name="copy" /> 另存副本</button>
@@ -2474,21 +2591,105 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
           <button class="order-button" aria-label="图层下移" :disabled="!editable.length || hasPartialGroup" :title="hasPartialGroup ? '先点击组名选中完整分组再调整层级' : '选中图层下移一层'" @click="reorder('down')"><AppIcon name="move-down" :size="16" /><span>下移</span></button>
           <button class="order-button" aria-label="图层置顶" :disabled="!editable.length || hasPartialGroup" :title="hasPartialGroup ? '先点击组名选中完整分组再调整层级' : '选中图层置顶'" @click="reorder('top')"><AppIcon name="move-top" :size="16" /><span>置顶</span></button>
           <button class="order-button" aria-label="图层置底" :disabled="!editable.length || hasPartialGroup" :title="hasPartialGroup ? '先点击组名选中完整分组再调整层级' : '选中图层置底'" @click="reorder('bottom')"><AppIcon name="move-bottom" :size="16" /><span>置底</span></button>
-          <label class="inline"><input v-model="snap" data-testid="design-snap" type="checkbox"> 吸附</label>
-          <label class="inline"><input v-model="rulers" data-testid="design-rulers" type="checkbox"> 标尺</label>
-          <label class="inline"><input v-model="gridVisible" data-testid="design-grid" type="checkbox"> 网格</label>
+          <details class="guide-panel" ref="layoutPanel">
+            <summary data-testid="design-layout-toggle" title="吸附、标尺、网格和参考线"><AppIcon name="layout" :size="15" /> 布局辅助 <span>▾</span></summary>
+            <div class="layout-menu">
+              <div class="layout-row">
+                <label class="inline"><input v-model="snap" data-testid="design-snap" type="checkbox"> 智能吸附</label>
+                <label class="inline"><input v-model="rulers" data-testid="design-rulers" type="checkbox"> 显示标尺</label>
+              </div>
+              <details class="snap-settings">
+                <summary>高级吸附设置</summary>
+                <div class="snap-targets">
+                  <label class="inline"><input v-model="snapTargetsOn.artboard" data-testid="design-snap-artboard" type="checkbox"> 画布边缘与中线</label>
+                  <label class="inline"><input v-model="snapTargetsOn.guides" data-testid="design-snap-guides" type="checkbox"> 参考线</label>
+                  <label class="inline"><input v-model="snapTargetsOn.grid" data-testid="design-snap-grid" type="checkbox"> 网格主格线</label>
+                  <label class="inline"><input v-model="snapTargetsOn.layers" data-testid="design-snap-layers" type="checkbox"> 图层边缘与中心</label>
+                </div>
+                <label class="inline"><input v-model="smartSpacing" type="checkbox" :disabled="!snapTargetsOn.layers" data-testid="design-smart-spacing"> 拖动时显示间距并吸附到等距位置</label>
+                <small>按住 Alt 可暂停吸附。隐藏的网格和参考线不参与吸附。</small>
+              </details>
+              <PrintGuideSettings class="layout-section" :size="design.artboard" />
+              <div class="layout-section">
+                <label class="inline"><input v-model="gridVisible" data-testid="design-grid" type="checkbox"> 显示网格</label>
+                <label>网格布局（列 × 行）
+                  <select data-testid="design-grid-layout" :value="gridVisible ? gridLayout : ''" @change="gridLayout = $event.target.value; gridVisible = true">
+                    <option value="" disabled hidden>选择布局即可显示网格</option>
+                    <option value="spacing">固定间距（毫米）</option>
+                    <optgroup label="均分画布">
+                      <option v-for="[cols, rows] in gridPresets" :key="`${cols}x${rows}`" :value="`${cols}x${rows}`">{{ cols }} 列 × {{ rows }} 行</option>
+                      <option value="custom">自定义列数和行数</option>
+                    </optgroup>
+                  </select>
+                </label>
+                <template v-if="gridVisible && gridLayout !== 'spacing'">
+                  <div v-if="gridLayout === 'custom'" class="property-grid">
+                    <label>列数<input v-model.number="gridColumns" data-testid="design-grid-columns" type="number" min="1" :max="MAX_GRID_COUNT" @change="gridColumns = gridCount(gridColumns)"></label>
+                    <label>行数<input v-model.number="gridRows" data-testid="design-grid-rows" type="number" min="1" :max="MAX_GRID_COUNT" @change="gridRows = gridCount(gridRows)"></label>
+                  </div>
+                  <div class="property-grid">
+                    <label>页面边距 mm<input data-testid="design-grid-margin" type="number" min="0" step="0.1" v-model.number="gridMargin"></label>
+                    <label>格间距 mm<input data-testid="design-grid-gap" type="number" min="0" step="0.1" v-model.number="gridGap"></label>
+                  </div>
+                  <small v-if="gridDivision" class="grid-cell-size">每格 {{ round(gridDivision.spacingX) }} × {{ round(gridDivision.spacingY) }} mm</small>
+                </template>
+                <div v-else-if="gridVisible" class="property-grid">
+                  <label>间距 mm<input v-model.number="gridSpacing" data-testid="design-grid-spacing" type="number" min="0.5" max="200" step="0.5"></label>
+                  <label>细分数<input v-model.number="gridSubdivisions" data-testid="design-grid-subdivisions" type="number" min="1" max="20" step="1"></label>
+                </div>
+                <small v-if="gridVisible && !activeGrid" class="layout-warning">{{ gridLayout === 'spacing' ? '请填写 0.5–200 mm 间距和 1–20 的整数细分数' : '请检查边距和格间距，每格应留有可用空间' }}</small>
+                <template v-if="activeGrid">
+                  <button data-testid="design-grid-convert" :disabled="guidesLocked || guideOverflow || !newGridGuides.length" @click="convertGrid">转为参考线 · 新增 {{ newGridGuides.length }} 条</button>
+                  <small v-if="guideOverflow" class="layout-warning">转换后超过 {{ LIMITS.guides }} 条，请减少格数或增大间距。</small>
+                  <small v-else-if="guidesLocked">请先解除参考线锁定。</small>
+                  <small v-else>只转换主格线，跳过画布边缘和已有线。</small>
+                </template>
+              </div>
+              <div class="layout-section">
+                <div class="layout-row">
+                  <label class="inline"><input v-model="guidesVisible" data-testid="design-guides-visible" type="checkbox"> 参考线（{{ design.guides.length }}）</label>
+                  <label class="inline"><input v-model="guidesLocked" data-testid="design-guides-lock" type="checkbox"> 锁定</label>
+                </div>
+                <fieldset :disabled="guidesLocked">
+                  <div class="property-grid">
+                    <label>方向<select v-model="newGuideAxis" data-testid="design-guide-axis"><option value="x">垂直线（X）</option><option value="y">水平线（Y）</option></select></label>
+                    <label>位置 mm<input v-model.number="newGuidePosition" data-testid="design-guide-position" type="number" min="-10000" max="10000" step="0.1"></label>
+                  </div>
+                  <div class="property-grid">
+                    <button data-testid="design-guide-add" :disabled="design.guides.length >= LIMITS.guides" @click="addGuide">添加参考线</button>
+                    <button data-testid="design-guides-clear" :disabled="!design.guides.length" @click="clearGuides">全部清除</button>
+                  </div>
+                  <div class="guide-list">
+                    <div v-for="guide in design.guides || []" :key="`${guide.id}-${inputEpoch}`" :data-guide-id="guide.id" class="guide-row">
+                      <span :title="guide.axis === 'x' ? '距左侧的毫米数' : '距顶部的毫米数'">{{ guide.axis.toUpperCase() }}</span>
+                      <input data-testid="design-guide-edit-position" type="number" min="-10000" max="10000" step="0.1" :aria-label="`${guide.axis.toUpperCase()}参考线位置，毫米`" :value="guide.position" @change="editGuide(guide.id, $event.target.value)">
+                      <small v-if="guideOutside(guide)" class="guide-outside">画布外</small>
+                      <button class="icon-button" data-testid="design-guide-delete" aria-label="删除参考线" title="删除参考线" @click="removeGuide(guide.id)"><AppIcon name="trash" :size="15" /></button>
+                    </div>
+                  </div>
+                </fieldset>
+                <small>{{ guidesLocked ? '已锁定，解除后可编辑参考线。' : '可从标尺拖出，或直接拖动参考线调整。' }}参考线随工程保存，所有辅助线均不打印。</small>
+              </div>
+            </div>
+          </details>
           <span class="toolbar-spacer"></span>
           <button data-testid="design-focus-canvas" :title="focusCanvas ? '退出专注画布（F 或 Esc）' : '专注画布（F）'" @click="focusCanvas = !focusCanvas">{{ focusCanvas ? '退出专注' : '专注画布' }}</button>
           <button title="缩小" @click="zoom = Math.max(0.25, round(zoom - 0.25))">−</button>
           <button title="恢复预览大小" @click="zoom = 1">{{ Math.round(zoom * 100) }}%</button>
           <button title="放大" @click="zoom = Math.min(3, round(zoom + 0.25))">＋</button>
         </div>
-        <div ref="canvasScroll" class="canvas-scroll" :class="{ 'drop-active': dropActive }" @scroll.passive="updateNavigator" @pointerdown.self="selectedIds = []" @dragenter.prevent="onDragEnter" @dragover.prevent="onDragOver" @dragleave.prevent="onDragLeave" @drop.prevent="onDrop">
+        <div ref="canvasScroll" class="canvas-scroll" :style="{ '--bleed-space': bleedPx + 'px' }" :class="{ 'drop-active': dropActive }" @scroll.passive="updateNavigator" @pointerdown.self="selectedIds = []" @dragenter.prevent="onDragEnter" @dragover.prevent="onDragOver" @dragleave.prevent="onDragLeave" @drop.prevent="onDrop">
           <div ref="stage" data-testid="design-stage" class="design-stage" :class="{ 'pixel-picking': pickingTextColor }" :style="{ width: `${canvasWidth}px`, height: `${canvasHeight}px` }" @pointerdown.self="selectedIds = []">
             <DesignSurface :design="surfaceDesign" :width="canvasWidth" :height="canvasHeight" :photos="variablePhotoUrls" :show-editor-only="true" @error="fail" />
+            <PrintGuideOverlay v-if="printArea" :inset="printArea" :scale="pxPerMm" />
             <div v-if="context?.origin === 'print'" class="record-field-overlay" data-testid="design-record-fields" aria-hidden="true"><div v-for="(field, index) in context.previewFields || []" :key="index" class="record-field" :style="recordFieldStyle(field)"><TemplateFieldText :field="field" :text="String(context.previewRecord?.[field.column || field.key] ?? '')" /></div></div>
             <!-- 布局网格：只是画布上的辅助层，不进工程、不进 renderDesign（见 I-45） -->
-            <div v-if="gridVisible" data-testid="design-grid-overlay" class="grid-overlay" :style="gridOverlayStyle" aria-hidden="true"></div>
+            <div v-if="activeGrid" data-testid="design-grid-overlay" class="grid-overlay" :style="gridOverlayStyle" aria-hidden="true">
+              <template v-if="gridDivision">
+                <i v-for="x in gridBoundaries.x" :key="`x${x}`" class="grid-x" :style="{ left: x * pxPerMm + 'px', top: gridMargin * pxPerMm + 'px', bottom: gridMargin * pxPerMm + 'px' }"></i>
+                <i v-for="y in gridBoundaries.y" :key="`y${y}`" class="grid-y" :style="{ top: y * pxPerMm + 'px', left: gridMargin * pxPerMm + 'px', right: gridMargin * pxPerMm + 'px' }"></i>
+              </template>
+            </div>
             <div v-if="editingText" class="text-edit-layer" :style="textEditLayerStyle">
               <textarea
                 ref="inlineTextEditor"
@@ -2514,7 +2715,13 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
                 </template>
               </template>
             </div>
-            <div v-for="guide in visibleGuides" :key="guide.id" :data-guide-line="guide.id" class="persistent-guide" :class="guide.axis === 'x' ? 'vertical' : 'horizontal'" :style="guide.axis === 'x' ? { left: `${guide.position * pxPerMm}px` } : { top: `${guide.position * pxPerMm}px` }"></div>
+            <div v-for="guide in visibleGuides" :key="guide.id" :data-guide-line="guide.id" class="persistent-guide"
+              :class="[guide.axis === 'x' ? 'vertical' : 'horizontal', { movable: !guidesLocked }]"
+              :style="guide.axis === 'x' ? { left: `${guide.position * pxPerMm}px` } : { top: `${guide.position * pxPerMm}px` }"
+              :title="`拖动调整参考线 · ${guide.position} mm`" @pointerdown.stop="rulerPointerDown($event, guide.axis, guide)"></div>
+            <div v-for="(gap, index) in guides.gaps" :key="index" class="gap-hint" :class="[gap.axis, { equal: gap.equal }]" :style="gapStyle(gap)">
+              <span>{{ round(gap.end - gap.start) }} mm</span>
+            </div>
             <div v-if="guides.x !== null" class="snap-guide vertical" :style="{ left: `${guides.x * pxPerMm}px` }"></div>
             <div v-if="guides.y !== null" class="snap-guide horizontal" :style="{ top: `${guides.y * pxPerMm}px` }"></div>
             <!--
@@ -2530,7 +2737,9 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
                 <span v-for="tick in rulerTicksY" :key="`y-${tick.mm}`" class="ruler-tick" :class="{ major: tick.major }" :style="{ top: `${tick.mm * pxPerMm}px` }"><span v-if="tick.major" class="ruler-label">{{ tick.mm }}</span></span>
               </div>
             </template>
-            <div v-if="rulerDrag" data-testid="design-ruler-drag" class="snap-guide" :class="rulerDrag.axis === 'x' ? 'vertical' : 'horizontal'" :style="rulerDrag.axis === 'x' ? { left: `${rulerDrag.position * pxPerMm}px` } : { top: `${rulerDrag.position * pxPerMm}px` }"></div>
+            <div v-if="rulerDrag" data-testid="design-ruler-drag" class="snap-guide" :class="rulerDrag.axis === 'x' ? 'vertical' : 'horizontal'" :style="rulerDrag.axis === 'x' ? { left: `${rulerDrag.position * pxPerMm}px` } : { top: `${rulerDrag.position * pxPerMm}px` }">
+              <span class="guide-position">{{ rulerDrag.axis.toUpperCase() }} {{ rulerDrag.position }} mm</span>
+            </div>
             <div v-if="dropActive" class="drop-hint" aria-hidden="true">松开鼠标，把图片加为图层</div>
           </div>
         </div>
@@ -2541,7 +2750,11 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
           <DesignSurface :design="surfaceDesign" :width="navigator.width" :height="navigator.height" :photos="variablePhotoUrls" :show-editor-only="true" @error="fail" />
           <div class="navigator-viewport" :style="{ left: `${navigator.left}px`, top: `${navigator.top}px`, width: `${navigator.boxWidth}px`, height: `${navigator.boxHeight}px` }"></div>
         </div>
-        <div class="canvas-status"><span>{{ design.artboard.w }} × {{ design.artboard.h }} mm · {{ selected.length ? `已选 ${selected.length} 个图层` : '未选中图层' }}</span><span :class="{ unsaved: dirty }">{{ saveState }}</span></div>
+        <div class="canvas-status">
+          <span>{{ design.artboard.w }} × {{ design.artboard.h }} mm · {{ selected.length ? `已选 ${selected.length} 个图层` : '未选中图层' }}</span>
+          <span v-if="unsafeLayers.length" class="unsafe-layers" data-testid="design-safety-warning" :title="unsafeLayers.join('、')">{{ unsafeLayers.length }} 个图层超出安全区 · {{ unsafeLayers.slice(0, 3).join('、') }}</span>
+          <span :class="{ unsaved: dirty }">{{ saveState }}</span>
+        </div>
         <p class="shortcut-note">Ctrl+V 粘贴截图 / 拖入图片即加图层 · 双击文字直接改字 · Shift / Ctrl 点击多选 · 方向键移动 0.1 mm，Shift 加速 · Alt 拖动暂停吸附 · Ctrl+S 保存</p>
       </div>
       <aside v-if="!focusCanvas" ref="inspectorPanel" class="designer-panel inspector">
@@ -2560,42 +2773,7 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
           </div>
           <div class="gradient-actions"><button :disabled="design.artboard.backgroundPaint.stops.length>=8" @click="changePaintStops('artboard','add')">添加色标</button><button :disabled="design.artboard.backgroundPaint.stops.length<=2" @click="changePaintStops('artboard','remove')">移除中间色标</button></div>
         </div>
-        <details class="guide-panel">
-          <summary>标尺 / 网格 / 参考线 <span>{{ design.guides?.length || 0 }}</span></summary>
-          <label class="inline"><input v-model="rulers" data-testid="design-rulers-panel" type="checkbox"> 显示标尺（可从标尺拖出参考线）</label>
-          <label class="inline"><input v-model="gridVisible" data-testid="design-grid-panel" type="checkbox"> 显示布局网格</label>
-          <div v-if="gridVisible" class="property-grid">
-            <label>间距 mm<input v-model.number="gridSpacing" data-testid="design-grid-spacing" type="number" min="0.5" max="200" step="0.5"></label>
-            <label>细分数<input v-model.number="gridSubdivisions" data-testid="design-grid-subdivisions" type="number" min="1" max="20" step="1"></label>
-          </div>
-          <!--
-            吸附目标按类别各自开关。**网格主格线**只吸主格线不吸次格线：
-            默认间距 10mm、细分数 5 ⇒ 次格线 2mm 一根，而阈值约 1.7mm，
-            吸次格线会让边缘与参考线永远抢不到吸附。次格线是「看的」，主格线才是「对的」。
-          -->
-          <h4>吸附目标</h4>
-          <div class="snap-targets">
-            <label class="inline"><input v-model="snapTargetsOn.artboard" data-testid="design-snap-artboard" type="checkbox"> 画布边缘与中线</label>
-            <label class="inline"><input v-model="snapTargetsOn.guides" data-testid="design-snap-guides" type="checkbox"> 参考线</label>
-            <label class="inline"><input v-model="snapTargetsOn.grid" data-testid="design-snap-grid" type="checkbox"> 网格主格线</label>
-            <label class="inline"><input v-model="snapTargetsOn.layers" data-testid="design-snap-layers" type="checkbox"> 图层边缘与中心</label>
-          </div>
-          <label class="inline"><input v-model="guidesVisible" data-testid="design-guides-visible" type="checkbox"> 显示参考线（隐藏后也不再吸附）</label>
-          <div class="property-grid">
-            <label>方向<select v-model="newGuideAxis" data-testid="design-guide-axis"><option value="x">垂直线（X）</option><option value="y">水平线（Y）</option></select></label>
-            <label>位置 mm<input v-model.number="newGuidePosition" data-testid="design-guide-position" type="number" min="-10000" max="10000" step="0.1"></label>
-          </div>
-          <button data-testid="design-guide-add" :disabled="(design.guides?.length || 0) >= 100" @click="addGuide">添加参考线</button>
-          <div class="guide-list">
-            <div v-for="guide in design.guides || []" :key="`${guide.id}-${inputEpoch}`" :data-guide-id="guide.id" class="guide-row">
-              <span :title="guide.axis === 'x' ? '距左侧的毫米数' : '距顶部的毫米数'">{{ guide.axis.toUpperCase() }}</span>
-              <input data-testid="design-guide-edit-position" type="number" min="-10000" max="10000" step="0.1" :aria-label="`${guide.axis.toUpperCase()}参考线位置，毫米`" :value="guide.position" @change="editGuide(guide.id, $event.target.value)">
-              <small v-if="guideOutside(guide)" class="guide-outside">画布外</small>
-              <button class="icon-button" data-testid="design-guide-delete" aria-label="删除参考线" title="删除参考线" @click="removeGuide(guide.id)"><AppIcon name="trash" :size="15" /></button>
-            </div>
-          </div>
-          <p class="muted">随工程保存；参考线不会出现在打印或 PNG 中。</p>
-        </details>
+        <button class="layout-shortcut" data-testid="layout-shortcut" @click="layoutPanel.open = !layoutPanel.open">布局辅助 · 标尺 / 网格 / 参考线</button>
         </details>
         <template v-if="selected.length">
         <h3>{{ selectedGroup ? '分组属性' : selected.length > 1 ? `多选 ${selected.length} 个图层` : single ? '图层属性' : '排版属性' }}</h3>
@@ -2615,7 +2793,30 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
         <div class="align-grid" role="toolbar" aria-label="对齐图层">
           <button v-for="item in [['left','靠左'],['center','水平居中'],['right','靠右'],['top','靠上'],['middle','垂直居中'],['bottom','靠下']]" :key="item[0]" :disabled="!editable.length" :title="item[1]" @click="align(item[0])"><AppIcon :name="`align-${item[0]}`" :size="14" /> {{ item[1] }}</button>
         </div>
-        <p v-if="!single && !selectedGroup" class="muted">{{ selected.length > 1 ? '按选中且未锁定的图层或整组外框对齐。' : '选中图层后编辑属性。单个图层或单组按画布对齐。' }}</p>
+        <div class="arrange-actions property-grid">
+          <button data-testid="design-array" :disabled="!layoutReady || busy" title="将整个选区作为一份，按行列复制" @click="openArray(false)">阵列复制…</button>
+          <button v-if="unitsSelected.length > 1" data-testid="design-matrix" :disabled="!layoutReady || busy" title="每个图层或完整分组占一格" @click="openArray(true)">矩阵排列…</button>
+        </div>
+        <p v-if="!layoutReady" class="muted">阵列与分布需要选择未锁定的图层或完整分组。</p>
+        <template v-else-if="unitsSelected.length > 1">
+          <div class="property-grid arrange-actions">
+            <button v-for="axis in ['x','y']" :key="axis" :data-testid="`design-distribute-${axis}`"
+              :disabled="!fixedDistribution && unitsSelected.length < 3" @click="distribute(axis)">{{ axis === 'x' ? '水平' : '垂直' }}{{ fixedDistribution ? '排列' : '均分间距' }}</button>
+          </div>
+          <div class="distribution-gap">
+            <label class="inline"><input v-model="fixedDistribution" type="checkbox" data-testid="design-fixed-distribution"> 指定间距 mm</label>
+            <input v-if="fixedDistribution" v-model.number="distributionGap" data-testid="design-distribution-gap" aria-label="指定间距，毫米" type="number" min="0" step="0.1">
+          </div>
+          <p class="muted">{{ fixedDistribution ? '从最左或最上方对象开始排列。' : '选中至少三个对象，保持两端位置均分空隙。' }}</p>
+          <template v-if="!hasSelectedGroup && !selected.some(layer => layer.type === 'line')">
+            <div class="align-grid">
+              <button data-testid="design-match-width" @click="matchSize('width')">等宽</button>
+              <button data-testid="design-match-height" @click="matchSize('height')">等高</button>
+              <button data-testid="design-match-size" @click="matchSize('both')">等尺寸</button>
+            </div>
+            <p class="muted">尺寸以「{{ selected.find(layer => layer.id === selectedIds[0])?.name }}」为准。</p>
+          </template>
+        </template>
         <template v-if="single">
           <p v-if="groupForLayer(design, single.id)" class="muted">正在单独编辑组内成员。属性、复制和删除只作用于所选成员；点击组名或画布可选择整组。</p>
           <p v-if="singleBlocked" class="locked-note">该图层或同组成员已锁定，请在图层列表解锁后编辑。</p>
@@ -2756,6 +2957,44 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
         </template>
         </template>
       </aside>
+    </div>
+    <div v-if="showArray" class="export-mask" @click.self="showArray = false">
+      <section ref="arrayDialog" data-testid="design-array-dialog" class="export-dialog array-dialog" role="dialog" aria-modal="true" tabindex="-1" aria-labelledby="array-heading" @input="arrayError = ''">
+        <h3 id="array-heading">{{ arraySettings.arrange ? '矩阵排列' : '阵列复制' }}</h3>
+        <p>{{ arraySettings.arrange ? '按图层从底到顶的顺序排列，每组占一格，保留原图层数量。' : '整个选区为一份，行列数包含原件。应用后可一次撤销。' }}</p>
+        <label>定位方式
+          <select v-model="arraySettings.mode" data-testid="design-array-mode">
+            <option value="page">均分画布，格内居中</option>
+            <option value="origin">从选区左上角开始，保持原尺寸</option>
+          </select>
+        </label>
+        <div class="property-grid">
+          <label>列数<input v-model.number="arraySettings.columns" data-testid="design-array-columns" type="number" min="1" :max="MAX_GRID_COUNT"></label>
+          <label>行数<input v-model.number="arraySettings.rows" data-testid="design-array-rows" type="number" min="1" :max="MAX_GRID_COUNT"></label>
+          <template v-if="arraySettings.mode === 'page'">
+            <label>边距 mm<input v-model.number="arraySettings.margin" data-testid="design-array-margin" type="number" min="0" step="0.1"></label>
+            <label>格间距 mm<input v-model.number="arraySettings.gap" data-testid="design-array-gap" type="number" min="0" step="0.1"></label>
+          </template>
+          <template v-else>
+            <label>水平 mm<input v-model.number="arraySettings.gapX" data-testid="design-array-gap-x" type="number" min="0" step="0.1"></label>
+            <label>垂直 mm<input v-model.number="arraySettings.gapY" data-testid="design-array-gap-y" type="number" min="0" step="0.1"></label>
+          </template>
+        </div>
+        <label v-if="arraySettings.mode === 'page'" class="inline"><input v-model="arraySettings.fit" data-testid="design-array-fit" type="checkbox"> 等比缩放以适应每格</label>
+        <div v-if="arrayPreview.slots" class="array-preview">
+          <svg :viewBox="`0 0 ${design.artboard.w} ${design.artboard.h}`" role="img" aria-label="排列范围预览">
+            <rect width="100%" height="100%" fill="var(--paper-card)" />
+            <rect v-for="(slot,i) in arrayPreview.slots" :key="i" :x="slot.x" :y="slot.y" :width="slot.w" :height="slot.h"
+              fill="var(--cinnabar-soft)" stroke="var(--cinnabar)" vector-effect="non-scaling-stroke" />
+          </svg>
+          <p>{{ arrayPreview.slots.length }} 个位置 · 新增 {{ arrayPreview.added }} 个图层<br>每格 {{ round(arrayPreview.width) }} × {{ round(arrayPreview.height) }} mm</p>
+        </div>
+        <p v-if="arrayPreview.error || arrayError" class="export-error" role="alert">{{ arrayPreview.error || arrayError }}</p>
+        <div class="export-actions">
+          <button @click="showArray = false">取消</button>
+          <button data-testid="design-array-apply" class="primary" :disabled="!arrayPreview.options || busy" @click="applyArray">应用排列</button>
+        </div>
+      </section>
     </div>
     <div v-if="showExport" class="export-mask" @click.self="!busy && (showExport = false)">
       <section data-testid="design-export-dialog" class="export-dialog" role="dialog" aria-modal="true" aria-labelledby="export-heading">
@@ -3082,7 +3321,10 @@ h3 span { font-weight: 400; font-size: 10px; color: var(--stone); } h4 { font-si
 .canvas-toolbar::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 6px; }
 .order-button { display: inline-flex; align-items: center; justify-content: center; gap: 3px; }
 .toolbar-spacer { flex: 1; }
-.canvas-scroll { overflow-x: hidden; overflow-y: auto; min-height: 410px; height: calc(100vh - 315px); max-height: 860px; padding: 30px; padding-right: calc(30px + var(--inspector-reserve)); background-color: var(--line); background-image: radial-gradient(var(--stone) .6px, transparent .6px); background-size: 12px 12px; }
+.canvas-scroll { overflow-x: hidden; overflow-y: auto; min-height: 410px; height: calc(100vh - 315px); max-height: 860px; padding: calc(30px + var(--bleed-space)); padding-right: calc(30px + var(--inspector-reserve) + var(--bleed-space)); background-color: var(--line); background-image: radial-gradient(var(--stone) .6px, transparent .6px); background-size: 12px 12px; }
+.unsafe-layers { color: var(--warn); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 50%; }
+.canvas-scroll .ruler-h { bottom: calc(100% + var(--bleed-space)); }
+.canvas-scroll .ruler-v { right: calc(100% + var(--bleed-space)); }
 .canvas-horizontal-scroll { height: 20px; margin-right: var(--inspector-reserve); overflow-x: scroll; overflow-y: hidden; background: var(--paper-card); border: 1px solid var(--line); box-sizing: border-box; scrollbar-color: var(--stone) var(--paper-card); }
 .canvas-horizontal-track { height: 1px; pointer-events: none; }
 .canvas-horizontal-scroll::-webkit-scrollbar { height: 14px; }
@@ -3116,13 +3358,27 @@ h3 span { font-weight: 400; font-size: 10px; color: var(--stone); } h4 { font-si
 .resize-handle.corner-nw { left: -6px; top: -6px; cursor: nwse-resize; }
 .resize-handle.line-resize-handle { top: 50%; right: -6px; transform: translateY(-50%); cursor: ew-resize; }
 .snap-guide { position: absolute; pointer-events: none; z-index: 10; }
+.guide-position { position: absolute; top: 4px; left: 4px; font-size: 11px; padding: 3px 6px; border-radius: 4px; background: #a62770; color: white; white-space: nowrap; }
 .snap-guide.vertical { top: 0; bottom: 0; border-left: 1px dashed #d02775; } .snap-guide.horizontal { left: 0; right: 0; border-top: 1px dashed #d02775; }
 .persistent-guide { position: absolute; pointer-events: none; z-index: 9; }
 .persistent-guide.vertical { top: 0; bottom: 0; border-left: 1px solid #2689c9; }
 .persistent-guide.horizontal { left: 0; right: 0; border-top: 1px solid #2689c9; }
+.persistent-guide.movable { pointer-events: auto; touch-action: none; }
+.persistent-guide.movable::before { content: ''; position: absolute; inset: -2px; }
+.persistent-guide.movable.vertical { cursor: ew-resize; }
+.persistent-guide.movable.horizontal { cursor: ns-resize; }
+.gap-hint { position: absolute; pointer-events: none; z-index: 11; background: currentColor; color: #a62770; }
+.gap-hint.equal { color: #107266; }
+.gap-hint.x { height: 1px; }
+.gap-hint.y { width: 1px; }
+.gap-hint span { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); border-radius: 3px; padding: 2px 4px; font-size: 10px; white-space: nowrap; background: white; border: 1px solid currentColor; }
 /* 布局网格：只画在画布内，pointer-events:none 保证它不吃任何鼠标事件。
    线的疏密与颜色全由 inline 的 backgroundImage 给出（见 gridOverlayStyle）。 */
-.grid-overlay { position: absolute; inset: 0; pointer-events: none; }
+.grid-overlay { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.grid-overlay i { position: absolute; background: rgba(38,137,201,.6); }
+.grid-x { width: 1px; }
+.grid-y { height: 1px; }
+.grid-cell-size { display: block; margin: 6px 0; color: var(--ink-2); font-size: 11px; }
 /*
  * 标尺贴在画布**外缘**（bottom/right: 100%），与画布共用同一个 pxPerMm。
  * overflow:hidden 让超出画布末缘的半格刻度不至于糊出边界；crosshair 提示「这里可以拖」。
@@ -3170,7 +3426,24 @@ h3 span { font-weight: 400; font-size: 10px; color: var(--stone); } h4 { font-si
 label.inline { display: flex; flex-direction: row; align-items: center; gap: 4px; font-size: 11px; margin: 0; }
 label.inline input { width: auto; margin: 3px; } .inspector label.inline, .tools-panel label.inline { margin: 8px 0; }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; } fieldset:disabled { opacity: .55; }
-.guide-panel { padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); margin: 14px 0; }
+.guide-panel { flex: none; }
+.guide-panel > summary { display: flex; align-items: center; gap: 5px; list-style: none; padding: 6px 8px; border: 1px solid var(--line-strong); border-radius: 5px; }
+.guide-panel[open] > summary { background: var(--cinnabar-soft); color: var(--accent-ink); border-color: var(--cinnabar); }
+.layout-menu { position: absolute; top: 51px; left: clamp(0px, 20%, max(0px, 100% - var(--inspector-reserve) - 296px)); width: 292px; max-width: 100%; max-height: min(calc(100% - 65px), 65vh); overflow: auto; overscroll-behavior: contain; z-index: 45; padding: 13px; border-radius: 9px; border: 1px solid var(--line-strong); background: var(--paper-card); box-shadow: 0 8px 28px #0003; color: var(--ink); font-size: 12px; }
+.layout-menu label:not(.inline) { display: flex; flex-direction: column; gap: 4px; font-size: 11px; margin: 5px 0; color: var(--ink-2); }
+.layout-menu input:not([type="checkbox"]), .layout-menu select, .array-dialog input:not([type="checkbox"]), .array-dialog select { min-width: 0; width: 100%; border: 1px solid var(--line-strong); border-radius: 5px; background: var(--input-bg); color: var(--ink); padding: 6px; font-size: 12px; }
+.layout-menu fieldset { padding: 0; margin: 0; min-width: 0; border: 0; }
+.layout-menu button { padding: 6px; font-size: 11px; }
+.layout-menu small { display: block; color: var(--ink-2); margin-top: 5px; line-height: 1.55; font-size: 11px; }
+.layout-menu .layout-warning { color: var(--warn); }
+.layout-menu .grid-cell-size { color: var(--accent-ink); font-weight: 600; }
+.layout-section { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.layout-row, .distribution-gap { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.distribution-gap input[type=number] { width: 76px; }
+.snap-settings, .arrange-actions, .layout-shortcut { margin-top: 8px; }
+.arrange-actions button, .layout-shortcut { font-size: 11px; padding: 7px 3px; }
+.arrange-actions button:only-child { grid-column: 1 / -1; }
+.layout-shortcut { width: 100%; }
 .guide-panel summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--ink); }
 .guide-panel summary span { margin-left: 6px; font-weight: 400; color: var(--stone); }
 .guide-list { margin-top: 8px; max-height: 170px; overflow: auto; }
@@ -3185,6 +3458,13 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; } fieldset:disabled {
 .export-dialog .export-dimensions { font-size: 14px; font-weight: 600; color: var(--ink); padding: 10px 12px; background: var(--paper); border-radius: 6px; margin: 18px 0 12px; }
 .export-dialog .export-error { color: var(--warn); background: var(--warn-soft); padding: 8px 10px; border-radius: 5px; }
 .export-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
+.array-dialog { max-height: 90vh; overflow: auto; outline: none; }
+.array-dialog label:not(.inline) { margin: 5px 0; gap: 6px; }
+.array-dialog label.inline { margin: 10px 0; }
+.array-dialog input[type=number] { width: 85px; }
+.array-dialog select { width: 74%; }
+.array-preview { display: flex; align-items: center; justify-content: space-around; background: var(--paper); margin-top: 12px; padding: 12px; border-radius: 8px; }
+.array-preview svg { width: 130px; height: 110px; }
 /* 导入检查页：字体冲突要逐条给处理方式，比导出对话框宽一些，内容多了自己滚 */
 .package-import { width: 520px; max-height: 84vh; overflow: auto; }
 .psd-report { margin: 14px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; }

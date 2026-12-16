@@ -288,6 +288,13 @@ async function run() {
     assert.match(built.html, /object-fit:contain;object-position:20% 40%/)
     assert.ok(built.html.indexOf('data-design-layer="under"') < built.html.indexOf('data-design-layer="portrait"'))
     assert.ok(built.html.indexOf('data-design-layer="portrait"') < built.html.indexOf('data-design-layer="over"'))
+    const overprint = templates.saveTemplate({ ...base, name: '人像套打', overprint: true })
+    const ink = print.buildBatchHtml(args.datasetId, overprint.id, [0, 1, 4])
+    for (const html of [ink.html, ink.snapshotHtml]) {
+      assert.equal((html.match(/data-photo-column=/g) || []).length, 3)
+      assert.doesNotMatch(html, /data-design-layer="(under|over)"/)
+      assert.match(html, /object-fit:contain;object-position:20% 40%/)
+    }
     assert.throws(() => print.buildBatchHtml(args.datasetId, tpl.id), /第 3 行/)
     const grid = templates.saveTemplate({ ...base, name: '拼版', pageSize: 'a4-portrait', layout: { mode: 'grid', itemW: 90, itemH: 60 } })
     assert.equal((print.buildBatchHtml(args.datasetId, grid.id, [0, 1, 4]).html.match(/data-photo-column=/g) || []).length, 3)

@@ -226,6 +226,7 @@ contextBridge.exposeInMainWorld('printpress', {
   printValidate: (payload) => invoke('print:validate', payload),
     printPhotoPreflight: (payload) => invoke('print:photoPreflight', payload),
   printGenerate: (payload) => invoke('print:generate', payload),
+  listPrinters: () => invoke('print:listPrinters'),
   printExportPdf: (payload) => invoke('print:exportPdf', payload),
   printExportImages: (payload) => invoke('print:exportImages', payload),
   printSend: (payload) => invoke('print:send', payload),

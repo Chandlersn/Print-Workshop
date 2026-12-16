@@ -108,6 +108,53 @@ check('渲染步长与吸附目标出自同一份算术，界面不自己重算 
   assert.ok(!/gridSpacing\.value \/|spacing \/ sub/.test(view), '界面不许自己写第二份「间距 / 细分数」')
 })
 
+check('均分按列分宽、按行分高，画布换向后重新计算', () => {
+  const cell = (w, h, columns, rows) => {
+    const grid = aids.dividedGrid({ w, h }, columns, rows)
+    return [grid.spacingX, grid.spacingY]
+  }
+  assert.deepEqual(cell(210, 297, 3, 2), [70, 148.5])
+  assert.deepEqual(cell(297, 210, 3, 2), [99, 105])
+  assert.deepEqual(cell(100, 200, '', -3), [100, 200])
+  assert.equal(aids.gridCount(2.7), 3)
+  assert.equal(aids.gridCount(10000), aids.MAX_GRID_COUNT)
+})
+check('边距和格间距两边均可吸附，转换跳过重复、外缘和次格线', () => {
+  const artboard = { w: 100, h: 70 }
+  const grid = aids.dividedGrid(artboard, 2, 2, 10, 4)
+  const edges = aids.gridEdges(artboard, grid)
+  assert.deepEqual(edges, { x: [10, 48, 52, 90], y: [10, 33, 37, 60] })
+  assert.deepEqual(aids.snapTargets({ artboard, enabled: { artboard: false, grid: true }, grid }), edges)
+  assert.equal(aids.dividedGrid(artboard, 2, 2, 35, 4), null)
+  assert.equal(aids.dividedGrid(artboard, 2, 2, 0, -1), null)
+  const fixed = aids.gridEdges(artboard, { spacing: 25 })
+  assert.deepEqual(aids.missingGridGuides(artboard, fixed, [{ axis: 'x', position: 25 }]), [
+    { axis: 'x', position: 50 }, { axis: 'x', position: 75 },
+    { axis: 'y', position: 25 }, { axis: 'y', position: 50 },
+  ])
+})
+check('拖动只显示同排最近邻的实际间距，优先保留已有的吸附', () => {
+  const moving = { x: 20, y: 10, w: 10, h: 10 }
+  const others = [{ ...moving, x: 0 }, { ...moving, x: 40 }, { ...moving, x: 5, y: 40 }]
+  const snapped = { x: null, y: null, dx: 0.6, dy: 0 }
+  const result = aids.measureGaps(moving, others, snapped, 1)
+  assert.ok(near(result.dx, 0))
+  assert.deepEqual(result.gaps.map(g => [g.axis, g.end - g.start, g.equal]), [['x', 10, true], ['x', 10, true]])
+  assert.equal(aids.measureGaps(moving, others, snapped, 0.1).dx, 0.6)
+  assert.equal(aids.measureGaps(moving, others, { ...snapped, x: 20.6 }, 1).dx, 0.6)
+  assert.deepEqual(aids.measureGaps(moving, [], snapped, 1).gaps, [])
+})
+check('均分吸附和画面共用间距，除不尽也能对齐末缘', () => {
+  const artboard = { w: 100, h: 75 }
+  const grid = aids.dividedGrid(artboard, 3, 2)
+  const enabled = { artboard: false, grid: true }
+  const targets = aids.snapTargets({ artboard, enabled, grid })
+  assert.deepEqual(targets, { x: [0, 33.3333, 66.6667, 100], y: [0, 37.5, 75] })
+  const snap = aids.computeSnap({ moving: { x: 34, y: 37, w: 10, h: 10 }, targets, threshold: 1 })
+  assert.equal(snap.x, 33.3333)
+  assert.equal(snap.y, 37.5)
+})
+
 console.log('== 3. 吸附目标：四类各自开关，关掉就真的不吸 ==')
 check('缺省值：网格关、其余三类开（与加开关之前的行为逐字一致）', () => {
   assert.deepEqual({ ...aids.DEFAULT_SNAP_TARGETS }, { artboard: true, guides: true, grid: false, layers: true })
@@ -248,17 +295,17 @@ check('那四个开关真的接进了吸附求解，不是只摆了几个复选�
   assert.ok(/enabled: snapTargetsOn/.test(body), 'snapDelta 必须把四类开关交给纯模块')
   assert.ok(/computeSnap\(/.test(body) && /threshold: SNAP_PX \/ pxPerMm\.value/.test(body), '走纯模块求解，且阈值按像素口径换算')
   assert.ok(/guides: visibleGuides\.value/.test(body), '参考线目标只取可见的那些（隐藏的参考线也不该还能吸）')
-  assert.ok(/grid: \{ spacing: Number\(gridSpacing\.value\) \}/.test(body), '网格目标用界面上的间距设置，不另取一份')
+  assert.ok(/grid: activeGrid\.value/.test(body) && /if \(!gridVisible\.value\) return null/.test(view), '网格只使用当前可见的布局')
 })
 check('拖出参考线：拖动过程只画预览，松手才落一条（撤销栈不会被几十条中间态冲爆）', () => {
   const view = read('src/views/BackgroundDesignerView.vue')
   const body = (name, next) => view.slice(view.indexOf(`function ${name}(`), view.indexOf(`function ${next}(`))
   const move = body('rulerPointerMove', 'rulerPointerUp')
   assert.ok(!/commit\(/.test(move), 'pointermove 里不许 commit')
-  assert.ok(/rulerDrag\.value = /.test(move), '拖动只更新预览')
+  assert.ok(/rulerDrag\.value\.position = /.test(move), '拖动只更新预览')
   assert.ok(/commit\(/.test(body('rulerPointerUp', 'rulerPointerCancel')), 'pointerup 才落成参考线')
   // 参考线数量上限与领域层一致，超了要明确报错而不是静默不落
-  assert.ok(/>=\s*100/.test(body('rulerPointerUp', 'rulerPointerCancel')), '超过 100 条要拦下来')
+  assert.ok(/>=\s*LIMITS\.guides/.test(body('rulerPointerUp', 'rulerPointerCancel')), '达到工程参考线上限要拦下来')
 })
 check('标尺挂在画布**外缘**，开标尺不会把画布挤小（I-34 的同类教训）', () => {
   const view = read('src/views/BackgroundDesignerView.vue')

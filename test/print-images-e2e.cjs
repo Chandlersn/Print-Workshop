@@ -116,6 +116,17 @@ async function main() {
   } finally { session.close() }
   const tpl = templates.saveTemplate({ name: 'PNG 20 rows review', datasetId: ds.id, pageSize: template.pageSize,
     background: 'print-bg/review.png', fields: [{ column: '姓名', label: '姓名', x: 30, y: 45, fontSize: 14 }] })
+  const qrTemplate = templates.saveTemplate({ name: '条件二维码', datasetId: ds.id, pageSize: { id: 'custom', w: 80, h: 60 },
+    fields: [{ column: '姓名', kind: 'qr', qrSize: 30, qrPrefix: '签到-000', x: 25, y: 25,
+      when: { column: '编号', op: 'eq', value: '2' } }] })
+  const qrFile = path.join(output, 'variable-qr.png')
+  const qrHtml = print.buildBatchHtml(ds.id, qrTemplate.id, [1]).html
+  await printer.exportPng(qrHtml, qrFile, { widthMm: 80, heightMm: 60, dpi: 300 })
+  const qrImage = nativeImage.createFromPath(qrFile)
+  const qrSize = qrImage.getSize()
+  const decoded = require('jsqr')(new Uint8ClampedArray(qrImage.toBitmap()), qrSize.width, qrSize.height)
+  check(decoded?.data === '签到-000Review2' && !print.buildBatchHtml(ds.id, qrTemplate.id, [0]).html.includes('data-qr='),
+    '300dpi 实际 PNG 可扫码还原中文前缀、前导零和行值，条件不匹配时隐藏')
   async function apiExport(t, d, name, rows, dpi = 150, fields) {
     const directory = path.join(output, name)
     const progress = []
@@ -205,7 +216,7 @@ async function main() {
   }
 
   mod('store').saveJson('settings', { onboarded: true })
-  const legacy = { ...templates.getTemplate(tpl.id), id: 'legacy-unbound', name: '旧版未绑定模板', datasetId: '' }
+  const legacy = { ...templates.getTemplate(tpl.id), id: 'legacy-unbound', name: '旧版未绑定模板', datasetId: '', overprint: true }
   mod('store').saveJson('templates', [...mod('store').loadJson('templates'), legacy])
   print.createJob({ datasetId: ds.id, datasetName: ds.name, templateId: legacy.id, templateName: legacy.name,
     mode: 'pdf', status: 'ok', recordCount: 1, totalRows: 20, partial: true, selection: [0], selectionIds: [ds.recordIds[0]] })
@@ -213,6 +224,15 @@ async function main() {
     mode: 'pdf', status: 'ok', recordCount: 20, historyRows: print.buildBatchHtml(ds.id, tpl.id, null, { forBatches: true }).historyRows,
     snapshotHtml: '<html>review</html>' })
   mod('ipc').registerIpc()
+  // 只记录试打请求，绝不打开系统打印对话框或发送纸张。
+  const trialRequests = []
+  ipcMain.removeHandler('print:send')
+  ipcMain.handle('print:send', (_event, payload) => api.call('print:send', payload, {
+    allowWrite: true, printer: { sendToPrinter: async (html, opts) => {
+      trialRequests.push({ ...payload, html, opts })
+      return { ok: true }
+    } },
+  }))
   ipcMain.handle('app:meta', () => ({ version: 'review', links: {} }))
   const ui = new BrowserWindow({ show: false, width: 1280, height: 900, webPreferences: {
     preload: path.join(CODE, 'electron/preload.cjs'), sandbox: false, contextIsolation: true, offscreen: true, backgroundThrottling: false } })
@@ -220,7 +240,8 @@ async function main() {
   const evaluate = code => ui.webContents.executeJavaScript(code).catch(err => { throw Error(err.message + '\n' + code) })
   async function waitFor(code, label) {
     for (let i = 0; i < 200; i++) { if (await evaluate(code)) return; await new Promise(r => setTimeout(r, 50)) }
-    const status = await evaluate(`[...document.querySelectorAll('.modal-title,.toast,.range-count')].map(el => el.textContent.trim()).join(' / ')`)
+    const status = await evaluate(`[...document.querySelectorAll('.modal-title,.toast,.range-count,dialog[open],.draft-banner,.notice')].map(el => el.textContent.trim()).join(' / ')`)
+    fs.writeFileSync(path.join(output, 'timeout.png'), (await ui.webContents.capturePage()).toPNG())
     throw new Error('UI timeout: ' + label + ' (' + status + ')')
   }
   await ui.loadURL(pathToFileURL(path.join(CODE, 'dist/index.html')).href)
@@ -231,9 +252,33 @@ async function main() {
   await waitFor(`document.querySelector('.gd-body')?.textContent.includes('批量输出')`, 'offline guide')
   await evaluate(`document.querySelector('[data-testid="guide-close"]').click()`)
   check(true, 'file:// loads the user guide on demand')
+  await evaluate(`document.querySelectorAll('.nav-label')[3].click()`)
+  await waitFor(`!!document.querySelector('[data-testid="header-new-template"]')`, '普通模板草稿')
+  await evaluate(`document.querySelector('[data-testid="header-new-template"]').click()`)
+  await waitFor(`!!document.querySelector('.name-input')`, '模板名称输入框')
+  await evaluate(`(() => {const el=document.querySelector('.name-input'); el.value='保留的普通草稿'; el.dispatchEvent(new Event('input'))})()`)
   await evaluate(`document.querySelectorAll('.nav-label')[4].click()`)
   await waitFor(`!!document.querySelector('.history-trigger')`, 'history button')
   check(await evaluate(`!document.querySelector('.history-modal') && !document.querySelector('.job-table')`), 'history list absent from print center document flow by default')
+  const quick = `[...document.querySelectorAll('[data-testid="bundle-quick"]:enabled')].find(el=>el.parentElement.textContent.includes('review.csv'))`
+  await waitFor(`!!${quick}`, '打印中心自动发现两份模板共用的名单')
+  fs.writeFileSync(path.join(output, 'bundle-quick.png'), (await ui.webContents.capturePage()).toPNG())
+  await evaluate(`document.querySelector('.template-picker .cs-trigger').click()`)
+  await waitFor(`!!document.querySelector('.template-picker .cs-option .print-flag')`, '打印模板条目显示标记')
+  const flagFor = name => `[...document.querySelectorAll('.template-picker .cs-option')].find(el=>el.textContent.includes(${JSON.stringify(name)}))?.querySelector('.print-flag')`
+  check(await evaluate(`${flagFor(tpl.name)}?.textContent === '印' && ${flagFor(qrTemplate.name)}?.title.includes('姓名') &&
+    !${flagFor(legacy.name)} && document.querySelector('.template-picker .template-issue')?.textContent === '需检查'`),
+    '文字与二维码模板标出当前表格，未绑定名单的模板只显示提醒')
+  await new Promise(resolve => setTimeout(resolve, 180))
+  fs.writeFileSync(path.join(output, 'template-flags.png'), (await ui.webContents.capturePage()).toPNG())
+  await evaluate(`document.querySelector('.template-picker .cs-trigger').click()`)
+  await evaluate(`${quick}.click()`)
+  const selectedTemplates = `[...document.querySelectorAll('[data-testid="bundle-check"]:checked')].map(el=>el.closest('article').dataset.template)`
+  await waitFor(`${selectedTemplates}.length===2`, '从名单快捷入口直接显示两个模板')
+  check(await evaluate(`document.querySelector('.template-picker .cs-trigger .print-flag')?.textContent === '印'`), '选中的模板保留单字印标记')
+  check(await evaluate(`${selectedTemplates}.includes('${tpl.id}') && ${selectedTemplates}.includes('${qrTemplate.id}') &&
+    !!document.querySelector('[data-testid="bundle-review"]:enabled')`), '两份可用模板已勾选，直接确认即可预览')
+  await evaluate(`document.querySelector('[data-testid="bundle-close"]').click()`)
   await evaluate(`document.querySelector('.history-trigger').click()`)
   await waitFor(`!!document.querySelector('.history-modal .job-table')`, 'history dialog')
   check(await evaluate(`getComputedStyle(document.querySelector('.history-mask')).position==='fixed'`), 'history opens in fixed overlay, not preview layout')
@@ -271,6 +316,32 @@ async function main() {
   await waitFor(`document.querySelector('.modal-title')?.textContent.includes('打印前校验') && document.querySelector('.range-count')?.textContent.includes('本次 1 人')`, 'legacy reprint restores the selected person')
   check(await evaluate(`!document.querySelector('.history-modal')`), '旧版未绑定模板重打恢复历史名单和原选人员')
   await evaluate(`Array.from(document.querySelectorAll('.modal-actions button')).find(el=>el.textContent==='返回补全').click()`)
+  const previewPage = `document.querySelector('.preview-frame')?.contentDocument?.querySelector('.page')`
+  const press = id => evaluate(`document.querySelector('[data-testid="${id}"]').click()`)
+  const fieldInput = (selector, value) => evaluate(`(() => {
+    const el=document.querySelector(${JSON.stringify(selector)})
+    el.value=${JSON.stringify(value)}
+    el.dispatchEvent(new Event('input',{bubbles:true}))
+    el.dispatchEvent(new Event('change',{bubbles:true}))
+  })()`)
+  const sheet = `${previewPage}?.querySelector('.sheet-content')`
+  await waitFor(`!!document.querySelector('[data-testid="print-toggle-paper"]:enabled') && !!${previewPage} && getComputedStyle(${previewPage}).backgroundImage!=='none'`, '套打对照预览显示底图')
+  await evaluate(`document.querySelector('[data-testid="print-calibration"] summary').click()`)
+  await press('calibration-move-0')
+  await waitFor(`!!document.querySelector('.paper-frame') && ${sheet}?.style.left==='-0.5mm'`, '套打时纸面分层，墨迹立即左移半毫米')
+  await press('calibration-move-3')
+  check(await evaluate(`${sheet}.style.top==='0.5mm' && document.querySelector('[data-testid="calibration-target"]').style.marginTop==='11px' && !document.querySelector('.paper-frame').srcdoc.includes('class="sheet-content"')`), '纸面保持原位，放大定位图和墨迹同步移动')
+  const compareKey = type => evaluate(`document.querySelector('[data-testid="calibration-compare"]').dispatchEvent(new KeyboardEvent('${type}',{key:' ',bubbles:true}))`)
+  await compareKey('keydown')
+  check(await evaluate(`${sheet}.style.left==='0mm' && ${sheet}.style.top==='0mm'`), '按住对照暂时回到原位')
+  await compareKey('keyup')
+  check(await evaluate(`${sheet}.style.left==='-0.5mm' && ${sheet}.style.top==='0.5mm'`), '松开对照还原偏移')
+  await press('calibration-reset')
+  await waitFor(`!document.querySelector('.paper-frame') && !!document.querySelector('[data-testid="print-toggle-paper"]:enabled')`, '套打归零')
+  await evaluate(`document.querySelector('[data-testid="print-calibration"] summary').click()`)
+  await evaluate(`document.querySelector('[data-testid="print-toggle-paper"]').click()`)
+  await waitFor(`!!${previewPage} && getComputedStyle(${previewPage}).backgroundImage==='none'`, '切到预印纸实际出片')
+  check(await evaluate(`!!${previewPage}.querySelector('.pf')`), '套打切到仅看出片时保留名单字段并隐藏纸面图案')
   await evaluate(`document.querySelector('.history-trigger').click()`)
   await waitFor(`!!document.querySelector('.history-modal .row-actions')`, 'history reopened after legacy reprint')
   await evaluate(`Array.from(document.querySelectorAll('.history-modal .row-actions button')).find(el => el.textContent==='重打').click()`)
@@ -279,16 +350,251 @@ async function main() {
   await evaluate(`Array.from(document.querySelectorAll('.modal-actions button')).find(el=>el.textContent==='返回补全').click()`)
   await waitFor(`!!document.querySelector('.preview-frame') && !!document.querySelector('.range-count')`, 'print preview')
   dataset.updateCell(ds.id, 0, '姓名', 'Review1')
+  const setControl = (id, value) => evaluate(`(() => {
+    const el=document.querySelector('[data-testid="calibration-${id}"]')
+    el.value = ${JSON.stringify(value)}
+    el.dispatchEvent(new Event('input', { bubbles:true }))
+    el.dispatchEvent(new Event('change', { bubbles:true }))
+  })()`)
+  await evaluate(`document.querySelector('[data-testid="print-calibration"] summary').click()`)
+  await waitFor(`!!document.querySelector('[data-testid="print-preview-next"]:enabled')`, '能翻到第二张纸')
+  await press('print-preview-next')
+  await press('calibration-measure')
+  await fieldInput('[data-testid="measured-x"]', 2)
+  await fieldInput('[data-testid="measured-y-direction"]', -1)
+  await fieldInput('[data-testid="measured-y"]', 1)
+  await press('apply-correction')
+  await waitFor(`${sheet}?.style.left==='-2mm' && ${sheet}?.style.top==='1mm'`, '实物偏右 2 mm、偏上 1 mm 时反向修正')
+  await press('calibration-measure')
+  await fieldInput('[data-testid="measured-x"]', 0.5)
+  await press('apply-correction')
+  check(await evaluate(`${sheet}.style.left==='-2.5mm' && ${sheet}.style.top==='1mm'`), '第二次实测只补偿余下偏差')
+  const dragPoint = await evaluate(`(() => {
+    const el = document.querySelector('[data-testid="calibration-target"]')
+    el.scrollIntoView({ block:'center' })
+    const r = el.getBoundingClientRect()
+    return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)}
+  })()`)
+  ui.webContents.sendInputEvent({ type: 'mouseMove', ...dragPoint })
+  ui.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...dragPoint })
+  ui.webContents.sendInputEvent({ type: 'mouseMove', x: dragPoint.x + 22, y: dragPoint.y + 22, modifiers: ['leftButtonDown'] })
+  ui.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, x: dragPoint.x + 22, y: dragPoint.y + 22 })
+  await waitFor(`${sheet}?.style.left==='-1.5mm' && ${sheet}?.style.top==='2mm'`, '拖动印迹一格，横向纵向均移动 1 mm')
+  await setControl('name', '验收打印机')
+  await setControl('x', -21)
+  check(await evaluate(`document.querySelector('[data-testid="calibration-save"]').disabled`), '校准值越界时不可保存')
+  await setControl('x', -2)
+  await setControl('y', 1.5)
+  await waitFor(`${sheet}?.style.left==='-2mm' && ${sheet}?.style.top==='1.5mm'`, '直接输入无需保存即生效')
+  await press('calibration-save')
+  const shifted = `!!${previewPage}?.querySelector('.sheet-content')`
+  await waitFor(shifted, '应用校准后预览整页移动')
+  await press('calibration-reset')
+  await waitFor(`!!${previewPage} && !(${shifted})`, '归零恢复模板坐标')
+  await setControl('profile', '验收打印机')
+  await waitFor(`${shifted} && !!document.querySelector('[data-testid="calibration-trial"]:enabled')`, '选取方案恢复偏移')
+  fs.writeFileSync(path.join(output, 'calibration.png'), (await ui.webContents.capturePage()).toPNG())
+  const statsBeforeTrial = await evaluate(`document.querySelector('[data-testid="print-dataset-stats"]').textContent`)
+  await press('calibration-trial')
+  await waitFor(`document.querySelector('.toast')?.textContent.includes('已提交试打')`, '试打单页反馈')
+  const trial = trialRequests[0]
+  check(trialRequests.length === 1 && trial.trial && trial.rows.join() === '1' && trial.printOffset.x === -2 && trial.printOffset.y === 1.5 &&
+    trial.html.includes('Review2') && !trial.html.includes('Review1') && trial.html.includes('class="sheet-content"') &&
+    await evaluate(`document.querySelector('.range-count')?.textContent.includes('本次 20 人')`), '试打仅提交第二张纸的记录和偏移，整批范围保持 20 人')
+  await press('calibration-reset')
+  await evaluate(`document.querySelector('[data-testid="print-calibration"] summary').click()`)
+  await waitFor(`!!document.querySelector('[data-testid="print-preview-previous"]:enabled')`, '翻回首页')
+  await press('print-preview-previous')
+  await waitFor(`!!${previewPage}?.textContent.includes('Review1')`, '恢复首页预览')
   const previewBefore = await evaluate(`document.querySelector('.preview-wrap').getBoundingClientRect().top`)
   await evaluate(`document.querySelector('.history-trigger').click()`)
   await waitFor(`!!document.querySelector('.history-modal')`, 'history over preview')
+  check(await evaluate(`document.querySelector('.history-modal tbody tr')?.textContent.includes('恢复试打') &&
+    document.querySelector('[data-testid="print-dataset-stats"]').textContent === ${JSON.stringify(statsBeforeTrial)}`),
+    '试打单独记录，不计入正式出片与补打统计')
   await evaluate(`document.querySelector('.history-head > button').click()`)
   await waitFor(`!document.querySelector('.history-modal')`, 'history over preview closed')
   check(await evaluate(`document.querySelector('.preview-wrap').getBoundingClientRect().top === ${previewBefore}`), 'opening and closing history does not move the print preview')
   check(await evaluate(`(() => { const bar=document.querySelector('.range-bar'); const items=[...bar.children].filter(el=>el.offsetWidth && !el.classList.contains('tb-spacer')); return items.every(el=>Math.abs(el.getBoundingClientRect().top-items[0].getBoundingClientRect().top)<8) })()`), 'scope and record/page summary stay on one desktop row')
   fs.writeFileSync(path.join(output, 'print-preview-ui.png'), (await ui.webContents.capturePage()).toPNG())
+  await evaluate(`document.querySelector('.history-trigger').click()`)
+  await waitFor(`!!document.querySelector('.history-modal tbody tr')`, '试打历史')
+  await evaluate(`[...document.querySelectorAll('.history-modal button')].find(el => el.textContent==='恢复试打').click()`)
+  await waitFor(`${shifted} && ${previewPage}.textContent.includes('Review2') && document.querySelector('.range-count')?.textContent.includes('本次 1 人')`, '恢复试打人员和偏移')
+  check(trialRequests.length === 1, '恢复试打仅进入预览，不自动提交纸张')
+  await press('calibration-reset')
+  await evaluate(`[...document.querySelectorAll('.range-bar button')].find(el => el.textContent==='恢复全量').click()`)
+  await waitFor(`document.querySelector('.range-count')?.textContent.includes('本次 20 人') && !!${previewPage}?.textContent.includes('Review1')`, '恢复整批预览')
   const dialog = require('electron').dialog
+  const originalSave = dialog.showSaveDialog
+  const jointPath = path.join(output, 'joint.pdf')
+  const backTemplate = templates.saveTemplate({ name: '证件背面', datasetId: ds.id, pageSize: template.pageSize,
+    fields: [{ column: '姓名', kind: 'qr', qrSize: 34, x: 35, y: 45 }] })
+  const other = dataset.createDemoDataset([['编号','姓名'],['1','同名']], ds.name, new Set(['姓名']))
+  const otherTemplate = templates.saveTemplate({ name:'其他名单',datasetId:other.id,pageSize:template.pageSize,
+    fields:[{column:'姓名',x:20,y:30,fontSize:13}] })
+  const fixedOnly = templates.saveTemplate({ name:'固定宣传页',datasetId:ds.id,pageSize:template.pageSize,
+    fields:[],background:'print-bg/review.png' })
+  const toggleTemplate = id => evaluate(`document.querySelector('[data-template="${id}"] input[type="checkbox"]').click()`)
+  try {
+    dialog.showSaveDialog = async () => ({ canceled:false, filePath:jointPath })
+    await evaluate(`document.querySelector('.toast button')?.click()`)
+    await press('template-bundle')
+    await waitFor(`${selectedTemplates}.length===3`, '打开弹窗重新读取已保存模板')
+    check(await evaluate(`${selectedTemplates}[0]==='${tpl.id}' && ${selectedTemplates}.includes('${backTemplate.id}') &&
+      document.querySelectorAll('[data-testid="bundle-check"]').length===4 && !document.querySelector('[data-template="${otherTemplate.id}"]')`),
+      '当前模板在首位，同名名单和同名字段不串用，另一个新保存的模板自动加载')
+    check(await evaluate(`!document.querySelector('[data-template="${fixedOnly.id}"] input').checked`), '纯固定图仅供手动选择')
+    await toggleTemplate(fixedOnly.id)
+    check(await evaluate(`${selectedTemplates}.length===4`), '手动勾选可加入固定图')
+    await press('bundle-only')
+    check(await evaluate(`document.querySelector('[data-testid="bundle-review"]').disabled && ${selectedTemplates}.length===1`), '只选当前时不能误导出一份模板')
+    await press('bundle-all')
+    await toggleTemplate(tpl.id)
+    check(await evaluate(`${selectedTemplates}.length===2 && !${selectedTemplates}.includes('${fixedOnly.id}') &&
+      !!document.querySelector('[data-testid="bundle-review"]:enabled')`), '允许重新勾选任意两份名单模板')
+    const alternatePath = path.join(output, 'joint-alternate.pdf')
+    dialog.showSaveDialog = async () => ({ canceled:false, filePath:alternatePath })
+    await press('bundle-review')
+    await waitFor(`document.querySelector('[data-testid="bundle-export"]:enabled')?.textContent.includes('40 页')`, '取消当前模板后预览另两份模板')
+    await press('bundle-export')
+    await waitFor(`document.querySelector('.toast')?.textContent.includes('联合 PDF 已导出')`, '取消当前模板后直接导出')
+    const exported = print.listJobs().slice(0,2).map(job => job.templateId)
+    check(mod('pdf-merge').countPdfPagesFromFile(alternatePath) === 40 && exported.includes(qrTemplate.id) && exported.includes(backTemplate.id),
+      '取消当前模板后只导出并归档勾选的两份模板')
+    dialog.showSaveDialog = async () => ({ canceled:false, filePath:jointPath })
+    await evaluate(`document.querySelector('.toast button')?.click()`)
+    await waitFor(`!!document.querySelector('[data-testid="template-bundle"]:enabled')`, '联合导出完成')
+    await press('template-bundle')
+    await waitFor(`${selectedTemplates}.length===2 && !${selectedTemplates}.includes('${tpl.id}') && !!document.querySelector('[data-testid="bundle-all"]:enabled')`, '重新打开保留手动勾选结果')
+    await press('bundle-all')
+    await new Promise(resolve=>setTimeout(resolve,140))
+    fs.writeFileSync(path.join(output, 'bundle-auto.png'), (await ui.webContents.capturePage()).toPNG())
+    await press('bundle-only')
+    await press('copy-output-template')
+    await waitFor(`document.querySelector('[data-testid="output-draft"]')?.textContent.includes('联合 PDF') && !!document.querySelector('.name-input')`, '从联合窗口创建独立副本')
+    await fieldInput('.name-input','联合副本')
+    await press('save-template')
+    await waitFor(`document.querySelectorAll('[data-testid="bundle-part"]').length===2`, '保存后自动回到联合窗口')
+    check(templates.getTemplate(tpl.id).name === tpl.name && templates.listTemplates().some(t => t.name==='联合副本' && t.datasetId===ds.id && t.fieldCount===1),
+      '保存独立副本，沿用名单和字段，原模板保持不变')
+    await press('bundle-only')
+    await toggleTemplate(qrTemplate.id)
+    const condition = '[data-template="' + qrTemplate.id + '"] '
+    await evaluate(`document.querySelector('${condition}[data-testid="bundle-filter"]').click()`)
+    await fieldInput(condition + '[data-testid="condition-column"]', '编号')
+    await fieldInput(condition + '[data-testid="condition-op"]', 'eq')
+    await fieldInput(condition + '[data-testid="condition-value"]', '9999')
+    check(await evaluate(`document.querySelector('[data-testid="bundle-review"]').disabled && document.querySelector('dialog[open]').textContent.includes('没有匹配人员')`), '条件零命中在模板旁提示，不能误导出')
+    await fieldInput(condition + '[data-testid="condition-value"]', '2')
+    await evaluate(`document.querySelector('${condition}[aria-label="上移模板"]').click()`)
+    await evaluate(`document.querySelector('[data-testid="bundle-part"] [aria-label="下移模板"]').click()`)
+    await press('new-output-template')
+    await waitFor(`!!document.querySelector('[data-testid="draft-cancel"]')`, '新建联合模板')
+    await press('save-template')
+    await waitFor(`document.querySelector('.notice.error')?.textContent.includes('空白页')`, '防止保存空白成品')
+    await press('draft-cancel')
+    await waitFor(`document.querySelector('${condition}[data-testid="condition-value"]')?.value==='2'`, '不保存返回仍保留添加顺序和筛选')
+    fs.writeFileSync(path.join(output, 'bundle-edit.png'), (await ui.webContents.capturePage()).toPNG())
+    await press('bundle-review')
+    await waitFor(`document.querySelector('[data-testid="bundle-export"]')?.textContent.includes('21 页')`, '联合预检核对两种版式的页数')
+    check(await evaluate(`document.querySelector('[data-testid="bundle-count"]').textContent.includes('1 人匹配多个模板')`), '同一人员匹配多份模板时给出提示')
+    await evaluate(`document.querySelectorAll('[data-testid="bundle-section"]')[1].click()`)
+    await waitFor(`document.querySelector('dialog iframe')?.srcdoc.includes('data-qr=') && !!document.querySelector('[data-testid="bundle-export"]:enabled')`, '切换模板后查看二维码样张')
+    check(await evaluate(`document.querySelector('[data-testid="bundle-page"]').value==='21'`), '按模板跳到准确的 PDF 起始页')
+    await fieldInput('[data-testid="bundle-page"]', 20)
+    await waitFor(`document.querySelector('dialog iframe')?.srcdoc.includes('Review20')`, '直接跳页跨模板预览名单末尾')
+    await fieldInput('[data-testid="bundle-page"]', 21)
+    await waitFor(`document.querySelector('dialog iframe')?.srcdoc.includes('data-qr=')`, '直接跳页回到二维码')
+    await new Promise(resolve=>setTimeout(resolve,240))
+    fs.writeFileSync(path.join(output, 'bundle.png'), (await ui.webContents.capturePage()).toPNG())
+    await press('bundle-export')
+    await waitFor(`document.querySelector('.toast')?.textContent.includes('联合 PDF 已导出')`, '通过界面导出联合 PDF')
+    check(mod('pdf-merge').countPdfPagesFromFile(jointPath) === 21 && print.listJobs()[0].selection.join() === '1',
+      '真实联合 PDF 具有 21 页，按模板分别归档并保留筛选人员')
+    check(await evaluate(`!document.querySelector('dialog[open]')`), '导出后回到打印中心')
+  } finally {
+    dialog.showSaveDialog = originalSave
+    templates.deleteTemplate(otherTemplate.id)
+    dataset.deleteDataset(other.id)
+  }
   const originalDialog = dialog.showOpenDialog
+  const prior = print.buildBatchHtml(ds.id, tpl.id, ds.rows.map((_,i) => i).slice(2), { forBatches:true })
+  print.createJob({ ...prior, templateId:tpl.id, datasetId:ds.id, mode:'print', partial:true, totalRows:20 })
+  await waitFor(`!!document.querySelector('[data-testid="open-smart"]:enabled')`, '等待出片操作恢复')
+  await press('open-smart')
+  await waitFor(`document.querySelector('[data-testid="smart-select"]')?.textContent.includes('· 2 人')`, '智能补打忽略试打和 PDF')
+  await fieldInput('[data-testid="smart-channel"]', 'pdf')
+  await waitFor(`document.querySelector('[data-testid="smart-select"]')?.textContent.includes('· 0 人')`, '核对 PDF 已全部覆盖')
+  await fieldInput('[data-testid="smart-channel"]', 'print')
+  await waitFor(`!!document.querySelector('[data-testid="smart-select"]:enabled')`, '重新核对打印记录')
+  await press('smart-select')
+  await waitFor(`document.querySelector('.range-count')?.textContent.includes('本次 2 人')`, '补打选中两位人员')
+  check(trialRequests.length === 1, '智能补打仅改变选择，未直接提交打印')
+  const paired = path.join(output, 'paired.pdf')
+  try {
+    await press('open-duplex')
+    check(await evaluate(`document.querySelector('[data-testid="back-template"] option[value="${qrTemplate.id}"]').disabled && !document.querySelector('[data-testid="duplex-pdf"]')`), '尺寸不符的背面不可选，不自动选错模板')
+    for (const action of ['new-output-template','copy-output-template']) {
+      await press(action)
+      await waitFor(`!!document.querySelector('[data-testid="draft-cancel"]') && !!document.querySelector('.name-input')`, '新建或复制背面')
+      check(await evaluate(`document.querySelector('[data-testid="output-draft"]').textContent.includes('制作背面') &&
+        document.querySelector('.toolbar').textContent.includes('210 × 297 mm') && document.querySelector('.name-input').value.includes('背面')`),
+        action + ' 自动沿用正面规格')
+      await press('draft-cancel')
+      await waitFor(`!!document.querySelector('[data-testid="fixed-back"]:enabled') && document.querySelector('.range-count')?.textContent.includes('本次 2 人')`, '取消制作背面保留当前人员')
+    }
+    dialog.showOpenDialog = async () => ({canceled:false,filePaths:[path.join(data,'print-bg/review.png')]})
+    await press('fixed-back')
+    await waitFor(`document.querySelector('[data-testid="output-draft"]')?.textContent.includes('制作背面') && !!document.querySelector('.name-input')`, '上传固定背面进入编辑器')
+    await fieldInput('.name-input','固定背面')
+    await waitFor(`document.querySelector('.fixed-preview img')?.naturalWidth > 0`, '固定背面图片可见')
+    fs.writeFileSync(path.join(output, 'draft.png'), (await ui.webContents.capturePage()).toPNG())
+    await press('save-template')
+    await waitFor(`!!document.querySelector('[data-testid="duplex-pdf"]:enabled') && document.querySelector('dialog[open]').textContent.includes('所有人相同')`, '固定背面保存后立即配对预览')
+    const fixed = templates.listTemplates().find(t => t.name==='固定背面')
+    check(fixed.fixedOnly && fixed.paper.w===210 && fixed.paper.h===297 && fixed.datasetId===ds.id && await evaluate(`document.querySelector('[data-testid="back-template"]').value==='${fixed.id}'`),
+      '固定背面无需变量字段，自动沿用正面尺寸、名单和选择')
+    const fixedPath = path.join(output,'fixed.pdf')
+    dialog.showSaveDialog = async () => ({canceled:false,filePath:fixedPath})
+    await press('duplex-pdf')
+    await waitFor(`document.querySelector('.toast')?.textContent.includes('双面 PDF 已导出') && !!document.querySelector('[data-testid="open-duplex"]:enabled')`, '真实固定背面双面 PDF')
+    check(mod('pdf-merge').countPdfPagesFromFile(fixedPath)===4 && print.listJobs()[0].duplex.backTemplateId===fixed.id, '两位人员各有固定背面，历史保留模板')
+    await press('open-duplex')
+    await fieldInput('[data-testid="back-template"]', backTemplate.id)
+    await fieldInput('[data-testid="duplex-edge"]', 'shortEdge')
+    await waitFor(`!!document.querySelector('[data-testid="duplex-pdf"]:enabled') && document.querySelectorAll('dialog iframe').length===2`, '正反面对照预览')
+    await new Promise(resolve => setTimeout(resolve, 240))
+    fs.writeFileSync(path.join(output, 'duplex.png'), (await ui.webContents.capturePage()).toPNG())
+    dialog.showSaveDialog = async () => ({ canceled:false, filePath:paired })
+    await press('duplex-pdf')
+    await waitFor(`document.querySelector('.toast')?.textContent.includes('双面 PDF 已导出') && !!document.querySelector('[data-testid="open-duplex"]:enabled')`, '真实双面 PDF')
+    check(mod('pdf-merge').countPdfPagesFromFile(paired) === 4 && print.listJobs()[0].duplex.edge==='shortEdge', '双面 PDF 共四页，保留翻页设置')
+    await evaluate(`document.querySelector('.history-trigger').click()`)
+    await waitFor(`!!document.querySelector('.history-modal .row-actions')`, '双面历史')
+    await evaluate(`Array.from(document.querySelectorAll('.history-modal .row-actions button')).find(el => el.textContent==='重打').click()`)
+    await waitFor(`!!document.querySelector('[data-testid="duplex-print"]:enabled')`, '双面重打恢复对照预览')
+    await press('duplex-print')
+    await waitFor(`document.querySelector('.toast')?.textContent.includes('双面任务已发送')`, '发送给模拟打印机')
+    const request = trialRequests.at(-1)
+    check(request.opts.duplexMode === 'shortEdge' && request.rows.join() === '0,1' &&
+      (request.html.match(/class="sheet-content (front|back)"/g) || []).map(v=>v.split(' ')[1]).join() === 'front",back",front",back"',
+      '模拟打印机收到正反交错页和正确的双面模式')
+    dialog.showOpenDialog = async () => ({ canceled:false, filePaths:[output] })
+    await waitFor(`!!document.querySelector('[data-testid="open-groups"]:enabled')`, '等待双面输出结束')
+    await press('open-groups')
+    await fieldInput('[data-testid="group-column"]', '姓名')
+    await waitFor(`!!document.querySelector('[data-testid="group-export"]:enabled')`, '分组预检')
+    await press('group-export')
+    await waitFor(`document.querySelector('.toast')?.textContent.includes('分组 PDF 已导出')`, '真实分组 PDF')
+    const folder = path.join(output, fs.readdirSync(output).find(f => f.startsWith('分组PDF-')))
+    check(fs.readdirSync(folder).sort().join() === '001-Review1.pdf,002-Review2.pdf' &&
+      fs.readdirSync(folder).every(f => mod('pdf-merge').countPdfPagesFromFile(path.join(folder,f))===1),
+      '分组输出仅含勾选人员，每组独立成页')
+  } finally { dialog.showSaveDialog = originalSave; dialog.showOpenDialog = originalDialog }
+  await waitFor(`!!document.querySelector('[data-testid="open-groups"]:enabled')`, '等待分组输出结束')
+  await evaluate(`[...document.querySelectorAll('.range-bar button')].find(el => el.textContent==='恢复全量').click()`)
+  await waitFor(`document.querySelector('.range-count')?.textContent.includes('本次 20 人')`, '双面和分组后恢复全部人员')
   const zoomFiles = []
   try {
     for (const zoom of [25, 50, 125]) {
@@ -399,6 +705,7 @@ async function main() {
   } finally { dialog.showOpenDialog = originalDialog }
   await evaluate(`document.querySelectorAll('.nav-label')[3].click()`)
   await waitFor(`!!document.querySelector('.tpl-tabs')`, 'template page')
+  check(await evaluate(`document.querySelector('.name-input')?.value==='保留的普通草稿'`), '制作背面和联合模板未覆盖普通编辑器的草稿')
   await evaluate(`document.querySelectorAll('.tpl-tabs button')[1].click()`)
   await waitFor(`Array.from(document.querySelectorAll('.tpl-name')).some(el=>el.textContent==='PNG 20 rows review')`, 'user template')
   await evaluate(`Array.from(document.querySelectorAll('.tpl-item')).find(el=>el.querySelector('.tpl-name')?.textContent==='PNG 20 rows review').click()`)
@@ -409,6 +716,15 @@ async function main() {
   await evaluate(`document.querySelector('.palette-toggle').click()`)
   await waitFor(`document.querySelector('.palette-toggle').getAttribute('aria-expanded')==='true'`, 'fields expanded')
   check(await evaluate(`document.querySelectorAll('.palette-chip').length>0`), 'one-click expand restores the field list')
+  await evaluate(`document.querySelector('.palette-chip').click()`)
+  await fieldInput('[data-testid="field-kind"]','qr')
+  await fieldInput('[data-testid="field-qr-size"]', 18)
+  await fieldInput('[data-testid="condition-column"]','编号')
+  await fieldInput('[data-testid="condition-op"]','eq')
+  await fieldInput('[data-testid="condition-value"]','2')
+  await waitFor(`document.querySelector('[data-testid="field-rule-result"]')?.textContent.includes('不输出') && document.querySelector('.field-box.selected .qr-code')?.naturalWidth > 0`, '模板中淡显未命中条件的二维码')
+  await fieldInput('[data-testid="template-sample-row"]', 2)
+  check(await evaluate(`document.querySelector('[data-testid="field-rule-result"]').textContent.includes('满足条件') && document.querySelector('.field-box.selected').style.opacity===''`), '切换样张后即时显示条件命中结果')
   // Exercise the new dialogs over real preload/IPC. Use isolated test data only.
   const clickLabel = (label, selector = 'button') => evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(el=>el.textContent.trim()===${JSON.stringify(label)}).click()`)
   await evaluate(`document.querySelectorAll('.nav-label')[4].click()`)

@@ -76,6 +76,13 @@ check('打印预览提供固定版本图层统计与裁切后的最低有效dpi'
   assert.ok(built.html.includes(original.toString('base64')))
   assert.ok(built.snapshotHtml.includes(original.toString('base64')))
 })
+check('预印纸只印字段，省略固定图片、文字、字体和对折线，原模板不变', () => {
+  const ink = engine.buildHtml({ ...template, overprint: true, pageSize: { id: 'custom', w: 85, h: 108 }, layout: { mode: 'fold' } }, rows.slice(0, 1))
+  assert.equal((ink.match(/class="pf"/g) || []).length, 2)
+  assert.match(ink, /姓名 0/)
+  assert.doesNotMatch(ink, /data-design-layer=|data:image|data:font|class="fold-line"/)
+  assert.match(engine.buildHtml(template, rows.slice(0, 1)), /data-design-layer="title"/)
+})
 check('21页复用同一原图，未重编码且只内联一次', () => {
   const urls = html.match(/data:image\/png;base64,[A-Za-z0-9+/=]+/g)
   assert.equal(urls.length, 1)

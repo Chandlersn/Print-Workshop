@@ -5,7 +5,7 @@
  */
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { cellNav, ackCell } from '../lib/cell-nav.js'
-import { activeDataset, rememberDataset } from '../lib/active-dataset.js'
+import { activeDataset, displayedDatasetId, rememberDataset } from '../lib/active-dataset.js'
 import {
   sanitizeHidden, hiddenKeysOf, withHidden, visibleColumnsOf, canHideMore, pruneHidden,
 } from '../lib/column-visibility.cjs'
@@ -18,6 +18,7 @@ const emit = defineEmits(['return-to-print'])
 const datasets = ref([])
 const activeId = ref(activeDataset.value)
 const detail = ref(null)
+watch(detail, ds => { displayedDatasetId.value = ds?.id || '' }, { immediate: true })
 const importing = ref(false)
 const errorMsg = ref('')
 const editingKey = ref('')

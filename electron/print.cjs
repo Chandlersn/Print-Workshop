@@ -18,6 +18,7 @@ const { toUserMessage } = require('./user-error.cjs')
 const dataset = require('./dataset.cjs')
 const templates = require('./templates.cjs')
 const renderEngine = require('./render-engine.cjs')
+const { paperLayout, groupRows } = require('./output-plan.cjs')
 const { estimatePdfBytes } = require('./output-dpi.cjs')
 const { isPlaceholder } = require('./placeholder.cjs')
 const { normalizeFormat, normalizeQuality } = require('./export-formats.cjs')
@@ -167,6 +168,7 @@ async function photoPreflight(datasetId, templateId, rows) {
   }
   return {
     selectionFingerprint, templateRevision, bindingRevision: photo.bindingRevision, overrideRevision, fingerprint,
+    paper: paperLayout(spec, layout),
     recordCount: indexes.length, pageCount: Math.ceil(indexes.length / (layout.enabled ? layout.perPage : 1)),
     photoLayerCount: indexes.reduce((max, index) => Math.max(max, photoLayersOf(recordDesigns.get(ds.recordIds[index])?.design || design).length), 0), photoFrameCount: indexes.reduce((sum, index) => sum + photoLayersOf(recordDesigns.get(ds.recordIds[index])?.design || design).length, 0),
     itemSize: layout.enabled ? { w: layout.itemW, h: layout.itemH } : { w: spec.w, h: spec.h },
@@ -193,7 +195,7 @@ function prepareRecordDesigns(template, ds, indexes, rows, photos, variants, bas
       const row = rows[i], values = photos.byRecord.get(row) || {}, ids = [...new Set(Object.values(values).filter(id => typeof id === 'string'))]
       const styles = require('./record-designs.cjs').filteredPhotoStyles(item.entry, photos.overrides?.get(row), photoOverrides.get(item.entry.rowId) || [])
       const ownPhotos = { byRecord:new Map([[row, values]]), assets:ids, geometry:photos.geometry, overrides:new Map([[row, styles]]) }
-      const variant = renderEngine.prepareTemplateDesign({ ...template, background:null, backgroundDesign:ref }, ownPhotos, { ...options, classPrefix:`print-individual-${outputs.size}` })
+      const variant = renderEngine.prepareTemplateDesign({ ...template, background:null, backgroundDesign:ref }, ownPhotos, { ...options, classPrefix:`${options.classPrefix || 'print'}-individual-${outputs.size}` })
       outputs.set(key, variant); css.push(variant.css || '')
       for (const family of variant.fontFamilies || []) fonts.add(family)
     }
@@ -271,6 +273,7 @@ function shouldMarkPrinted(scope) {
  * 返回 issues 含空值/占位/超宽 > 0 的字段；allEmptyFields 是整列为空的重点提示；
  * duplicates 是内容完全一致的行分组。
  */
+const { matchesCondition, qrBox, validateCondition } = require('./variable-fields.cjs')
 function validateBatch(datasetId, templateId, rows) {
   const ds = dataset.getDataset(String(datasetId))
   const tpl = templates.getTemplate(String(templateId))
@@ -293,6 +296,7 @@ function validateBatch(datasetId, templateId, rows) {
   const notPrintable = new Set(
     (ds.columns || []).filter((c) => c.printOn !== true).map((c) => c.key))
   for (const f of fields) {
+    validateCondition(f.when, ds.columns)
     const colName = f.column || f.key
     // 字段缺失：模板字段在数据集中不存在（换绑/错配兜底），或已取消「印」，单列报告
     if (!dsKeys.has(colName) || notPrintable.has(colName)) {
@@ -315,6 +319,7 @@ function validateBatch(datasetId, templateId, rows) {
     const cells = [] // 出错单元格坐标（0 基行号 + 列键），供「去补录」直达跳转；上限防 payload 膨胀
     const CELL_CAP = 30
     for (let ri = 0; ri < list.length; ri++) {
+      if (!matchesCondition(f.when, list[ri])) continue
       // 行级勾选时行号须回填为「数据集全量行号」，否则「去补录直达」会跳到错误行
       const fullIndex = scope.selection ? scope.selection[ri] : ri
       const v = list[ri][colName]
@@ -324,7 +329,8 @@ function validateBatch(datasetId, templateId, rows) {
       } else if (isPlaceholder(v)) {
         placeholder++
         if (cells.length < CELL_CAP) cells.push({ rowIndex: fullIndex, kind: 'placeholder' })
-      } else if (usesFit(f) || +f.boxWidth > 0 || +f.boxHeight > 0
+      } else if (f.kind === 'qr' ? qrBox(f, containerW, containerH).overflow
+        : usesFit(f) || +f.boxWidth > 0 || +f.boxHeight > 0
         ? fitField(f, v, containerW, containerH).overflow
         : fieldDirection(f) === 'horizontal'
         ? estimateTextWidthMm(v, f.fontSize) > usableWidthMm(f, containerW)
@@ -390,6 +396,7 @@ function validateBatch(datasetId, templateId, rows) {
  */
 async function warmBatchBakes(templateId, outputDpi) {
   const tpl = templates.getTemplate(String(templateId))
+  if (tpl.overprint === true) return null
   const design = renderEngine.resolveTemplateDesign(tpl)
   if (!design) return null
   try {
@@ -411,9 +418,12 @@ async function warmBatchBakes(templateId, outputDpi) {
  * `encodeDerivatives` 缺省 true（出片）。预览传 false：只规划、不生成派生件，
  * 整批预估为其他页读取尺寸元数据，不读取所有照片字节，也不为预览生成派生件。
  */
-function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outputDpi, encodeDerivatives, requirePrintableFields, forImages = false, forBatches = false, previewOnly = false } = {}) {
+function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outputDpi, encodeDerivatives, requirePrintableFields, forImages = false, forBatches = false, previewOnly = false, showPaper = false, printOffset, back, mirror, groupBy, previewMirror } = {}) {
   const ds = dataset.getDataset(String(datasetId))
-  const tpl = templates.getTemplate(String(templateId))
+  const savedTemplate = templates.getTemplate(String(templateId))
+  // 只有单独请求的屏幕对照预览可以恢复预印纸图案。所有出片和历史快照都用真实墨迹。
+  const reference = savedTemplate.overprint === true && previewOnly && showPaper && !forImages && !forBatches
+  const tpl = reference ? { ...savedTemplate, overprint: false } : savedTemplate
   if (requirePrintableFields) templates.assertPrintableFields(tpl, ds)
   const spec = renderEngine.pageSpec(tpl.pageSize)
   let scope = resolveScope(ds, { rows, range })
@@ -430,15 +440,23 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
     if (fullCount) scope = resolveScope(ds, { rows, range: { from: shownPage * perPage, to: (shownPage + 1) * perPage } })
   }
   const list = scope.rows
+  if (groupBy !== undefined && !ds.columns.some(c => c.key === groupBy)) throw Error('请选择有效的分组列')
+  const groups = groupBy === undefined ? null : groupRows(list, groupBy)
+  const side = mirror ? 'back' : back ? 'front' : null
   const renderedIndexes = scope.rowIndexes || list.map((_, index) => index)
   const pageCount = layout.enabled ? Math.ceil(list.length / layout.perPage) : list.length
   const doc = renderEngine.resolveTemplateDesign(tpl)
   const variants = require('./record-designs.cjs').forRows(ds, tpl, renderedIndexes)
   const photoColumns = [...new Set([doc, ...[...variants.values()].map(item => item.design)].flatMap(design => (design?.layers || []).filter(layer => layer.variable && layer.visible && !layer.editorOnly).map(layer => layer.bindColumn)))]
   const needsPhoto = new Set(renderedIndexes.filter(index => (variants.get(ds.recordIds[index])?.design || doc)?.layers.some(layer => layer.variable && layer.visible && !layer.editorOnly)))
+  if (tpl.overprint && requirePrintableFields && !needsPhoto.size && !tpl.fields?.some(field => field.column || field.key)) {
+    throw new Error('套打没有可输出的内容，请添加名单字段或变量照片，或在模板中取消预印纸套打')
+  }
   const photos = require('./photo-library.cjs').prepareRows(ds.id, photoColumns, list, scope.rowIndexes, { templateId: tpl.id, needsPhoto })
-  const baseDesign = renderEngine.prepareTemplateDesign(tpl, photos, { outputDpi, encodeDerivatives })
-  const preparedDesign = forImages ? baseDesign : prepareRecordDesigns(tpl, ds, renderedIndexes, list, photos, variants, baseDesign, { outputDpi, encodeDerivatives })
+  const classPrefix = mirror ? 'print-back' : undefined
+  const designOptions = { outputDpi, encodeDerivatives, classPrefix }
+  const baseDesign = renderEngine.prepareTemplateDesign(tpl, photos, designOptions)
+  const preparedDesign = forImages ? baseDesign : prepareRecordDesigns(tpl, ds, renderedIndexes, list, photos, variants, baseDesign, designOptions)
   // 预览只渲染一页，但预估覆盖用户选定的全部记录。其余页只读尺寸元数据，
   // 不解码或哈希所有照片；出片时仍逐张验证原件。缺失信息时不显示不完整的体积数字。
   let output = preparedDesign.output
@@ -454,15 +472,17 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
   // 归档快照显式按「原图 + 不烘焙」再准备一次，不复用出片用的那份。
   // 出片档位本来就是「原图」、且没有烘焙件时两者等价，直接复用，不白做一遍。
   const canReuseForArchive = previewOnly || (!variants.size && preparedDesign.output?.dpi == null && !(preparedDesign.bake?.baked > 0))
+  const original = { encodeDerivatives:false, bake:false, classPrefix }
   const archiveDesign = canReuseForArchive
     ? preparedDesign
-    : prepareRecordDesigns(tpl, ds, renderedIndexes, list, photos, variants, renderEngine.prepareTemplateDesign(tpl, photos, { outputDpi:null, encodeDerivatives:false, bake:false }), { outputDpi:null, encodeDerivatives:false, bake:false })
+    : prepareRecordDesigns(tpl, ds, renderedIndexes, list, photos, variants,
+      renderEngine.prepareTemplateDesign(tpl, photos, { outputDpi:null, ...original }), { outputDpi:null, ...original })
   // 底图输出分辨率：交给界面提示「印出来够不够清」。
   // 成品口径与渲染一致——多联是单格、对折是半页、单页是整张纸。
   const itemW = layout.enabled ? layout.itemW : spec.w
   const itemH = layout.enabled ? layout.itemH : spec.h
   // SVG 的 viewBox 是矢量画板坐标，没有固定的栅格分辨率。
-  const bgDpi = (!tpl.backgroundDesign && !tpl.background?.endsWith('.svg') && tpl.bgSize && tpl.bgSize.width > 0 && tpl.bgSize.height > 0 && itemW > 0 && itemH > 0)
+  const bgDpi = (!tpl.overprint && !tpl.backgroundDesign && !tpl.background?.endsWith('.svg') && tpl.bgSize && tpl.bgSize.width > 0 && tpl.bgSize.height > 0 && itemW > 0 && itemH > 0)
     ? {
       // 与模板页一致：取宽、高两轴中较低的有效 dpi，避免拉伸时误报清晰。
       dpi: Math.min(tpl.bgSize.width / (itemW / 25.4), tpl.bgSize.height / (itemH / 25.4)),
@@ -473,10 +493,11 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
     : null
   // A grid image is one record in its first cell. Keep the original row object
   // for photo bindings and use only that record's own styles for individual designs.
-  const baseRenderer = (forImages || forBatches) && renderEngine.prepareHtmlRenderer(tpl, { withToolbar: false, preparedDesign })
+  const baseRenderer = (forImages || forBatches) && renderEngine.prepareHtmlRenderer(tpl, { withToolbar: false, preparedDesign, printOffset, side, mirror })
   // 基于同一份已校验的行对象分页，保留照片绑定。每批只生成该批的正文，归档只做一次。
-  function renderBatch({ start, end }) {
-    return baseRenderer(list.slice(start, end)).html
+  function renderBatch({ start, end, group }) {
+    const records = groups ? groups[group].rows.slice(start, end).map(i => list[i]) : list.slice(start, end)
+    return baseRenderer(records, back?.render(start, end)).html
   }
   function renderImageRow(i) {
     const row = list[i], index = renderedIndexes[i]
@@ -487,20 +508,30 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
     }
     return renderer([row])
   }
+  const assets = () => [...new Set([tpl.background, ...photos.assets,
+    ...[doc, ...[...variants.values()].map(item => item.design)].flatMap(d => Object.keys(d?.assets || {})),
+    ...(back?.usedAssets || [])])]
+  if (mirror) return {
+    archive: renderEngine.prepareHtmlRenderer(tpl, { withToolbar: true, preparedDesign: archiveDesign, printOffset, side, mirror })(list),
+    render: (start, end) => baseRenderer(list.slice(start, end)),
+    photoAssets: photos.assets, usedAssets: assets(), templateName: tpl.name }
   return {
+    ...(groups && { groups }),
     ...(forImages ? { renderImageRow } : forBatches ? { renderBatch }
-      : { html: renderEngine.buildHtml(tpl, list, { withToolbar: false, preparedDesign }) }),
+      : { html: renderEngine.buildHtml(tpl, list, { withToolbar: false, preparedDesign, printOffset, mirror: previewMirror }) }),
     // 归档快照用 archiveDesign（原件），与出片用的 preparedDesign 分开——见函数头注释
     ...(!previewOnly && {
-      snapshotHtml: renderEngine.buildHtml(tpl, list, { withToolbar: true, preparedDesign: archiveDesign }),
+      snapshotHtml: renderEngine.buildHtml(tpl, list, { withToolbar: true, preparedDesign: archiveDesign, printOffset,
+        side, reverse: back?.archive, groups }),
     }),
     recordCount: shownPage === null ? list.length : fullCount,
-    photoAssets: photos.assets,
-    ...((forBatches || forImages) && { usedAssets: [...new Set([tpl.background, ...photos.assets,
-      ...[doc, ...[...variants.values()].map(item => item.design)].flatMap(d => Object.keys(d?.assets || {}))])] }),
-    pageCount: shownPage === null ? pageCount : fullPages,
+    photoAssets: back ? [...new Set([...photos.assets, ...back.photoAssets])] : photos.assets,
+    ...((forBatches || forImages) && { usedAssets: assets() }),
+    pageCount: back ? pageCount * 2 : groups ? groups.reduce((n,g) => n + Math.ceil(g.rows.length / perPage), 0) : shownPage === null ? pageCount : fullPages,
     renderedPageCount: pageCount,
     previewPage: shownPage,
+    overprint: savedTemplate.overprint === true,
+    showPaper: reference,
     bgDpi,
     designInfo: preparedDesign.info,
     // 出片分辨率与本次实际优化结果：界面据此如实显示「多少张降到了目标 DPI、省了多少」
@@ -586,7 +617,7 @@ function removeArchiveDirectory(job) {
  * 范围字段：partial 标记部分出片（供 UI 标注「部分 N/总」并与全量区分），
  * selection 仅在部分出片时落盘（全量为 null，避免冗余）。
  */
-function createJob({ templateId, templateName, datasetId, datasetName, mode, recordCount, totalRows, partial, selection, selectionIds, historyRows, usedAssets, snapshotHtml, photoAssets = [], status, detail, imageNameFields, outputDpi, imageFormat, imageQuality, completedCount }) {
+function createJob({ templateId, templateName, datasetId, datasetName, mode, bundle, duplex, groupBy, trial, printOffset, recordCount, totalRows, partial, selection, selectionIds, historyRows, usedAssets, snapshotHtml, photoAssets = [], status, detail, imageNameFields, outputDpi, imageFormat, imageQuality, completedCount }) {
   const imageKind = mode === 'images' ? normalizeFormat(imageFormat) : null
   const quality = imageKind ? normalizeQuality(imageQuality, imageKind) : null
   const now = new Date()
@@ -606,6 +637,11 @@ function createJob({ templateId, templateName, datasetId, datasetName, mode, rec
     datasetId: datasetId || '',
     datasetName: datasetName || '',
     mode: mode || 'pdf', // 'pdf' | 'print' | 'images'
+    ...(mode === 'pdf' && bundle ? { bundle } : {}),
+    ...(duplex && { duplex }),
+    ...(groupBy && { groupBy }),
+    ...(mode === 'print' && trial === true ? { trial: true } : {}),
+    ...(mode === 'print' && printOffset ? { printOffset: { x: printOffset.x, y: printOffset.y } } : {}),
     recordCount: recordCount || 0,
     totalRows: Number(totalRows) || recordCount || 0,
     partial: isPartial,
@@ -699,6 +735,38 @@ function historyScope(id, changesOnly) {
   return ds.recordIds.filter((key, i) => previous.has(key) ? previous.get(key) !== rowDigest(ds.rows[i]) : !job.partial)
 }
 
+// 从新到旧按人员合并部分任务，避免一次补打覆盖先前整批的记录。
+function reprintCandidates({ datasetId, templateId, mode }) {
+  const ds = dataset.getDataset(datasetId)
+  if (templates.getTemplate(templateId).datasetId !== ds.id) throw Error('模板关联的名单已变化')
+  if (!['print', 'pdf', 'images', 'all'].includes(mode)) throw Error('请选择需要核对的出片方式')
+  const current = new Set(ds.recordIds), previous = new Map()
+  let checked = 0, skipped = 0
+  for (const job of listJobs()) {
+    if (job.datasetId !== ds.id || job.trial || (mode !== 'all' && mode !== job.mode) ||
+        (job.templateId !== templateId && job.duplex?.backTemplateId !== templateId)) continue
+    if (job.status !== 'ok' && !(job.mode === 'images' && job.completedCount > 0)) continue
+    let saved
+    try {
+      // 取消的逐张导出保留了人员 ID 和已完成数，没有可比较的行摘要。
+      saved = job.status === 'canceled' ? job.selectionIds.map(id => [id, null]) : readHistoryRows(job)
+      if (job.status !== 'ok') saved = saved.slice(0, job.completedCount)
+    } catch { skipped++; continue }
+    for (const [id, digest] of saved) {
+      if (current.has(id) && !previous.has(id)) previous.set(id, digest)
+    }
+    checked++
+    if (previous.size === current.size) break
+  }
+  const missing = [], changed = [], uncertain = []
+  ds.recordIds.forEach((id, i) => {
+    if (!previous.has(id)) missing.push(id)
+    else if (!previous.get(id)) uncertain.push(id)
+    else if (previous.get(id) !== rowDigest(ds.rows[i])) changed.push(id)
+  })
+  return { missing, changed, uncertain, checked, skipped }
+}
+
 function listJobs() {
   return loadJson(JOBS_STORE, { expect: 'array' }) || []
 }
@@ -767,7 +835,7 @@ module.exports = {
   createJob,
   listJobs,
   deleteJob,
-  historyScope, readHistoryRows, archiveDirectoryForJob, resolveSnapshot,
+  historyScope, reprintCandidates, readHistoryRows, archiveDirectoryForJob, resolveSnapshot,
   sanitizeFilename,
   normalizeSelection,
   resolveScope,

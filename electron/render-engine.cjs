@@ -125,6 +125,7 @@ function safeColor(v) {
  * 与打印窗口渲染——所以每个拼进去的值都必须先钳制/转义，不能裸拼。
  */
 const { fitField, usesFit } = require('./field-fit.cjs')
+const { matchesCondition, qrSvg } = require('./variable-fields.cjs')
 function fieldStyle(f, fit) {
   const x = clampNum(f.x, 0, 100, 0)
   const y = clampNum(f.y, 0, 100, 0)
@@ -213,8 +214,14 @@ function resolveTemplateDesign(template) {
  * 它留的是原件字节，不是出片表征。预览同样不受影响（预览读的是 `html`，但只渲染一页）。
  */
 function prepareTemplateDesign(template, photos = null, options = {}) {
-  const design = resolveTemplateDesign(template)
-  if (!design) return { html: '', css: '', fontFamilies: [], info: null, output: null, bake: null }
+  const source = resolveTemplateDesign(template)
+  if (!source) return { html: '', css: '', fontFamilies: [], info: null, output: null, bake: null }
+  // 套打保留变量照片的原始坐标、样式和组透明度。隐藏固定成员，维持组引用完整。
+  const design = template.overprint === true ? {
+    ...source,
+    artboard: { w: source.artboard.w, h: source.artboard.h, background: 'transparent' },
+    layers: source.layers.map(layer => layer.variable ? layer : { ...layer, visible: false }),
+  } : source
   const { renderDesign, imageDpi } = require('./design-layout.cjs')
   const outputDpi = require('./output-dpi.cjs')
   /**
@@ -225,7 +232,7 @@ function prepareTemplateDesign(template, photos = null, options = {}) {
    *
    * `bake: false` 显式关掉（归档快照用）：归档留原件，不留出片表征——与 I-49 同一条纪律。
    */
-  const bake = options.bake === false
+  const bake = options.bake === false || template.overprint === true
     ? { stats: null, overrides: new Map() }
     : outputDpi.readFixedBakes({ design, dpi: options.outputDpi })
   const assetUrls = new Map()
@@ -277,7 +284,7 @@ function prepareTemplateDesign(template, photos = null, options = {}) {
   const renderInstance = hasEffects || variable ? record => renderDesign(design, { ...renderOptions, geometryOnly: true, requirePhotos: true,
     photoUrl: layer => photoUrlOf(record, layer), photoStyle: layer => photos?.overrides?.get(record)?.[layer.id] || null }).html : () => rendered.html
   // 报告只描述会印出来的东西：参考框既不该计入图层数，也不该拿它的图片去拉低最低 dpi。
-  const printed = design.layers.filter((layer) => !layer.editorOnly)
+  const printed = design.layers.filter((layer) => !layer.editorOnly && (!template.overprint || layer.variable))
   const dpi = printed.filter((layer) => layer.visible && layer.opacity > 0 && layer.type === 'image' && !layer.variable)
     .map((layer) => imageDpi(layer, design.assets[layer.assetId]))
   return {
@@ -390,14 +397,23 @@ function resolveLayout(layout, spec) {
  */
 function buildHtml(template, records, options) {
   const render = prepareHtmlRenderer(template, options)
-  return render(records).html
+  return render(records, options?.reverse, options?.groups).html
 }
 
-function prepareHtmlRenderer(template, { withToolbar = true, preparedDesign } = {}) {
+function prepareHtmlRenderer(template, { withToolbar = true, preparedDesign, printOffset, side, mirror } = {}) {
   const spec = pageSpec(template.pageSize)
   const widthMm = spec.w
   const heightMm = spec.h
-  const bgRel = resolveBackgroundMedia(template.background)
+  const overprint = template.overprint === true
+  const bgRel = overprint ? null : resolveBackgroundMedia(template.background)
+  if (printOffset != null && ![printOffset.x, printOffset.y].every(n => Number.isFinite(n) && Math.abs(n) <= 20)) {
+    throw new Error('打印校准偏移必须在 -20 到 20 毫米之间')
+  }
+  const shifted = printOffset && (printOffset.x !== 0 || printOffset.y !== 0)
+  // 平移整张纸上的内容，不能逐格移动或在桌牌翻转后再移，否则上下联的偏移方向会相反。
+  const page = content => shifted || side
+    ? `<div class="page"><div class="sheet-content${side ? ' ' + side : ''}">${content}</div></div>`
+    : `<div class="page">${content}</div>`
   const bg = bgRel ? inlineUrl(bgRel) : ''
   const fields = (template.fields || [])
     .filter((f) => f.column || f.key) // column 为权威属性，key 是旧版 UI 的存法（兼容读取）
@@ -407,7 +423,13 @@ function prepareHtmlRenderer(template, { withToolbar = true, preparedDesign } = 
 
   const fieldsHtml = (rec) => (designOutput.renderInstance ? designOutput.renderInstance(rec) : designOutput.html) + fields
     .map(({ f, key, direction, style }) => {
+      if (!matchesCondition(f.when, rec)) return ''
       const value = rec[key]
+      if (f.kind === 'qr') {
+        const svg = qrSvg(f, value)
+        const size = clampNum(f.qrSize, 8, 200, 20)
+        return svg ? `<div class="pf" data-qr="true" style="${style}width:${size}mm;height:${size}mm;">${svg}</div>` : ''
+      }
       if (usesFit(f)) {
         const fit = fitField(f, value, layout.enabled ? layout.itemW : widthMm, layout.enabled ? layout.itemH : heightMm)
         style = fieldStyle(f, fit)
@@ -422,13 +444,11 @@ function prepareHtmlRenderer(template, { withToolbar = true, preparedDesign } = 
     if (layout.enabled && layout.fold) {
       // 对折桌牌：上联旋转 180°（对折后从背面读是正的），下联正排，中线画折线。
       // 上下联同一条记录——打印后沿折线对折，两面都能读
-      return records.map((rec) => {
-        return `<div class="page">`
-          + `<div class="fold-half flip">${fieldsHtml(rec)}</div>`
+      return records.map((rec) => page(
+          `<div class="fold-half flip">${fieldsHtml(rec)}</div>`
           + `<div class="fold-half">${fieldsHtml(rec)}</div>`
-          + `<div class="fold-line"></div>`
-          + `</div>`
-      })
+          + (overprint ? '' : '<div class="fold-line"></div>')
+      ))
     }
     if (layout.enabled) {
       const chunks = []
@@ -439,26 +459,34 @@ function prepareHtmlRenderer(template, { withToolbar = true, preparedDesign } = 
       // 每格位置仍由自身序号推出，所以末页不满时位置依然正确
       return chunks.map((chunk) => {
         const cells = chunk.map((rec, k) => {
-          const cx = layout.offsetX + (k % layout.cols) * layout.itemW
-          const cy = layout.offsetY + Math.floor(k / layout.cols) * layout.itemH
-          return `<div class="cell${layout.showCutMarks ? ' cut' : ''}" style="`
+          const col = k % layout.cols, row = Math.floor(k / layout.cols)
+          const cx = layout.offsetX + (mirror === 'x' ? layout.cols - 1 - col : col) * layout.itemW
+          const cy = layout.offsetY + (mirror === 'y' ? layout.rows - 1 - row : row) * layout.itemH
+          return `<div class="cell${layout.showCutMarks && !overprint ? ' cut' : ''}" style="`
             + `left:${cx}mm;top:${cy}mm;width:${layout.itemW}mm;height:${layout.itemH}mm;`
             + `">${fieldsHtml(rec)}</div>`
         })
-        return `<div class="page">${cells.join('')}</div>`
+        return page(cells.join(''))
       })
     }
-    return records.map((rec) => `<div class="page">${fieldsHtml(rec)}</div>`)
+    return records.map((rec) => page(fieldsHtml(rec)))
   }
 
   // 只内联本模板实际用到的字体：全部内联会让单份 HTML 随字体库无限膨胀（实测 16MB/份）
-  const usedFamilies = [...new Set([...fields.map((f) => f.fontFamily), ...designOutput.fontFamilies].filter(Boolean))]
+  const usedFamilies = [...new Set([...fields.map((f) => f.fontFamily), ...(overprint ? [] : designOutput.fontFamilies)].filter(Boolean))]
   const fontCss = fontFaceCss(usedFamilies)
+  // 正反面共用纸型和分页样式，各自的底图、字体和设计图层独立。
+  const sideCss = [
+    fontCss || '', designOutput.css || '',
+    !bg ? '' : layout.enabled
+      ? `${side ? '.' + side + ' ' : ''}.cell { background-image: url('${bg}'); }`
+      : `${side ? '.' + side : shifted ? '.sheet-content' : '.page'} { background-image: url('${bg}'); background-size: 100% 100%; }`,
+  ].join('\n')
+  if (side === 'back') return records => ({ pages: renderPages(records), sideCss })
   const head = [
     '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n',
     `<title>${escapeHtml(template.name || '打印预览')}</title>\n<style>\n`,
-    fontCss ? fontCss + '\n' : '',
-    designOutput.css ? designOutput.css + '\n' : '',
+    sideCss + '\n',
     `@page { size: ${widthMm}mm ${heightMm}mm; margin: 0; }\n`,
     '* { box-sizing: border-box; }\n',
     'body { margin: 0; background: #f0f0f0; }\n',
@@ -467,15 +495,13 @@ function prepareHtmlRenderer(template, { withToolbar = true, preparedDesign } = 
     withToolbar ? '' : 'html { overflow: hidden; }\n',
     '.page { position: relative; ',
     `width: ${widthMm}mm; height: ${heightMm}mm; `,
-    // 多联时底图归每格所有，整页不再铺底图
-    !layout.enabled && bg ? `background-image: url('${bg}'); background-size: 100% 100%; ` : '',
     'background-repeat: no-repeat; page-break-after: always; overflow: hidden; }\n',
+    shifted || side ? `.sheet-content { position: absolute; width: 100%; height: 100%; left: ${printOffset?.x || 0}mm; top: ${printOffset?.y || 0}mm; background-repeat: no-repeat; overflow: hidden; }\n` : '',
     '.page:last-child { page-break-after: auto; }\n',
     // 多联格子：底图铺满一格，字段以格子为定位参照系（.cell 是 absolute，成为 .pf 的包含块）。
     // 底图放在 .cell 类里（只写一次），而非逐格内联，避免大图在多页多格时重复膨胀 HTML。
     '.cell { position: absolute; overflow: hidden; background-repeat: no-repeat; '
       + 'background-size: 100% 100%;'
-      + (layout.enabled && bg ? ` background-image: url('${bg}');` : '')
       + ' }\n',
     // 裁切线：格边虚线，仅供手工裁切对位（0.2mm 极细，裁掉即不可见）
     '.cell.cut { outline: 0.2mm dashed rgba(0,0,0,0.35); outline-offset: -0.2mm; }\n',
@@ -503,10 +529,13 @@ function prepareHtmlRenderer(template, { withToolbar = true, preparedDesign } = 
         + '</div>\n'
       : '',
   ].join('')
-  const archiveFonts = withToolbar && fontCss.includes('pp://media/builtin-fonts/')
-  return records => {
-    const body = renderPages(records).join('')
-    const pageHead = archiveFonts ? require('./builtin-fonts.cjs').embedArchiveFonts(head, body) : head
+  return (records, reverse, groups) => {
+    const pages = groups ? groups.flatMap(g => renderPages(g.rows.map(i => records[i]))) : renderPages(records)
+    if (side === 'front' && reverse?.pages.length !== pages.length) throw Error('正反面页数不一致')
+    const body = reverse ? pages.map((p, i) => p + reverse.pages[i]).join('') : pages.join('')
+    const combined = reverse ? head.replace('</style>', () => reverse.sideCss + '\n</style>') : head
+    const archiveFonts = withToolbar && combined.includes('pp://media/builtin-fonts/')
+    const pageHead = archiveFonts ? require('./builtin-fonts.cjs').embedArchiveFonts(combined, body) : combined
     return { head: pageHead, body, html: pageHead + body + '\n</body>\n</html>' }
   }
 }

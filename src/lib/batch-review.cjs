@@ -1,4 +1,5 @@
 const { fitField } = require('../../electron/field-fit.cjs')
+const { matchesCondition, qrBox } = require('../../electron/variable-fields.cjs')
 const { isPlaceholder } = require('../../electron/placeholder.cjs')
 
 // One immutable input snapshot per open dialog. Changing the duplicate key
@@ -20,6 +21,8 @@ function createReview(ds, tpl, indexes, photos, measure) {
     for (let i = 0; i < fields.length; i++) {
       const field = fields[i]
       const key = field.column || field.key
+      if (field.when && !columns.has(field.when.column)) { add(row, key, '绑定', '显示条件引用的列已不存在'); continue }
+      if (!matchesCondition(field.when, rec)) continue
       const text = String(rec[key] ?? '').trim()
       if (columns.get(key)?.printOn !== true) { add(row, key, '绑定', columns.has(key) ? '未启用打印' : '缺少对应列'); continue }
       if (!text) { add(row, key, '空值', '字段未填写'); continue }
@@ -27,10 +30,10 @@ function createReview(ds, tpl, indexes, photos, measure) {
       const cache = layouts[i]
       let r = cache.get(text)
       if (!r) {
-        r = fitField(field, text, w, h, measure)
+        r = field.kind === 'qr' ? qrBox(field, w, h) : fitField(field, text, w, h, measure)
         if (cache.size < 128 && text.length <= 256) cache.set(text, r)
       }
-      if (r.overflow) add(row, key, '越界', '可能超出文字框或成品边界')
+      if (r.overflow) add(row, key, '越界', field.kind === 'qr' ? '二维码超出成品边界' : '可能超出文字框或成品边界')
       if ((longest.get(key)?.length || 0) < text.length) longest.set(key, { length: text.length, row })
       for (const [other, b] of rects) {
         if (Math.min(r.right, b.right) - Math.max(r.left, b.left) > .3 &&

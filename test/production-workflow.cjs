@@ -52,6 +52,16 @@ async function main() {
   assert.equal(changed.rows[1]['姓名'],'阿蓝')
   assert.deepEqual(changed.lastMerge.ids,[original.recordIds[1],changed.recordIds[3]])
   assert.deepEqual(print.historyScope(job.id, true), changed.lastMerge.ids)
+  const candidates = mode => api.call('job:historyScope', { smart:true, datasetId:id, templateId:tpl.id, mode })
+  assert.deepEqual(await candidates('pdf'), { missing:[changed.recordIds[3]], changed:[changed.recordIds[1]],
+    uncertain:[], checked:2, skipped:0 })
+  assert.deepEqual((await candidates('print')).missing,changed.recordIds)
+  saveOriginalJob(print.buildBatchHtml(id, tpl.id, [1], { forBatches:true }))
+  assert.deepEqual((await candidates('all')).changed,[])
+  print.createJob({ templateId:tpl.id, datasetId:id, mode:'images', recordCount:4, status:'canceled',
+    completedCount:1, historyRows:changed.recordIds.map(key => [key,'']) })
+  assert.deepEqual((await candidates('images')).uncertain,changed.recordIds.slice(0,1))
+  assert.deepEqual((await candidates('images')).missing,changed.recordIds.slice(1))
   assert.deepEqual(print.historyScope(partialJob.id, true), [original.recordIds[1]], '部分任务只选原范围内的修改，排除新增人员')
   const history = { ...job, selectionIds:print.historyScope(job.id, false) }
   assert.deepEqual(history.selectionIds, original.recordIds)

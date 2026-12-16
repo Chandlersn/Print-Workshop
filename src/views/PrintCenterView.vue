@@ -11,6 +11,7 @@ import PageHeader from '../components/PageHeader.vue'
 import AppIcon from '../components/AppIcon.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import { gotoCell } from '../lib/cell-nav.js'
+import { displayedDatasetId } from '../lib/active-dataset.js'
 import { resolveReprintScope, layoutFallbackText, filterRowIndexes } from '../lib/print-scope.cjs'
 import { formatBytes } from '../lib/format-bytes.cjs'
 import { toUserMessage } from '../../electron/user-error.cjs'
@@ -24,6 +25,17 @@ const datasets = ref([])
 const templates = ref([])
 const jobs = ref([])
 import PreflightDialog from '../components/PreflightDialog.vue'
+import PrintCalibration from '../components/PrintCalibration.vue'
+import TemplateBundle from '../components/TemplateBundle.vue'
+import ProductionTools from '../components/ProductionTools.vue'
+import { hasOutput, jointRosters } from '../lib/review-output.js'
+
+const props = defineProps({ pendingDraft: Object, draftResult: Object })
+const emit = defineEmits(['edit-template', 'result-read'])
+const bundleTools = ref(null)
+const bundleRosters = computed(() => jointRosters(templates.value))
+let pendingBundleId = ''
+const productionTools = ref(null)
 const reviewOpen = ref(false)
 function previewReview(position) {
   reviewOpen.value = false
@@ -73,7 +85,7 @@ function onPreviewPageKey(event) {
   if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
   if (!previewInfo.value || previewPagingDisabled.value || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return
   if (event.target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="slider"], [role="listbox"], [role="menu"], [role="tablist"]')) return
-  if (document.querySelector('.modal-mask, .cd-mask, .onboard-mask, [role="dialog"], [role="alertdialog"], .custom-select .cs-menu')) return
+  if (document.querySelector('dialog[open], .modal-mask, .cd-mask, .onboard-mask, [role="dialog"], [role="alertdialog"], .custom-select .cs-menu')) return
   event.preventDefault()
   stepPreviewPage(event.key === 'ArrowLeft' ? -1 : 1)
 }
@@ -100,7 +112,9 @@ const outputDpiOptions = [
   { value: '600', label: '600 dpi（高精）' },
   { value: 'original', label: '原图（不压缩）' },
 ]
-const previewLoading = ref(false)
+const previewBuilding = ref(false)
+const refreshingRecords = ref(false)
+const previewLoading = computed(() => previewBuilding.value || refreshingRecords.value)
 const activeJobKey = ref('')
 const taskProgress = ref(null)
 const cancelRequested = ref(false)
@@ -118,6 +132,7 @@ const progressText = computed(() => {
     : '正在取消，等待当前批次结束。已提交的打印内容无法撤回。'
   if (!p) return '正在准备出片…'
   if (p.phase === 'merge') return '正在合并 PDF…'
+  if (p.phase === 'group') return `正在导出第 ${p.index} / ${p.total} 组 · ${p.name}`
   if (p.phase === 'publish') return 'PDF 已生成，正在保存归档…'
   if (p.phase === 'image-start' || p.phase === 'image-done') return `已导出 ${p.index} / ${p.total} 张图片`
   if (p.phase === 'single') return '正在输出当前批次…'
@@ -170,24 +185,55 @@ const hasUnprintableIssue = computed(() =>
 
 const dsOptions = computed(() =>
   datasets.value.map((d) => ({ value: d.id, label: `${d.name}（${d.rowCount} 行）` })))
-// 只挡「画布上一个字段都没有」的半成品模板；无底图的白纸版式（多联证卡/对折桌牌）是合法可打的，
-// v0.1 起误加 hasBackground 条件把这类模板全部挡在下拉外，v0.2.3 修正
+// 空白草稿不列出。只有固定底图的模板也可作为背面，每人重复一份。
 const tplOptions = computed(() =>
   templates.value
-    .filter((t) => t.fieldCount > 0 || t.photoCount > 0)
-    .map((t) => ({ value: t.id, label: t.datasetName ? `${t.name} × ${t.datasetName}` : t.name,
-      badge: t.photoCount > 0 ? '变量图' : '' })))
+    .filter(hasOutput)
+    .map((t) => ({ value: t.id, label: t.datasetName ? `${t.name} × ${t.datasetName}` : t.name, template: t,
+      badge: t.fixedOnly ? '固定图' : t.photoCount > 0 ? '变量图' : '' })))
 const ready = computed(() => Boolean(selDs.value && selTpl.value))
 const dsTotalRows = computed(() => datasets.value.find((d) => d.id === selDs.value)?.rowCount ?? 0)
 /** 当前选中模板（含绑定信息） */
 const boundTpl = computed(() => templates.value.find((t) => t.id === selTpl.value) || null)
+const showPaper = ref(true)
+const printOffset = ref(null)
+const paperHtml = ref('')
+const comparingOffset = ref(false)
+const invalidOffset = ref(false)
+const calibrationKey = computed(() => JSON.stringify([selTpl.value, boundTpl.value?.pageSize]))
+watch(calibrationKey, () => {
+  printOffset.value = null
+  comparingOffset.value = invalidOffset.value = false
+  showPaper.value = true
+}, { flush: 'sync' })
+function syncPreviewOffset(compare = comparingOffset.value) {
+  comparingOffset.value = compare
+  const sheet = previewFrame.value?.contentDocument?.querySelector('.sheet-content')
+  if (!sheet) return
+  sheet.style.left = (compare ? 0 : printOffset.value?.x || 0) + 'mm'
+  sheet.style.top = (compare ? 0 : printOffset.value?.y || 0) + 'mm'
+}
+function applyCalibration(offset) {
+  const rebuild = !!printOffset.value !== !!offset
+  printOffset.value = offset
+  if (rebuild) rebuildPreview()
+  else syncPreviewOffset(false)
+}
 
 // 当前数据集的打印统计（从历史留痕聚合）：对照工作簿，遗漏一眼可辨
 const dsPrintStats = computed(() => {
   if (!selDs.value) return null
   const ds = datasets.value.find((d) => d.id === selDs.value)
   if (!ds) return null
-  const mine = jobs.value.filter((j) => j.datasetId === selDs.value && j.status === 'ok')
+  const seen = new Set()
+  const mine = []
+  for (const j of jobs.value) {
+    if (j.datasetId !== selDs.value || j.status !== 'ok' || j.trial) continue
+    if (!j.bundle) { mine.push(j); continue }
+    if (seen.has(j.bundle.id)) continue
+    seen.add(j.bundle.id)
+    mine.push({ createdAt: j.createdAt, partial: j.bundle.covered < j.totalRows, recordCount: j.bundle.copies })
+  }
   // 主口径只算全量出片（与数据页侧栏「已打」徽标一致）；补打单独统计，不混进主数字
   const full = mine.filter((j) => !j.partial)
   const part = mine.filter((j) => j.partial)
@@ -328,12 +374,15 @@ watch(() => designerNav.result, async result => {
 
 async function loadDetail() {
   const id = selDs.value
-  dsDetail.value = null
+  // 同一名单重载期间保留当前人员和页码，避免返回打印中心时操作按钮短暂消失。
+  if (dsDetail.value?.id !== id) dsDetail.value = null
   if (!id) return
   try {
     const detail = await window.printpress.getDataset(id)
     if (selDs.value === id) dsDetail.value = detail
-  } catch { /* 预览/打印会兜底报错 */ }
+  } catch {
+    if (selDs.value === id) dsDetail.value = null
+  }
 }
 
 /** 设置出片范围：null = 全量；数组 = 部分。同时记录行数快照供漂移守卫比对 */
@@ -480,17 +529,25 @@ async function rebuildPreview() {
   if (!ready.value) {
     previewHtml.value = ''
     previewInfo.value = null
-    previewLoading.value = false
+    previewBuilding.value = false
     return
   }
   // 竞态守卫：快速连切模板/数据集时，先发的请求可能后到，不做序号校验就会
   // 让旧模板的预览盖掉新选择——用户看到的是A 模板的版式，导出的却是 B。
   // 同文件 matchDataset 的 mismatchSeq 是同一范式。
-  previewLoading.value = true
+  previewBuilding.value = true
   try {
-    const built = await window.printpress.printGenerate({ ...buildPayload(), previewPage: previewPage.value, previewOnly: true })
+    const reference = boundTpl.value?.overprint && showPaper.value
+    const request = { ...buildPayload(), previewPage: previewPage.value, previewOnly: true }
+    // 校准时将纸面和墨迹分开。纸面不动，拖动只更新墨迹容器，不重复生成预览。
+    const overlay = reference && !!printOffset.value
+    const [built, paper] = await Promise.all([
+      window.printpress.printGenerate({ ...request, showPaper: !!reference && !overlay, printOffset: printOffset.value ? { ...printOffset.value } : undefined }),
+      overlay ? window.printpress.printGenerate({ ...request, showPaper: true }) : null,
+    ])
     if (seq !== previewSeq) return
-    previewHtml.value = built.html
+    paperHtml.value = paper ? paper.html.replace('</head>', '<style>.pf, [data-design-layer]:has([data-photo-layer-id]), .fold-line { visibility:hidden } .cell.cut { outline:none }</style></head>') : ''
+    previewHtml.value = overlay ? built.html.replace('</head>', '<style>body,.page {background:transparent}</style></head>') : built.html
     previewInfo.value = built
     // 新选择预览成功：旧选择的失败提示已过时，立即清掉不让它挂在界面上
     if (toast.value.startsWith('预览失败：')) dismissToast()
@@ -499,21 +556,29 @@ async function rebuildPreview() {
     previewHtml.value = ''
     previewInfo.value = null
     say(`预览失败：${toUserMessage(err)}`, true)
-  } finally { if (seq === previewSeq) previewLoading.value = false }
+  } finally { if (seq === previewSeq) previewBuilding.value = false }
 }
 
 /** 统一的打印请求载荷：数据集 × 模板 × 出片范围（rows=null 即全量，作用于全部行） */
-function buildPayload() {
+function buildPayload(action) {
   return {
     datasetId: selDs.value,
     templateId: selTpl.value,
     // rows 必须是普通数组：Vue 响应式数组是 Proxy，经 IPC 结构化克隆会抛
     // 「An object could not be cloned.」，故显式拷贝一份再传
-    rows: selRows.value ? [...selRows.value] : null,
+    rows: action === 'trial' ? [...pageRecordIndexes.value] : selRows.value ? [...selRows.value] : null,
     // 出片分辨率（I-49）：后端 normalizeOutputDpi 认数字与 'original'，
     // 非法值直接报错而不是静默回退到 300
     outputDpi: outputDpi.value === 'original' ? 'original' : Number(outputDpi.value),
   }
+}
+
+// 试打只校验当前纸张，顶部人数、页数和问题列表始终反映原出片范围。
+async function actionPhotoPreflight(action) {
+  if (action !== 'trial') return loadPhotoPreflight()
+  const result = await window.printpress.printPhotoPreflight(buildPayload(action))
+  if (!result.canOutput) await loadPhotoPreflight()
+  return result
 }
 
 async function loadPhotoPreflight() {
@@ -630,6 +695,7 @@ function onPreviewFrameLoad(event) {
   let doc
   try { doc = event.target.contentDocument } catch { return }
   if (!doc) return
+  syncPreviewOffset()
   doc.addEventListener('click', event => {
     if (event.detail !== 0 || photoDrag) return
     const img = event.target.closest?.('img[data-photo-layer-id]')
@@ -895,6 +961,19 @@ async function confirmRebind() {
   }
 }
 
+function openRosterBundle(group) {
+  if (busy.value || refreshingRecords.value) return
+  pendingBundleId = group.templates[0].id
+  selTpl.value = pendingBundleId
+}
+// 快捷入口和普通手动选择共用名单加载、范围与校验。等实际名单加载完再打开清单。
+watch(bundleTools, panel => {
+  if (!panel || !pendingBundleId) return
+  const id = pendingBundleId
+  pendingBundleId = ''
+  if (selTpl.value === id) panel.open()
+}, { flush:'post' })
+
 // 数据集变化 → 清空行级范围（旧索引对新数据集无意义）并重载行数据
 watch(selDs, async () => {
   setScope(null)
@@ -972,14 +1051,14 @@ async function runAction(action) {
   if (!ready.value || busy.value || mismatched.value || scopeNeedsReview.value) return
   busy.value = true
   try {
-    const photo = await loadPhotoPreflight()
+    const photo = await actionPhotoPreflight(action)
     if (!photo) { say(photoPreflightError.value || '出片范围已变化，请重新检查'); return }
     if (!photo.canOutput) {
       showPhotoIssues('')
       say('选中范围内有照片冲突或坏图，请先处理问题行')
       return
     }
-    const v = await window.printpress.printValidate(buildPayload())
+    const v = await window.printpress.printValidate(buildPayload(action))
     if (v.issues.length > 0 || (v.duplicates && v.duplicates.length)) {
       validateResult.value = v
       pendingAction.value = action
@@ -1004,13 +1083,15 @@ async function confirmProceed() {
   validateResult.value = null
   busy.value = true
   try {
-    const photo = await loadPhotoPreflight()
+    const photo = await actionPhotoPreflight(action)
     if (!photo || !photo.canOutput || photo.fingerprint !== pendingPhotoFingerprint.value) {
       if (photo && !photo.canOutput) showPhotoIssues('')
       say('照片预检结果已变化，请重新检查后出片')
       return
     }
     await execute(action, photo.fingerprint)
+  } catch (err) {
+    say(`操作失败：${toUserMessage(err)}`)
   } finally {
     pendingPhotoFingerprint.value = ''
     busy.value = false
@@ -1074,8 +1155,46 @@ function outputResultText(stats) {
   return `；${parts.join('，')}`
 }
 
-async function execute(action, preflightFingerprint) {
-  const payload = buildPayload()
+async function createOutputTemplate(kind, mode) {
+  const panel = kind === 'bundle' ? bundleTools.value : productionTools.value
+  if (busy.value || !panel || !boundTpl.value) return
+  const sourceId = selTpl.value, datasetId = selDs.value
+  busy.value = true
+  try {
+    const source = await window.printpress.getTemplate(sourceId)
+    if (source.datasetId !== datasetId) throw Error('模板已换绑，请重新选择名单。')
+    const image = mode === 'image' ? await window.printpress.uploadBackgroundDialog() : null
+    if (image?.canceled || !panel.isOpen()) return
+    const seed = mode === 'copy' ? source : { fields: [], layout: source.layout }
+    delete seed.id
+    delete seed.format
+    seed.origin = 'user'
+    seed.datasetId = datasetId
+    const { w, h } = boundTpl.value.paper
+    const pageId = typeof source.pageSize === 'string' ? source.pageSize : source.pageSize?.id
+    seed.pageSize = { id: pageId || 'custom', w, h }
+    const base = source.name + (kind === 'duplex' ? ' · 背面' : mode === 'copy' ? ' · 副本' : ' · 新模板')
+    seed.name = base
+    for (let i = 2; templates.value.some(t => t.name === seed.name); i++) seed.name = base + ' ' + i
+    if (image) {
+      seed.background = image.background
+      seed.bgSize = { width: image.width, height: image.height }
+    }
+    panel.close()
+    emit('edit-template', { kind, mode, sourceId, datasetId, datasetName: dsDetail.value.name, seed })
+  } catch (err) { panel.showError(toUserMessage(err)) }
+  finally { busy.value = false }
+}
+
+async function outputProduction(action, fingerprint, params) {
+  if (busy.value || !ready.value || scopeNeedsReview.value || photoEditDirty.value) return
+  busy.value = true
+  try { await execute(action, fingerprint, params) }
+  finally { busy.value = false }
+}
+
+async function execute(action, preflightFingerprint, params) {
+  const payload = { ...buildPayload(action), ...params }
   payload.preflightFingerprint = preflightFingerprint
   activeJobKey.value = `ui-${Date.now()}-${Math.random().toString(36).slice(2)}`
   payload.jobKey = activeJobKey.value
@@ -1089,11 +1208,14 @@ async function execute(action, preflightFingerprint) {
       if (r.canceled) { say('已取消导出'); return }
       // 体积用**真实字节数**报（估算只是模型，见 I-49）；页数分批时以实际合并结果为准
       const pages = r.pages ?? previewInfo.value?.pageCount ?? '?'
-      say(`PDF 已导出（${pages} 页${r.bytes ? ` · ${formatBytes(r.bytes)}` : ''}）${outputResultText(r.output)}`, true)
+      if (r.groupCount) say(`分组 PDF 已导出 · ${r.groupCount} 个文件 · ${pages} 页 · ${r.path}`, true)
+      else say(`${payload.templateParts ? '联合 ' : payload.duplex ? '双面 ' : ''}PDF 已导出（${pages} 页${r.bytes ? ` · ${formatBytes(r.bytes)}` : ''}）${outputResultText(r.output)}`, true)
     } else {
+      if (printOffset.value) payload.printOffset = { ...printOffset.value }
+      if (action === 'trial') payload.trial = true
       const r = await window.printpress.printSend(payload)
       outputRecordWarning.value = r.recordWarning || ''
-      if (r.ok) say(`已发送打印机${outputResultText(r.output)}`, true)
+      if (r.ok) say(`${action === 'trial' ? '已提交试打 1 页，未标记整批已打印' : payload.duplex ? '双面任务已发送打印机' : '已发送打印机'}${outputResultText(r.output)}`, true)
       // Chromium 的 print 回调给的是英文（'Print job canceled' / 'Invalid printer settings'），
       // 不能直接贴给用户；给一个贴合场景的兜底（I-48）
       else if (r.canceled) say('已取消打印')
@@ -1200,14 +1322,14 @@ async function discardImages(id) {
     pending.value = pending.value.filter(item => item.id !== id)
   } catch (err) { say(toUserMessage(err)) }
 }
-function selectChanged(ids) {
+function selectChanged(ids, smart = false) {
   const changes = resolveReprintScope({ partial: true, selectionIds: ids }, dsDetail.value?.recordIds)
   if (!ids?.length || changes.reason) {
     say(!ids?.length ? '没有新增或修改的记录' : changes.reason)
     return
   }
   setScope(changes.rows)
-  say('已选中 ' + changes.rows.length + ' 条新增或修改的记录，请预览后出片')
+  say('已选中 ' + changes.rows.length + (smart ? ' 名补打人员' : ' 条新增或修改的记录') + '，请预览后出片')
 }
 
 async function reprint(job, changesOnly = false) {
@@ -1250,6 +1372,19 @@ async function reprint(job, changesOnly = false) {
     return
   }
   setScope(resolved.rows)
+  if (job.duplex || job.groupBy) {
+    await nextTick()
+    if (productionTools.value) productionTools.value.open(job.duplex ? 'duplex' : 'groups', job)
+    else say('原输出设置不可用，请核对模板关联的名单')
+    return
+  }
+  if (job.trial) {
+    // 试打只能回到校准预览。换纸或修改模板后须再次核对当前纸张。
+    const offset = job.printOffset
+    applyCalibration(offset && [offset.x, offset.y].every(n => Number.isFinite(n) && Math.abs(n) <= 20) ? offset : null)
+    say('已恢复试打范围和偏移，请检查预览，在「打印校准」中重新试打。')
+    return
+  }
   if (job.mode === 'images') {
     if (job.imageNameFields?.length === 2) {
       imageNameField1.value = job.imageNameFields[0]
@@ -1277,9 +1412,21 @@ const statusLabel = { ok: '完成', failed: '失败', canceled: '取消' }
 onActivated(async () => {
   window.addEventListener('pointerdown', onBlankPointerDown, true)
   window.addEventListener('keydown', onPreviewPageKey)
-  await refreshAll()
+  refreshingRecords.value = true
+  try {
+    await refreshAll()
+    if (ready.value) await loadDetail()
+  } finally { refreshingRecords.value = false }
+  const result = props.draftResult
+  if (result) {
+    emit('result-read')
+    await nextTick()
+    if (result.sourceId !== selTpl.value || result.datasetId !== dsDetail.value?.id || scopeNeedsReview.value) {
+      say('原出片范围已变化，请重新选择模板和人员。')
+    } else if (result.kind === 'bundle') bundleTools.value?.open(result.templateId)
+    else productionTools.value?.open('duplex', null, result.templateId)
+  }
   if (!ready.value) return
-  await loadDetail()
   const row = returnedPhotoRowId ? dsDetail.value?.recordIds?.indexOf(returnedPhotoRowId) : -1
   if (returnedPhotoRowId && row < 0) say('人员记录已变化，请重新选择并检查照片')
   if (row >= 0 && !scopeNeedsReview.value) {
@@ -1307,13 +1454,17 @@ onDeactivated(() => {
       <template #actions>
         <div class="toolbar-actions" aria-label="出片操作">
           <button class="btn" :disabled="!ready || busy || mismatched || scopeNeedsReview || photoEditBusy || photoEditDirty || photoInteraction || imageNameFieldOptions.length < 2" @click="exportIndividualImages"><AppIcon name="image" /> {{ busy && activeJobKey.startsWith('images-') ? '正在导出图片…' : `逐条导出 ${imageFormatLabel}` }}</button>
-          <button class="btn" :disabled="!ready || busy || mismatched || scopeNeedsReview || photoEditBusy || photoEditDirty || photoInteraction" @click="runAction('print')"><AppIcon name="print" /> 直接打印</button>
+          <button class="btn" :disabled="!ready || busy || invalidOffset || comparingOffset || refreshingRecords || mismatched || scopeNeedsReview || photoEditBusy || photoEditDirty || photoInteraction" @click="runAction('print')"><AppIcon name="print" /> 直接打印</button>
           <button class="btn btn-primary" :disabled="!ready || busy || mismatched || scopeNeedsReview || photoEditBusy || photoEditDirty || photoInteraction" @click="runAction('pdf')"><AppIcon name="download" /> 导出 PDF</button>
         </div>
         <button class="btn btn-mini history-trigger" @click="historyOpen = true"><AppIcon name="history" /> 打印历史<span>{{ jobs.length }}</span></button>
       </template>
     </PageHeader>
 
+    <div v-if="pendingDraft" class="scope-bar" role="status">
+      <span>还有一份{{ pendingDraft.kind === 'bundle' ? '联合 PDF 模板' : '背面模板' }}正在制作。</span>
+      <button class="btn btn-mini" :disabled="busy" @click="emit('edit-template', pendingDraft)">继续编辑</button>
+    </div>
     <div v-if="outputRecordWarning" class="scope-bar mismatch-bar" role="alert">
       <span class="scope-note">{{ outputRecordWarning }}</span>
       <button class="btn btn-mini" @click="outputRecordWarning = ''">知道了</button>
@@ -1323,7 +1474,14 @@ onDeactivated(() => {
       <div class="toolbar-row toolbar-row-template">
         <div class="toolbar-control">
           <span class="tb-label">模板</span>
-          <CustomSelect v-model="selTpl" :disabled="busy || photoEditBusy || photoEditDirty || photoInteraction" :options="tplOptions" placeholder="选择模板" width="240px" />
+          <CustomSelect v-model="selTpl" class="template-picker" :disabled="busy || photoEditBusy || photoEditDirty || photoInteraction"
+            :options="tplOptions" placeholder="选择模板" width="240px">
+            <template #suffix="{ option: { template } }">
+              <span v-if="template.bundleIssue" class="template-issue" :title="template.bundleIssue">需检查</span>
+              <span v-else-if="displayedDatasetId && template.datasetId === displayedDatasetId && template.fieldCount" class="print-flag"
+                :title="'使用当前表格 · ' + template.bundleFields.join('、')">印</span>
+            </template>
+          </CustomSelect>
         </div>
         <!-- 模板已绑定数据集：直接显示关联关系，不可错配 -->
         <template v-if="boundTpl && boundTpl.datasetId">
@@ -1338,6 +1496,22 @@ onDeactivated(() => {
         </div>
       </div>
 
+      <PrintCalibration v-if="ready" :key="calibrationKey" :profile-key="calibrationKey" :offset="printOffset"
+        :disabled="busy || refreshingRecords || photoEditBusy || photoEditDirty || photoInteraction || showValidate"
+        :can-trial="!!previewInfo && !previewLoading && !mismatched && !scopeNeedsReview && pageRecordIndexes.length > 0"
+        :page="previewPage + 1" @apply="applyCalibration" @compare="syncPreviewOffset" @invalid="invalidOffset = $event" @trial="runAction('trial')" />
+      <TemplateBundle v-if="ready && dsDetail?.id === selDs && boundTpl?.datasetId === selDs" ref="bundleTools"
+        :key="selTpl + '/' + selDs" :dataset="dsDetail" :template-id="selTpl" :templates="templates" :rows="selRows"
+        :dpi="outputDpi" :pending-draft="!!pendingDraft" @create="createOutputTemplate('bundle', $event)"
+        :disabled="busy || refreshingRecords || photoEditBusy || photoEditDirty || photoInteraction || scopeNeedsReview || showValidate"
+        @refresh-templates="templates = $event"
+        @export="outputProduction('pdf', undefined, { templateId: $event[0].templateId, templateParts: $event })" />
+      <ProductionTools v-if="ready && dsDetail?.id === selDs && boundTpl?.datasetId === selDs" ref="productionTools"
+        :key="selTpl + '/' + selDs" :dataset="dsDetail" :template="boundTpl" :templates="templates" :rows="selRows"
+        :offset="printOffset" :dpi="outputDpi" :print-disabled="invalidOffset || comparingOffset"
+        :pending-draft="!!pendingDraft" @create="createOutputTemplate('duplex', $event)"
+        :disabled="busy || refreshingRecords || photoEditBusy || photoEditDirty || photoInteraction || scopeNeedsReview || mismatched || showValidate"
+        @output="outputProduction" @select="selectChanged($event, true)" />
       <details class="output-settings" data-testid="print-output-settings">
         <summary>出片设置 <span>· {{ outputDpi === 'original' ? 'PDF/打印：原图，图片：300 DPI' : `${outputDpi} DPI` }} · {{ imageFormatLabel }}{{ imageFormat === 'webp' ? '（无 DPI 元数据）' : '' }}<template v-if="imageNameField1 && imageNameField2"> · 文件名：{{ imageNameFieldOptions.find(item => item.value === imageNameField1)?.label }} + {{ imageNameFieldOptions.find(item => item.value === imageNameField2)?.label }}</template></span></summary>
         <div class="toolbar-row toolbar-row-output">
@@ -1364,6 +1538,11 @@ onDeactivated(() => {
       </details>
     </div>
 
+    <div v-if="boundTpl?.overprint" class="scope-bar overprint-bar" data-testid="print-overprint">
+      <strong>预印纸套打</strong>
+      <span>{{ showPaper ? '纸面固定，文字和照片跟随校准移动。' : '正在预览实际打印内容。' }}出片只含名单字段和变量照片。</span>
+      <button class="btn btn-mini" data-testid="print-toggle-paper" :disabled="previewPagingDisabled" @click="showPaper = !showPaper; rebuildPreview()">{{ showPaper ? '仅看出片' : '含底图对照' }}</button>
+    </div>
     <!-- 模板绑定的数据集已被删除：结构断链，给可读出路而非让预览静默失败 -->
     <div v-if="boundDsMissing" class="scope-bar mismatch-bar">
       <span class="det-flag st-failed">数据集已删除</span>
@@ -1395,6 +1574,7 @@ onDeactivated(() => {
         <template v-if="partialScope">· 不改数据集「已打」状态，仅留痕</template>
       </span>
       <span v-if="photoPreflight" class="scope-note range-count">本次 {{ photoPreflight.recordCount }} 人 · 预计 {{ photoPreflight.pageCount }} 页</span>
+      <span v-if="boundTpl?.fixedOnly" class="scope-note">固定底图会为每人重复一份</span>
       <span v-if="scopeNeedsReview" class="photo-preflight-error">名单或所选人员已变化，请重新选择打印范围</span>
       <span class="tb-spacer"></span>
       <button class="btn btn-mini" :disabled="busy || !dsDetail || scopeNeedsReview || photoEditBusy || photoEditDirty || photoInteraction" @click="reviewOpen = true">出片预检</button>
@@ -1448,8 +1628,24 @@ onDeactivated(() => {
     </div>
 
     <div v-if="!ready" class="empty-hint">
-      <p class="hint-main">选择模板后自动带出关联数据集，开始批量出片</p>
-      <p class="hint-sub">模板需已添加字段并关联数据集（在「模板工坊」制作）；底图可选，无底图的版式同样能打</p>
+      <div v-if="bundleRosters.length && !selTpl" class="quick-bundles">
+        <h3>可联合导出的名单</h3>
+        <div v-for="group in bundleRosters" :key="group.id" class="quick-roster">
+          <div>
+            <strong>{{ group.name }} · {{ group.templates.length }} 个模板</strong>
+            <p>{{ group.templates.slice(0, 3).map(t => t.name).join('、') }}{{ group.templates.length > 3 ? ' 等' : '' }}</p>
+          </div>
+          <button class="btn btn-mini" data-testid="bundle-quick" :disabled="busy || refreshingRecords" @click="openRosterBundle(group)">
+            <AppIcon name="copy" :size="15" />联合 PDF
+          </button>
+        </div>
+      </div>
+      <p v-else class="hint-main">先在上方选择模板，系统会带出关联名单</p>
+      <div v-if="tplOptions.length" class="output-hints">
+        <p><b>联合 PDF</b>自动勾选使用同一份名单的模板，确认顺序后合成一份 PDF。</p>
+        <p><b>双面打印</b>先选正面模板，再选择或制作背面，按正反面交替排页。</p>
+      </div>
+      <p class="hint-sub">在「模板」页选择名单，添加字段或照片并保存。底图可选，也可以只用固定底图。</p>
     </div>
 
     <div v-else class="preview-wrap">
@@ -1516,9 +1712,12 @@ onDeactivated(() => {
           class="preview-holder"
           :style="{ width: frameW * zoomK + 'px', height: frameTotalH * zoomK + 'px' }"
         >
+          <iframe v-if="paperHtml" class="paper-frame" :srcdoc="paperHtml" title="预印纸定位" sandbox=""
+            :style="{ width: frameW + 4 + 'px', height: frameTotalH + 'px', transform: 'scale(' + zoomK + ')' }"></iframe>
           <iframe
             ref="previewFrame"
             class="preview-frame"
+            :class="{ 'over-paper': paperHtml }"
             :style="{ width: frameW + 4 + 'px', height: frameTotalH + 'px', transform: 'scale(' + zoomK + ')' }"
             :srcdoc="previewHtml"
             title="打印预览"
@@ -1560,8 +1759,10 @@ onDeactivated(() => {
                 <td>{{ j.templateName }}</td>
                 <td>{{ j.datasetName }}</td>
                 <td>
-                  {{ j.mode === 'images' ? `导出 ${j.imageFormat === 'jpeg' ? 'JPG' : String(j.imageFormat || 'png').toUpperCase()}` : (modeLabel[j.mode] || j.mode) }}
-                  <span v-if="j.partial" class="partial-tag" :title="`仅出片 ${j.recordCount} 行，数据集共 ${j.totalRows} 行；不影响「已打」状态`">部分 {{ j.recordCount }}/{{ j.totalRows }}</span>
+                  <span v-if="j.trial" class="partial-tag" title="校准试打，不计入正式打印或补打">试打</span>
+                  <template v-else>{{ j.mode === 'images' ? `导出 ${j.imageFormat === 'jpeg' ? 'JPG' : String(j.imageFormat || 'png').toUpperCase()}` : (modeLabel[j.mode] || j.mode) }}</template>
+                  <span v-if="j.partial && !j.trial" class="partial-tag" :title="`仅出片 ${j.recordCount} 行，数据集共 ${j.totalRows} 行；不影响「已打」状态`">部分 {{ j.recordCount }}/{{ j.totalRows }}</span>
+                  <span v-if="j.duplex || j.groupBy" class="partial-tag">{{ j.duplex ? '双面' : '分组' }}</span>
                 </td>
                 <td :title="j.mode === 'images' && j.status !== 'ok' ? `已保存 ${j.completedCount || 0} 张，计划 ${j.recordCount} 张` : ''">
                   <template v-if="j.mode === 'images' && j.status !== 'ok'">{{ j.completedCount || 0 }}/{{ j.recordCount }}</template>
@@ -1570,7 +1771,7 @@ onDeactivated(() => {
                 <td><span class="det-flag" :class="'st-' + j.status">{{ statusLabel[j.status] || j.status }}</span></td>
                 <td class="row-actions">
                   <button v-if="j.snapshot" class="btn btn-mini" @click="openSnapshot(j.id)">查看</button>
-                  <button class="btn btn-mini" :disabled="busy" @click="reprint(j)">重打</button>
+                  <button class="btn btn-mini" :disabled="busy" @click="reprint(j)">{{ j.trial ? '恢复试打' : '重打' }}</button>
                   <button v-if="j.scopeDigest" class="btn btn-mini" :disabled="busy" @click="reprint(j, true)">选变更</button>
                   <button class="btn btn-mini job-del" @click="deleteJob(j)">删除</button>
                 </td>
@@ -1779,6 +1980,23 @@ onDeactivated(() => {
 }
 
 .toolbar-row-template { flex: 1 1 380px; }
+.template-picker :deep(.cs-menu) { width: max-content; max-width: min(480px, 100vw - 110px); }
+.template-picker :deep(.cs-option) { display: flex; align-items: center; gap: 8px; }
+.template-picker :deep(.cs-option-label),
+.template-picker :deep(.cs-label) { flex: 1; min-width: 0; text-align: left; overflow-wrap: anywhere; }
+.print-flag, .template-issue {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  color: var(--on-accent);
+  background: var(--accent-solid);
+}
+.template-issue { color: var(--warn); background: var(--paper-card); border: 1px solid currentColor; }
+.overprint-bar { background: var(--cinnabar-soft); color: var(--accent-ink); font-size: 12px; }
 .output-settings { min-width: 0; max-width: 100%; }
 .output-settings:not([open]) { flex: 0 1 auto; }
 .output-settings[open] { flex: 1 0 100%; border-top: 1px solid var(--line); padding-top: 8px; }
@@ -1949,6 +2167,15 @@ onDeactivated(() => {
   font-size: 15px;
   color: var(--ink-2);
 }
+.output-hints { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; }
+.quick-bundles { width: min(100%, 504px); max-height: 38vh; overflow: auto; }
+.quick-bundles h3 { margin: 0 0 10px; font-size: 15px; }
+.quick-roster { display: flex; align-items: center; gap: 14px; justify-content: space-between; border-top: 1px solid var(--line); padding: 12px 0; }
+.quick-roster div { min-width: 0; overflow-wrap: anywhere; }
+.quick-roster p { font-size: 12px; margin: 5px 0 0; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quick-roster button { flex: none; color: var(--accent-ink); }
+.output-hints p { width: 246px; background: var(--paper-card); border: 1px solid var(--line); padding: 12px 16px; border-radius: 8px; font-size: 13px; line-height: 1.7; color: var(--ink-2); }
+.output-hints b { display: block; margin-bottom: 3px; color: var(--ink); }
 
 .hint-sub {
   font-size: 12px;
@@ -2008,6 +2235,7 @@ onDeactivated(() => {
 }
 
 .preview-holder {
+  position: relative;
   margin: 0 auto;
   overflow: hidden;
   border: 1px solid var(--line-strong);
@@ -2015,8 +2243,11 @@ onDeactivated(() => {
   box-shadow: var(--shadow);
 }
 
-.preview-frame {
+.paper-frame { position: absolute; inset: 0; pointer-events: none; }
+.preview-frame.over-paper { position: relative; background: transparent; }
+.preview-frame, .paper-frame {
   display: block;
+  border: 0;
   background: #fff;
   transform-origin: top left;
 }

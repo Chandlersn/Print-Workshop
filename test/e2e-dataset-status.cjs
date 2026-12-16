@@ -113,12 +113,54 @@ app.whenReady().then(async () => {
   await click('.cd-btn.danger')
   await waitFor(`!document.querySelector('.row-actions .job-del') && document.body.textContent.includes('已删除')`, '删除成功')
   ok(!fs.existsSync(jobDir) && print.listJobs().length===0 && JSON.parse(fs.readFileSync(path.join(process.env.PRINTPRESS_DATA_DIR, 'print-jobs.json.bak'), 'utf8')).length===0, '真实删除释放快照照片目录、主索引和恢复备份记录')
+  await click('.history-head > button')
+  await evaluate(`document.querySelector('.toast button')?.click()`)
   await evaluate(`document.querySelectorAll('.nav-label')[0].click()`)
   await waitFor(`document.querySelectorAll('.ds-item').length>0`, '返回数据页')
   await evaluate(`(() => { const el=document.querySelector('.batch-select'); el.value='batch_a'; el.dispatchEvent(new Event('change',{bubbles:true})); })()`)
   await click('[data-print-status="printed"]')
   await waitFor(`document.querySelectorAll('.ds-item').length===1 && document.querySelector('.ds-name').textContent==='名单1'`, '已打状态仍在')
   ok(dataset.getDataset(originals[1].id).printCount===1, '删除历史后已打筛选仍显示累计打印状态')
+  await waitFor(`document.querySelector('.detail-title')?.textContent==='名单1'`, '数据页当前显示第一份名单')
+
+  // 两份同名、同字段、均已打印的名单，必须按数据页当前显示的记录区分。
+  const templates = require('../electron/templates.cjs')
+  const [, first, second] = originals
+  store.saveJson('datasets', store.loadJson('datasets').map(d => d.id === second.id ? { ...d, name: first.name } : d))
+  dataset.markPrinted(second.id, 'pdf')
+  for (const [ds, name] of [[first, '甲班证书'], [second, '乙班证书']]) {
+    dataset.setColumnPrint(ds.id, '姓名', true)
+    templates.saveTemplate({ name, datasetId: ds.id, pageSize: 'a4-portrait', fields: [{ column:'姓名', x:18, y:22, fontSize:14 }] })
+  }
+  const openTemplates = async () => {
+    await evaluate(`document.querySelectorAll('.nav-label')[4].click()`)
+    await click('.template-picker .cs-trigger')
+    await waitFor(`document.querySelectorAll('.template-picker .cs-option').length===2`, '两份同名表格的模板都能选择')
+    if (await evaluate(`!!document.querySelector('.template-picker .cs-option.selected')`)) {
+      await waitFor(`!!document.querySelector('[data-testid="template-bundle"]:enabled')`, '打印中心已刷新名单')
+    }
+    await evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`)
+  }
+  const marked = () => evaluate(`[...document.querySelectorAll('.template-picker .cs-option:has(.print-flag) .cs-option-label')].map(el => el.textContent).join()`)
+  await openTemplates()
+  ok(await marked() === '甲班证书 × 名单1', '只给数据页打开的表格标印，同名已打表格不标印')
+  await evaluate(`document.querySelector('.template-picker .cs-option:has(.print-flag)').click()`)
+  await waitFor(`!!document.querySelector('.template-picker .cs-trigger .print-flag')`, '选中当前表格的模板')
+  await evaluate(`document.querySelectorAll('.nav-label')[0].click()`)
+  await waitFor(`document.querySelectorAll('.ds-item.printed').length===2`, '两份表格都显示已打')
+  await evaluate(`[...document.querySelectorAll('.ds-item.printed')].find(el => el.querySelector('.ds-meta').textContent.includes('2 行')).click()`)
+  await waitFor(`document.querySelector('.detail-sub')?.textContent.includes('共 2 行')`, '切换到第二份同名名单')
+  await openTemplates()
+  ok(await marked() === '乙班证书 × 名单1' && await evaluate(`!document.querySelector('.template-picker .cs-trigger .print-flag')`),
+    '切表后标记转到新表格，已选的旧模板不再显示印')
+  fs.writeFileSync(path.join(artifacts, 'current-table.png'), (await ui.webContents.capturePage()).toPNG())
+  await click('.template-picker .cs-trigger')
+  await evaluate(`document.querySelectorAll('.nav-label')[0].click()`)
+  await waitFor(`!!document.querySelector('.ds-detail')`, '返回当前名单')
+  await evaluate(`(() => { const el=document.querySelector('.ds-search'); el.value='无匹配项'; el.dispatchEvent(new Event('input',{bubbles:true})) })()`)
+  await waitFor(`!!document.querySelector('.ds-none') && !document.querySelector('.ds-detail')`, '数据页未显示表格')
+  await openTemplates()
+  ok(await marked() === '', '数据页没有显示表格时不沿用上一次的印标记')
   fs.writeFileSync(path.join(artifacts, 'result.json'), JSON.stringify({ ok: true, checks }, null, 2))
   console.log('STATUS_E2E_OK', checks)
   clearTimeout(watchdog)

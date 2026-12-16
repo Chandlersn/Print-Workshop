@@ -73,6 +73,53 @@ function gridLines(lengthMm, spacing, subdivisions) {
   return lines
 }
 
+const MAX_GRID_COUNT = 100
+
+function gridCount(value) {
+  return Math.min(MAX_GRID_COUNT, Math.max(1, Math.round(Number(value)) || 1))
+}
+
+// 保留完整精度，避免用取整后的格宽累加时末根线偏离画布边缘。
+function dividedGrid(artboard, columns, rows, margin = 0, gap = 0) {
+  columns = gridCount(columns)
+  rows = gridCount(rows)
+  const spacingX = (artboard.w - 2 * margin - (columns - 1) * gap) / columns
+  const spacingY = (artboard.h - 2 * margin - (rows - 1) * gap) / rows
+  if (![margin, gap].every(n => Number.isFinite(n) && n >= 0) || Math.min(spacingX, spacingY) < 0.01) return null
+  return { columns, rows, spacingX, spacingY, margin, gap }
+}
+
+// 绘制、吸附和转参考线共享边界。间隔大于零时，间隔两侧均可对齐。
+function gridEdges(artboard, grid) {
+  if (!grid) return { x: [], y: [] }
+  if (grid.spacing !== undefined) {
+    return { x: gridSnapTargets(artboard.w, grid.spacing), y: gridSnapTargets(artboard.h, grid.spacing) }
+  }
+  const { margin, gap } = grid
+  function edges(count, size) {
+    const result = []
+    for (let i = 0; i < count; i++) {
+      const start = margin + i * (size + gap)
+      if (i === 0 || gap > 0) result.push(round(start))
+      result.push(round(start + size))
+    }
+    return result
+  }
+  return { x: edges(grid.columns, grid.spacingX), y: edges(grid.rows, grid.spacingY) }
+}
+
+function missingGridGuides(artboard, edges, existing) {
+  const additions = []
+  for (const axis of ['x', 'y']) {
+    const span = axis === 'x' ? artboard.w : artboard.h
+    const known = new Set(existing.filter(g => g.axis === axis).map(g => round(g.position)))
+    for (const position of edges[axis]) {
+      if (position > 0 && position < round(span) && !known.has(position)) additions.push({ axis, position })
+    }
+  }
+  return additions
+}
+
 /**
  * 网格**渲染**用的像素步长：主格线与次格线各占多少像素。界面拿它画 CSS 重复渐变。
  *
@@ -120,7 +167,7 @@ function gridSnapTargets(lengthMm, spacing) {
  * @param {{w:number,h:number}} o.artboard 画布尺寸（毫米）
  * @param {object}   o.enabled  四类开关
  * @param {Array}    o.guides   参考线 `[{ axis:'x'|'y', position }]`（axis='x' 是垂直线）
- * @param {object}   o.grid     布局网格 `{ spacing }`，仅在 enabled.grid 时用
+ * @param {object}   o.grid     固定间距 `{ spacing }` 或画布均分 `{ spacingX, spacingY }`
  * @param {Array}    o.others   其他图层的包围盒 `[{ x, y, w, h }]`
  */
 function snapTargets({ artboard, enabled = DEFAULT_SNAP_TARGETS, guides = [], grid = null, others = [] } = {}) {
@@ -140,9 +187,10 @@ function snapTargets({ artboard, enabled = DEFAULT_SNAP_TARGETS, guides = [], gr
       ;(guide.axis === 'x' ? x : y).push(Number(guide.position))
     }
   }
-  if (on('grid') && grid && Number(grid.spacing) > 0) {
-    x.push(...gridSnapTargets(boardW, grid.spacing))
-    y.push(...gridSnapTargets(boardH, grid.spacing))
+  if (on('grid') && grid) {
+    const edges = gridEdges(artboard, grid)
+    x.push(...edges.x)
+    y.push(...edges.y)
   }
   if (on('layers')) {
     for (const box of others) {
@@ -186,6 +234,33 @@ function computeSnap({ moving, dx = 0, dy = 0, targets, threshold = 0 } = {}) {
   return { dx: dx + x.delta, dy: dy + y.delta, x: x.line, y: y.line }
 }
 
+// 只量与选区在另一轴有交集的最近邻。两边距离接近时，对齐到中间的等距位置。
+function measureGaps(moving, others, snapped, threshold) {
+  const result = { ...snapped, gaps: [] }
+  for (const axis of ['x', 'y']) {
+    const [size, cross, crossSize] = axis === 'x' ? ['w', 'y', 'h'] : ['h', 'x', 'w']
+    const start = moving[axis] + snapped['d' + axis]
+    const end = start + moving[size]
+    const edge = moving[cross] + snapped['d' + cross]
+    let before, after
+    for (const box of others) {
+      const low = Math.max(edge, box[cross])
+      const high = Math.min(edge + moving[crossSize], box[cross] + box[crossSize])
+      if (high <= low) continue
+      const near = box[axis], far = near + box[size]
+      if (far <= start && (!before || far > before.at)) before = { at: far, cross: (low + high) / 2 }
+      if (near >= end && (!after || near < after.at)) after = { at: near, cross: (low + high) / 2 }
+    }
+    const shift = before && after ? (after.at - end - (start - before.at)) / 2 : 0
+    const delta = snapped[axis] === null && Math.abs(shift) < threshold ? shift : 0
+    result['d' + axis] += delta
+    const equal = !!(before && after && Math.abs(shift - delta) < 0.001)
+    if (before && start + delta > before.at) result.gaps.push({ axis, start: before.at, end: start + delta, cross: before.cross, equal })
+    if (after && end + delta < after.at) result.gaps.push({ axis, start: end + delta, end: after.at, cross: after.cross, equal })
+  }
+  return result
+}
+
 /**
  * 从标尺拖出参考线时的落点：把「指针相对画布左/上缘的像素偏移」换算成毫米，
  * **夹在画布内**并取 1 位小数。
@@ -209,6 +284,12 @@ module.exports = {
   RULER_MIN_LABEL_PX,
   rulerTicks,
   gridLines,
+  MAX_GRID_COUNT,
+  gridCount,
+  dividedGrid,
+  gridEdges,
+  missingGridGuides,
+  measureGaps,
   gridPixelSteps,
   gridSnapTargets,
   snapTargets,

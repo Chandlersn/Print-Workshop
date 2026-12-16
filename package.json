@@ -53,6 +53,7 @@
     "concurrently": "^8.2.2",
     "electron": "^28.3.3",
     "electron-builder": "^24.9.1",
+    "jsqr": "1.4.0",
     "marked": "17.0.5",
     "vite": "^5.4.21",
     "wait-on": "^7.2.0"
@@ -63,6 +64,7 @@
     "electron-updater": "^6.8.9",
     "harfbuzzjs": "1.6.4",
     "onnxruntime-node": "1.22.0",
+    "qrcode-generator": "1.4.4",
     "vue": "^3.5.30",
     "xlsx": "^0.18.5",
     "yauzl": "^2.10.0"

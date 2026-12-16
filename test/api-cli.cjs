@@ -165,6 +165,7 @@ const ADDED_CHANNELS = [
   'print:pendingImages', 'print:discardImages', 'print:resumeImages', 'job:historyScope',
   'dataset:previewMerge', 'dataset:applyMerge',
   'print:photoPreflight',
+  'print:listPrinters',
   'print:exportImages',
   'print:cancel',
 ]

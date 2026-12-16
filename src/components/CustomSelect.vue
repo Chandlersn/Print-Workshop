@@ -76,6 +76,7 @@ onBeforeUnmount(() => {
   <div ref="rootEl" class="custom-select" :style="{ width }">
     <button type="button" class="cs-trigger" :disabled="disabled" :class="{ open, badged: selectedOption?.badge }" :title="selectedLabel" @click="toggle">
       <span class="cs-label" :style="{ fontFamily: selectedOption?.previewFont }" :class="{ placeholder: selectedLabel === placeholder }">{{ selectedLabel }}</span>
+      <slot v-if="selectedOption" name="suffix" :option="selectedOption" />
       <span v-if="selectedOption?.badge" class="cs-badge">{{ selectedOption.badge }}</span>
       <span class="cs-arrow" :class="{ open }"></span>
     </button>
@@ -92,6 +93,7 @@ onBeforeUnmount(() => {
         >
           <span class="cs-option-label" :class="{ 'cs-font-preview': row.previewFont }" :style="{ fontFamily: row.previewFont }">{{ row.label }}</span>
           <span v-if="row.hint" class="cs-option-hint">{{ row.hint }}</span>
+          <slot name="suffix" :option="row" />
           <span v-if="row.badge" class="cs-badge">{{ row.badge }}</span>
         </button>
       </template>

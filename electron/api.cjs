@@ -42,6 +42,7 @@ const fieldCheck = require('./field-check.cjs')
 const photoLibrary = require('./photo-library.cjs')
 const designPackage = require('./design-package.cjs')
 const printDomain = require('./print.cjs')
+const { preparePagedOutput, exportGroups } = require('./production.cjs')
 const printBatch = require('./print-batch.cjs')
 const dataDirModule = require('./data-dir.cjs')
 const photoSelections = new Map()
@@ -297,8 +298,9 @@ const OPS = {
       OPS['print:exportImages'].run({ ...params, jobKey: p.jobKey, includeFiles: false }, ctx, journal)),
   },
   'job:historyScope': {
-    params: { id: { required: true }, changesOnly: { required: false } },
-    run: p => printDomain.historyScope(p.id, p.changesOnly === true),
+    params: { id: { required: false }, changesOnly: { required: false }, smart: { required: false },
+      datasetId: { required: false }, templateId: { required: false }, mode: { required: false } },
+    run: p => p.smart === true ? printDomain.reprintCandidates(p) : printDomain.historyScope(p.id, p.changesOnly === true),
   },
   'dataset:previewMerge': {
     params: { datasetId: { required: true }, filePath: { required: true }, key: { required: true }, sheet: { required: false }, headerRow: { required: false }, replaceEmpty: { required: false } },
@@ -1440,6 +1442,12 @@ const OPS = {
     run: p => printDomain.photoPreflight(String(p.datasetId), String(p.templateId), p.rows),
   },
 
+  'print:listPrinters': {
+    gui: 'printer',
+    params: {},
+    run: (_p, ctx) => ctx.printer.listPrinters(),
+  },
+
   // 组装批量 HTML（预览用，不落盘不留痕）
   // 出片分辨率在此**只做规划、不生成派生件**：预览照旧用原件，但能零额外 I/O
   // 报出「这次大约多大」。真正的降采样发生在 print:exportPdf / print:send。
@@ -1450,11 +1458,17 @@ const OPS = {
       rows: { required: false, desc: '行级勾选索引集合（0 基）；缺省 = 全量' },
       previewPage: { required: false, desc: '仅生成指定物理纸张的预览，0 基；保留全作业统计' },
       previewOnly: { required: false, desc: '仅需预览时省略归档 HTML' },
+      previewMirror: { required: false, desc: '双面预览的背面格位翻转轴 x / y' },
+      showPaper: { required: false, desc: '套打时显示预印纸对照图，仅用于屏幕预览' },
+      printOffset: { required: false, desc: '预览直接打印的位置补偿，单位毫米' },
       outputDpi: { required: false, desc: '出片分辨率 150/300/600 或 original；缺省 300。仅用于体积预估' },
     },
     run: (p) => printDomain.buildBatchHtml(String(p.datasetId), String(p.templateId), p.rows, {
       previewPage: p.previewPage,
       previewOnly: p.previewOnly === true,
+      previewMirror: p.previewOnly === true ? p.previewMirror : undefined,
+      showPaper: p.showPaper === true,
+      printOffset: p.previewOnly === true ? p.printOffset : undefined,
       requirePrintableFields: true,
       outputDpi: p.outputDpi,
       encodeDerivatives: false,
@@ -1481,19 +1495,40 @@ const OPS = {
       templateId: { required: true, desc: '模板 id' },
       rows: { required: false, desc: '行级勾选索引集合（0 基）；缺省 = 全量' },
       savePath: { required: false, desc: 'PDF 保存绝对路径；缺省时经 GUI 保存对话框询问' },
+      templateParts: { required: false, desc: '同一名单联合 PDF，按序传入各模板的 templateId、when、recordIds 和 preflightFingerprint' },
+      duplex: { required: false, desc: '双面交错排页，传入 backTemplateId、edge（longEdge 或 shortEdge）和背面 preflightFingerprint' },
+      groupBy: { required: false, desc: '按名单列 key 分组，每组一个 PDF' },
+      outputDir: { required: false, desc: '分组 PDF 的父目录，缺省打开目录选择框' },
       batchRows: { required: false, desc: '每批目标记录数；照片缺省25，普通作业缺省100' },
       jobKey: { required: false, desc: '任务键（进度/取消关联）；缺省自动生成并随结果返回' },
       outputDpi: { required: false, desc: '出片分辨率 150/300/600 或 original；缺省 300。照片先降到图框需要的像素再出片' },
       preflightFingerprint: { required: false, desc: '页面预检快照；数据、模板或照片关联变化时拒绝使用旧结果' },
     },
     run: async (p, ctx) => {
-      const { checkInputs } = await preparePrintInputs(p, p.outputDpi)
-      const built = printDomain.buildBatchHtml(String(p.datasetId), String(p.templateId), p.rows, {
-        outputDpi: p.outputDpi, requirePrintableFields: true, forBatches: true,
-      })
+      if (p.templateParts !== undefined) {
+        if (p.duplex !== undefined || p.groupBy !== undefined) throw Error('联合、双面和分组输出请分别使用')
+        if (!p.savePath && !ctx.dialog) throw guiRequired('print:exportPdf', '保存对话框')
+        const jobKey = p.jobKey ? String(p.jobKey) : newJobKey()
+        const task = registerPrintTask(jobKey)
+        try {
+          return await require('./template-bundle.cjs').exportBundle(p, ctx, task, event => {
+            if (event.phase === 'publish') task.cancelable = false
+            try { ctx.emit('print:progress', { jobKey, ...event }) } catch { /* 进度事件异常不阻断出片 */ }
+          })
+        } finally { printTasks.delete(jobKey) }
+      }
+      const { built, batches, checkInputs } = await preparePagedOutput(p, 'pdf')
 
       let savePath = p.savePath ? String(p.savePath) : ''
-      if (!savePath) {
+      if (built.groups) {
+        savePath = String(p.outputDir || '').trim()
+        if (!savePath) {
+          if (!ctx.dialog) throw guiRequired('print:exportPdf', '分组 PDF 保存文件夹')
+          const picked = await ctx.dialog.openDirectory({ title: '选择分组 PDF 的保存位置', properties: ['openDirectory', 'createDirectory'] })
+          if (picked.canceled || !picked.filePaths?.[0]) return { canceled: true }
+          savePath = picked.filePaths[0]
+        }
+      } else if (!savePath) {
         if (!ctx.dialog) {
           throw guiRequired('print:exportPdf', '保存对话框（无 GUI 时请用 savePath 指定输出路径）')
         }
@@ -1516,11 +1551,13 @@ const OPS = {
         if (x.phase === 'single' || x.phase === 'publish') task.cancelable = false
         try { ctx.emit('print:progress', { jobKey, ...x }) } catch { /* 进度事件异常不阻断出片 */ }
       }
-      const batches = printDomain.planBatches(built.recordCount, built.layout, p.batchRows ?? (built.photoAssets.length ? 25 : 100))
       try {
         let r
         checkInputs()
-        if (batches.length <= 1) {
+        if (built.groups) {
+          r = await exportGroups({ prepared: built, checkInputs, printer: ctx.printer, savePath, batches, onProgress,
+            shouldCancel: () => task.canceled })
+        } else if (batches.length <= 1) {
           onProgress({ phase: 'single', batches: 1 })
           r = await printBatch.exportPdfSingle({
             printer: ctx.printer, html: built.renderBatch(batches[0]), savePath,
@@ -1549,6 +1586,7 @@ const OPS = {
           datasetId: String(p.datasetId),
           datasetName: built.datasetName,
           mode: 'pdf',
+          duplex: built.duplex, groupBy: p.groupBy,
           recordCount: built.recordCount,
           totalRows: built.scope.total,
           partial: built.scope.partial,
@@ -1557,7 +1595,7 @@ const OPS = {
           snapshotHtml: built.snapshotHtml,
           photoAssets: built.photoAssets,
           status: 'ok',
-          detail: `${batches.length > 1
+          detail: r.groupCount ? `分组 PDF · ${r.groupCount} 组 · ${r.pages} 页 · ${r.path}` : `${batches.length > 1
             ? `${r.bytes} bytes → ${r.path}（${r.batches} 批合并，${r.pages} 页）`
             : `${r.bytes} bytes → ${r.path}`}${describeOutput(r.output || built.output, r.bake || built.bake)}`,
         }) } catch { recordWarning = 'PDF 已导出，但打印记录未完整保存，请勿重复导出。' }
@@ -1570,6 +1608,7 @@ const OPS = {
           datasetId: String(p.datasetId),
           datasetName: built.datasetName,
           mode: 'pdf',
+          duplex: built.duplex, groupBy: p.groupBy,
           recordCount: built.recordCount,
           totalRows: built.scope.total,
           partial: built.scope.partial,
@@ -1727,16 +1766,22 @@ const OPS = {
       templateId: { required: true, desc: '模板 id' },
       rows: { required: false, desc: '行级勾选索引集合（0 基）；缺省 = 全量' },
       silent: { required: false, desc: 'true 静默直打；缺省 false 弹系统打印对话框' },
+      printOffset: { required: false, desc: '整页打印偏移 {x,y}，毫米，右下为正，范围 ±20' },
+      trial: { required: false, desc: '仅试打一页，留痕但不更新整批已打印状态' },
+      duplex: { required: false, desc: '双面打印，传入 backTemplateId、edge（longEdge 或 shortEdge）和背面 preflightFingerprint' },
       batchRows: { required: false, desc: '每批目标记录数；照片缺省25，普通作业缺省100' },
       jobKey: { required: false, desc: '任务键（进度/取消关联）；缺省自动生成并随结果返回' },
       outputDpi: { required: false, desc: '出片分辨率 150/300/600 或 original；缺省 300。照片先降到图框需要的像素再送打' },
       preflightFingerprint: { required: false, desc: '页面预检快照；数据、模板或照片关联变化时拒绝使用旧结果' },
     },
     run: async (p, ctx) => {
-      const { checkInputs } = await preparePrintInputs(p, p.outputDpi)
-      const built = printDomain.buildBatchHtml(String(p.datasetId), String(p.templateId), p.rows, {
-        outputDpi: p.outputDpi, requirePrintableFields: true, forBatches: true,
-      })
+      if (p.trial !== undefined && typeof p.trial !== 'boolean') throw new Error('试打参数必须是布尔值')
+      if (p.trial && !Array.isArray(p.rows)) throw new Error('试打必须指定一张纸内的记录')
+      const { built, batches, checkInputs } = await preparePagedOutput(p, 'print')
+      if (p.trial === true) {
+        if (built.pageCount !== 1) throw new Error('试打必须指定一张纸内的记录')
+        built.scope.partial = true
+      }
       const silent = Boolean(p && p.silent)
       const jobKey = p.jobKey ? String(p.jobKey) : newJobKey()
       const task = registerPrintTask(jobKey)
@@ -1744,7 +1789,6 @@ const OPS = {
         if (x.phase === 'single' || (x.phase === 'submit-start' && x.index === x.batches)) task.cancelable = false
         try { ctx.emit('print:progress', { jobKey, ...x }) } catch { /* 进度事件异常不阻断出片 */ }
       }
-      const batches = printDomain.planBatches(built.recordCount, built.layout, p.batchRows ?? (built.photoAssets.length ? 25 : 100))
       // 直打失败必须留痕：打印是唯一会真正消耗纸张的出口，打印机离线、驱动报错、
       // 系统卡纸全在这里抛异常。没有 failed 记录的话，用户只看到一句报错，
       // 历史里查不到「当时出了什么、出了多少」，也无从判断该不该重打。
@@ -1753,7 +1797,7 @@ const OPS = {
       try {
         if (batches.length <= 1) onProgress({ phase: 'single', batches: 1 })
         r = batches.length <= 1
-          ? await ctx.printer.sendToPrinter(built.renderBatch(batches[0]), { silent })
+          ? await ctx.printer.sendToPrinter(built.renderBatch(batches[0]), { silent, ...(built.duplex && { duplexMode: built.duplex.edge }) })
           : await printBatch.sendToPrinterBatched({
             prepared: built, checkInputs, printer: ctx.printer,
             silent,
@@ -1769,6 +1813,7 @@ const OPS = {
           datasetId: String(p.datasetId),
           datasetName: built.datasetName,
           mode: 'print',
+          trial: p.trial, printOffset: p.printOffset, duplex: built.duplex,
           recordCount: built.recordCount,
           totalRows: built.scope.total,
           partial: built.scope.partial,
@@ -1800,6 +1845,7 @@ const OPS = {
         datasetId: String(p.datasetId),
         datasetName: built.datasetName,
         mode: 'print',
+        trial: p.trial, printOffset: p.printOffset, duplex: built.duplex,
         recordCount: built.recordCount,
         totalRows: built.scope.total,
         partial: built.scope.partial,
@@ -1809,7 +1855,7 @@ const OPS = {
         photoAssets: built.photoAssets,
         status,
         detail: r.ok
-          ? `${silent ? '静默直打' : '打印对话框确认'}${r.batches > 1 ? `（${r.batches} 批）` : ''}${describeOutput(r.output || built.output, r.bake || built.bake)}`
+          ? `${silent ? '静默直打' : '打印对话框确认'}${r.batches > 1 ? `（${r.batches} 批）` : ''}${built.overprint ? ' · 套打' : ''}${p.printOffset ? ` · 偏移 X ${p.printOffset.x} / Y ${p.printOffset.y} mm` : ''}${describeOutput(r.output || built.output, r.bake || built.bake)}`
           : String(r.error || ''),
       }) } catch { recordWarning = r.ok ? '打印任务已发送，但打印记录未完整保存，请勿重复打印。' : '打印未完成，且未能保存任务记录。' }
       return { ...r, canceled: status === 'canceled', output: r.output || built.output, jobKey, scope: built.scope, recordWarning }

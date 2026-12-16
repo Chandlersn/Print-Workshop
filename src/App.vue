@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount, defineAsyncComponent, h } from 'vue'
+import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, defineAsyncComponent, h } from 'vue'
 import DatasetView from './views/DatasetView.vue'
 import AppIcon from './components/AppIcon.vue'
 import BrandLogo from './components/BrandLogo.vue'
@@ -39,6 +39,19 @@ const theme = ref('light')
 // 顶栏动作直接驱动各页暴露的方法，页面内不再重复一行按钮。
 const datasetRef = ref(null)
 const templateRef = ref(null)
+// 打印中心的临时编辑器与普通模板页分别缓存，创建副本时保留用户尚未保存的排版。
+const outputDraft = shallowRef(null)
+const draftResult = shallowRef(null)
+function editOutputTemplate(request) {
+  outputDraft.value = request
+  activeTab.value = 'template'
+}
+function finishOutputTemplate(templateId) {
+  const { kind, sourceId, datasetId } = outputDraft.value
+  draftResult.value = { kind, sourceId, datasetId, templateId }
+  outputDraft.value = null
+  activeTab.value = 'print'
+}
 let tabChangePending = false
 async function navigateTo(tab) {
   if (tab === activeTab.value || tabChangePending) return
@@ -441,7 +454,7 @@ onMounted(async () => {
         @click="datasetRef.startImport()"
       ><AppIcon name="upload" :size="15" /> {{ datasetRef.importing ? '导入中…' : '导入表格' }}</button>
       <button
-        v-if="activeTab === 'template' && templateRef"
+        v-if="activeTab === 'template' && templateRef && !outputDraft"
         class="btn-primary header-action"
         data-testid="header-new-template"
         @click="templateRef.newTemplate()"
@@ -532,9 +545,11 @@ onMounted(async () => {
       <KeepAlive include="TemplateView,BackgroundDesignerView,PrintCenterView">
         <DatasetView v-if="activeTab === 'dataset'" ref="datasetRef" @return-to-print="navigateTo('print')" />
         <PhotoLibraryView v-else-if="activeTab === 'photos'" @navigate="activeTab = $event" />
-        <TemplateView v-else-if="activeTab === 'template'" ref="templateRef" />
+        <TemplateView v-else-if="activeTab === 'template'" ref="templateRef" :key="outputDraft ? 'output-template' : 'template'"
+          :output-draft="outputDraft" @finish-output="finishOutputTemplate" />
         <BackgroundDesignerView v-else-if="activeTab === 'designer'" />
-        <PrintCenterView v-else />
+        <PrintCenterView v-else :pending-draft="outputDraft" :draft-result="draftResult"
+          @edit-template="editOutputTemplate" @result-read="draftResult = null" />
       </KeepAlive>
     </main>
 

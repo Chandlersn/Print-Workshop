@@ -190,6 +190,7 @@ async function sendToPrinterBatched(o) {
       if (!bake) bake = built.bake
       r = await printer.sendToPrinter(built.html, {
         silent: Boolean(silent),
+        ...(o.prepared?.duplex && { duplexMode: o.prepared.duplex.edge }),
         partition: `temp:print-batch-${i + 1}-${tempStamp()}`,
       })
     } catch (err) {

@@ -324,12 +324,19 @@ async function exportPng(html, savePath, { widthMm, heightMm, dpi = 300, cropToC
   }
 }
 
+async function listPrinters() {
+  const window = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]
+  if (!window) return []
+  const devices = await window.webContents.getPrintersAsync()
+  return devices.map(device => device.name).filter(Boolean)
+}
+
 /** 直接送打印机：silent=false 时弹系统打印对话框（默认，用户可确认/取消） */
-async function sendToPrinter(html, { silent = false, partition } = {}) {
+async function sendToPrinter(html, { silent = false, partition, duplexMode } = {}) {
   const win = await loadHtml(html, { partition })
   try {
     return await new Promise((resolve) => {
-      win.webContents.print({ silent, printBackground: true }, (ok, failureReason) => {
+      win.webContents.print({ silent, printBackground: true, ...(duplexMode && { duplexMode }) }, (ok, failureReason) => {
         resolve(ok ? { ok: true } : { ok: false, error: failureReason || '打印被取消或失败' })
       })
     })
@@ -384,7 +391,7 @@ async function openLastDesignPng() {
 }
 
 module.exports = {
-  exportPdf, exportPng, createImageSession, sendToPrinter, loadHtml, waitPrintResources, printToPdfBuffer,
+  exportPdf, exportPng, createImageSession, sendToPrinter, listPrinters, loadHtml, waitPrintResources, printToPdfBuffer,
   prepareDesignPng: (payload) => require('./design-export.cjs').prepareExport(payload),
   exportDesignPng,
   revealLastDesignPng,

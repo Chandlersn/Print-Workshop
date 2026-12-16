@@ -700,6 +700,69 @@ async function main() {
   await click('[data-testid="design-grid"]')
   ok(await evaluate(`!document.querySelector('[data-testid="design-grid-overlay"]')`), '关掉网格后辅助层消失')
 
+  const checkDivision = async (columns, rows, label) => {
+    const box = await stageBox()
+    const edges = await evaluate(`({
+      x: [...document.querySelectorAll('.grid-x')].map(el => parseFloat(el.style.left)),
+      y: [...document.querySelectorAll('.grid-y')].map(el => parseFloat(el.style.top))
+    })`)
+    ok(edges.x.length === columns + 1 && edges.y.length === rows + 1 &&
+      edges.x.every((n, i) => Math.abs(n - i * box.w / columns) < 0.02) &&
+      edges.y.every((n, i) => Math.abs(n - i * box.h / rows) < 0.02), label)
+  }
+  await click('[data-testid="design-layout-toggle"]')
+  await click('[data-testid="print-guides-enable"]')
+  await fill('[data-testid="print-guides-binding"]', 15)
+  await fill('[data-testid="print-guides-margin"]', 10)
+  ok(await evaluate(`(() => {
+    const lines = document.querySelector('[data-testid="design-stage"] .print-lines')
+    const px = lines.offsetWidth / ${boardW}
+    return Math.abs(parseFloat(lines.querySelector('.safe').style.left) - 20 * px) < .1 &&
+      Math.abs(parseFloat(lines.querySelector('.margin').style.top) - 10 * px) < .1 &&
+      Math.abs(parseFloat(lines.querySelector('.bleed').style.right) + 3 * px) < .1 && getComputedStyle(lines).pointerEvents === 'none'
+  })()`), '安全区叠加装订边，页边距向内、出血向外，辅助线不拦截编辑')
+  await fill('[data-testid="print-guides-binding"]', boardW - 11)
+  await waitFor(`!!document.querySelector('[data-testid="design-safety-warning"]')`, '重要图层越出安全区时提示')
+  await fill('[data-testid="print-guides-binding"]', boardW)
+  ok(await evaluate(`!!document.querySelector('.print-guides [role=alert]') && !document.querySelector('.print-lines')`), '安全区占满成品时停止绘制并提示')
+  await fill('[data-testid="print-guides-binding"]', 0)
+  await fill('[data-testid="print-guides-margin"]', 0)
+  await click('[data-testid="print-guides-enable"]')
+  await fill('[data-testid="design-grid-layout"]', '3x2')
+  await checkDivision(3, 2, '网格关闭时选 3 列 × 2 行即自动显示，整页均分且没有次格线')
+  await fill('[data-testid="design-grid-margin"]', 10)
+  await fill('[data-testid="design-grid-gap"]', 5)
+  await evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
+  fs.writeFileSync(path.join(OUTPUT, 'layout-panel.png'), (await ui.webContents.capturePage()).toPNG())
+  ok(await evaluate(`(() => {
+    const button = document.querySelector('[data-testid="design-grid-convert"]')
+    const rect = button.getBoundingClientRect()
+    return document.elementFromPoint(rect.x + 10, rect.y + 5) === button
+  })()`), '布局辅助弹层实际可点击，未被画布或工具栏裁切')
+  await click('[data-testid="design-grid-convert"]')
+  ok(await evaluate(`document.querySelectorAll('[data-guide-line]').length === 12 && !document.querySelector('.grid-overlay')`), '边距和间隔两边转为参考线，保留原来的两条线并收起网格')
+  await click('[data-testid="design-guides-lock"]')
+  ok(await evaluate(`document.querySelector('[data-testid="design-guide-delete"]').matches(':disabled') && !document.querySelector('.persistent-guide.movable')`), '参考线锁定时无法拖动或删除')
+  await click('[data-testid="design-guides-lock"]')
+  await click('[data-testid="design-guides-clear"]')
+  ok(await evaluate(`!document.querySelector('[data-guide-line]')`), '可以一键清除参考线')
+  await pressUndo()
+  await pressUndo()
+  ok(await evaluate(`document.querySelectorAll('[data-guide-line]').length === 2`), '清空和批量转换各自可以一步撤销')
+  await fill('[data-testid="design-grid-layout"]', '3x2')
+  await fill('[data-testid="design-grid-margin"]', 0)
+  await fill('[data-testid="design-grid-gap"]', 0)
+  await fill('[data-testid="design-grid-layout"]', 'custom')
+  await fill('[data-testid="design-grid-columns"]', 7)
+  await fill('[data-testid="design-grid-rows"]', 4)
+  await checkDivision(7, 4, '自定义列数和行数即时生效')
+  await click('.canvas-toolbar button[title="放大"]')
+  await checkDivision(7, 4, '缩放后仍按整页均分')
+  await click('.canvas-toolbar button[title="缩小"]')
+  await fill('[data-testid="design-grid-layout"]', 'spacing')
+  assert.deepEqual(await gridPx(), gridB, '切回固定间距保留之前的间距和细分数')
+  await click('[data-testid="design-grid"]')
+
   // 从标尺往外拖出参考线：拖动只画预览，松手才落库
   const guideLines = () => evaluate(`document.querySelectorAll('[data-guide-line]').length`)
   const guidesBefore = await guideLines()
@@ -729,6 +792,17 @@ async function main() {
   })()`)
   ok(draggedPosition !== null && Math.abs(draggedPosition - 30) < 0.2,
     `拖出的参考线落在指针所在的毫米位置（期望 30mm，实得 ${draggedPosition}）`)
+  await evaluate(`(() => {
+    const line = [...document.querySelectorAll('[data-guide-line]')].at(-1)
+    const sr = document.querySelector('[data-testid="design-stage"]').getBoundingClientRect()
+    line.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true, clientX:line.getBoundingClientRect().left}))
+    window.dispatchEvent(new PointerEvent('pointermove', {clientX:sr.left + sr.width * 55 / ${boardW}}))
+    window.dispatchEvent(new PointerEvent('pointerup'))
+  })()`)
+  ok(await evaluate(`Math.abs(Number([...document.querySelectorAll('[data-testid="design-guide-edit-position"]')].at(-1).value) - 55) < 0.2
+    && document.querySelectorAll('[data-guide-line]').length === ${guidesBefore + 2}`), '直接拖动已有参考线只修改位置')
+  await pressUndo()
+  ok(await evaluate(`Math.abs(Number([...document.querySelectorAll('[data-testid="design-guide-edit-position"]')].at(-1).value) - 30) < 0.2`), '撤销恢复参考线原位置')
   await pressUndo()
   await waitFor(`document.querySelectorAll('[data-guide-line]').length===${guidesBefore + 1}`, '一次撤销整条回退拖出的参考线')
   ok(true, '一次撤销就整条回退——拖动过程没有把几十条中间态灌进撤销栈')
@@ -737,6 +811,49 @@ async function main() {
   await click('[data-testid="design-add-rect"]')
   const probeId = await evaluate(`[...document.querySelectorAll('[data-canvas-layer-id]')].pop()?.dataset.canvasLayerId || null`)
   ok(probeId !== null, '新增一个矩形作为吸附探针（单独选中，拖动时包围盒只属于它）')
+  const layerCount = () => evaluate(`document.querySelectorAll('[data-layer-id]').length`)
+  const beforeArray = await layerCount()
+  await fill('[data-testid="design-grid-layout"]', '3x2')
+  await fill('[data-testid="design-grid-gap"]', 6)
+  await click('[data-testid="design-array"]')
+  await evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
+  fs.writeFileSync(path.join(OUTPUT, 'layout-array.png'), (await ui.webContents.capturePage()).toPNG())
+  ok(await evaluate(`document.querySelectorAll('.array-preview rect').length === 7`), '阵列读取当前均分网格，预览六份和画布边界')
+  await click('[data-testid="design-array-apply"]')
+  ok(await layerCount() === beforeArray + 5, '阵列含原件共六份')
+  await click('[data-testid="design-matrix"]')
+  await click('[data-testid="design-array-fit"]')
+  await fill('[data-testid="design-array-gap"]', 3)
+  await click('[data-testid="design-array-apply"]')
+  ok(await layerCount() === beforeArray + 5 && await evaluate(`!document.querySelector('.array-dialog')`), '矩阵调整现有对象不增加图层')
+  await pressUndo()
+  await evaluate(`(() => {
+    const row = [...document.querySelectorAll('[data-canvas-layer-id]')].slice(-6, -3)
+    row.forEach((el, i) => document.querySelector('[data-layer-id="' + el.dataset.canvasLayerId + '"]').dispatchEvent(new MouseEvent('click', { bubbles:true, ctrlKey:i>0 })))
+  })()`)
+  await click('[data-testid="design-fixed-distribution"]')
+  await fill('[data-testid="design-distribution-gap"]', 4)
+  await click('[data-testid="design-distribute-x"]')
+  ok(await evaluate(`(() => {
+    const row = [...document.querySelectorAll('[data-canvas-layer-id]')].slice(-6, -3).map(el => el.getBoundingClientRect())
+    const gap = 4 * document.querySelector('[data-testid="design-stage"]').getBoundingClientRect().width / ${boardW}
+    return Math.abs(row[1].left-row[0].right-gap)<0.05 && Math.abs(row[2].left-row[1].right-gap)<0.05
+  })()`), '多选按指定毫米间距水平排列')
+  await click('[data-testid="design-fixed-distribution"]')
+  await pressUndo()
+  await evaluate(`(() => {
+    const middle = [...document.querySelectorAll('[data-canvas-layer-id]')].at(-5)
+    document.querySelector('[data-layer-id="' + middle.dataset.canvasLayerId + '"]').click()
+    middle.dispatchEvent(new PointerEvent('pointerdown', { bubbles:true, clientX:100, clientY:100 }))
+    window.dispatchEvent(new PointerEvent('pointermove', { clientX:101, clientY:100 }))
+  })()`)
+  ok(await evaluate(`document.querySelectorAll('.gap-hint.x.equal').length===2`), '拖动中间对象时显示两侧等距提示')
+  await evaluate(`window.dispatchEvent(new PointerEvent('pointermove', { clientX:101, clientY:100, altKey:true }))`)
+  ok(await evaluate(`!document.querySelector('.gap-hint')`), 'Alt 临时关闭间距提示')
+  await evaluate(`window.dispatchEvent(new PointerEvent('pointercancel'))`)
+  await pressUndo()
+  ok(await layerCount() === beforeArray, '矩阵和阵列各一步撤销')
+  await click('[data-testid="design-grid"]')
   const snapOn = (key) => evaluate(`document.querySelector('[data-testid="design-snap-${key}"]').checked`)
   const setSnap = async (key, want) => { if ((await snapOn(key)) !== want) await click(`[data-testid="design-snap-${key}"]`) }
   ok((await snapOn('artboard')) && (await snapOn('guides')) && !(await snapOn('grid')) && (await snapOn('layers')),
@@ -803,6 +920,12 @@ async function main() {
   const packageSaveDialog = dialog.showSaveDialog
   dialog.showSaveDialog = async () => ({ canceled: false, filePath: packageFile })
   try {
+    await click('.designer-more summary')
+    await evaluate(`document.querySelector('.designer-more-menu').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))`)
+    ok(await evaluate(`document.querySelector('.designer-more').open`), '点击更多菜单内部不会提前收起')
+    await evaluate(`document.querySelector('.canvas-scroll').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))`)
+    ok(await evaluate(`!document.querySelector('.designer-more').open`), '点击画布周围空白处自动收起更多菜单')
+    await click('.designer-more summary')
     await click('[data-testid="design-export-package"]')
     await waitFor(`Boolean(document.querySelector('[data-testid="design-package-export-dialog"]'))`, '打开工程包导出对话框')
     ok(await evaluate(`document.querySelector('[data-testid="design-package-version"]')?.textContent.includes('已保存的第 ${phaseTwo.revision} 版')`), '工程包导出页明确显示固定版本号')
@@ -1119,6 +1242,15 @@ async function main() {
   await click('[data-testid="template-guides-visible"]')
   await waitFor(`Boolean(document.querySelector('[data-template-guide-line]'))`, '重新显示模板参考线')
   await click('.template-guide-panel summary')
+  await click('[data-testid="print-guides-enable"]')
+  await fill('[data-testid="print-guides-safe"]', 60)
+  await waitFor(`!!document.querySelector('.template-canvas-frame .print-lines .bleed') && !!document.querySelector('[data-testid="template-safety-warning"]')`, '模板按样张字段实际位置检查安全区')
+  await fill('[data-testid="print-guides-safe"]', 5)
+  await waitFor(`!document.querySelector('[data-testid="template-safety-warning"]')`, '调小安全区后清除提示')
+  await click('[data-testid="print-guides-enable"]')
+  await click('[data-testid="tpl-overprint"]')
+  ok(await evaluate(`!!document.querySelector('[data-testid="tpl-overprint-note"]') && !!document.querySelector('.field-box')`), '模板切换套打时保留编辑内容并解释出片范围')
+  await click('[data-testid="tpl-overprint"]')
   await fill('[data-testid="template-guide-axis"]', 'y')
   await fill('[data-testid="template-guide-position"]', '30')
   await click('[data-testid="template-guide-add"]')

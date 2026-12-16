@@ -313,6 +313,11 @@ function listDatasets() {
   return loadAll().map(summary)
 }
 
+// 批量匹配模板时只读一次名单库，不把人员记录传给模板清单。
+function templateSources() {
+  return new Map(loadAll().map(({ id, name, columns }) => [id, { id, name, columns }]))
+}
+
 function findDs(id) {
   const ds = loadAll().find((d) => d.id === id)
   // 文案面向用户：不暴露内部 id，直接给现象与出路
@@ -595,6 +600,7 @@ module.exports = {
   inspectFile,
   importSheets,
   listDatasets,
+  templateSources,
   getDataset,
   deleteDataset,
   deleteBatch,

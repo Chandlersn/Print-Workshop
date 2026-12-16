@@ -132,6 +132,11 @@ async function main() {
   })
   const order = templates.listTemplates().map((x) => x.id)
   assert(order[0] === later.id, '最近保存的模板置顶', order)
+  const matches = templates.listTemplates().find(t => t.id === later.id)
+  assert(matches.bundleFields.join() === '姓名' && !matches.bundleIssue, '旧版 key 字段可用于联合匹配')
+  dataset.setColumnPrint(ds.id, '姓名', false)
+  assert(templates.listTemplates().find(t => t.id === later.id).bundleIssue.includes('姓名'), '已停用打印的字段会说明原因')
+  dataset.setColumnPrint(ds.id, '姓名', true)
   templates.saveTemplate({ ...JSON.parse(JSON.stringify(templates.getTemplate(tpl.id))), name: '测试证书再改' })
   assert(templates.listTemplates()[0].id === tpl.id, '更新旧模板后它反超置顶')
 
