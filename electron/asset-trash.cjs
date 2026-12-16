@@ -67,7 +67,7 @@ function remove(item) {
   for (const file of [item.image, item.meta, item.manifest]) fs.unlinkSync(file)
   fs.rmdirSync(item.dir)
 }
-function restore(id) {
+function copyBack(id) {
   const item = kept(id, true)
   const { hash, pool } = item.entry
   for (const candidate of pools) {
@@ -89,16 +89,34 @@ function restore(id) {
     if (digest(read(target)) !== expected) throw Error('恢复校验失败，已保留回收站副本')
   }
   require('./designs.cjs').assetInfo('asset_' + hash)
-  remove(item)
   require('./asset-reminder.cjs').record(['asset_' + hash])
+  return item
+}
+function restore(id) {
+  const item = copyBack(id)
+  remove(item)
   return item.entry
+}
+// A stale binding or restored project can make the recycled copy the only
+// usable original again. Check at recommendation time AND immediately before erase.
+function protectedHashes(entries) {
+  const { refs } = require('./asset-audit-references.cjs').collectReferences()
+  const protectedSet = new Set()
+  for (const hash of new Set(entries.map(item => item.hash))) {
+    const id = 'asset_' + hash
+    if (!refs.has(id)) continue
+    try { require('./designs.cjs').assetInfo(id) }
+    catch { protectedSet.add(hash) }
+  }
+  return protectedSet
 }
 function erase(ids, expiredOnly, recommendedOnly = false) {
   if (!Array.isArray(ids) || !ids.length) throw Error('未选择回收站原件')
   const items = [...new Set(ids)].map(id => kept(id, true))
   if (expiredOnly && items.some(item => !item.entry.expired)) throw Error('回收时间不足 30 天')
   if (recommendedOnly) require('./asset-reminder.cjs').checkRecommended(items.map(item => item.entry))
+  if (protectedHashes(items.map(item => item.entry)).size) throw Error('仍有素材引用缺失原件，已保留回收站副本')
   for (const item of items) remove(item)
   return items.length
 }
-module.exports = { stage, list, restore, erase }
+module.exports = { stage, list, restore, erase, protectedHashes, copyBack }

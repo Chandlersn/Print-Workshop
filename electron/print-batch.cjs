@@ -20,6 +20,7 @@
 const path = require('path')
 const fs = require('fs')
 const crypto = require('crypto')
+const pdfStaging = require('./pdf-staging.cjs')
 const { mergePdfs, countPdfPagesFromFile } = require('./pdf-merge.cjs')
 
 function tempStamp() {
@@ -45,8 +46,9 @@ function totalPagesOf(batches) {
 }
 
 // 单批与多批均先校验页数和输入版本，再替换目标文件。失败时保留用户已有的 PDF。
-async function exportPdfSingle({ printer, html, savePath, pages, beforePublish }) {
-  const temporary = path.join(path.dirname(savePath), `.printpress-tmp-${tempStamp()}-single.pdf`)
+async function exportPdfSingle({ printer, html, savePath, pages, beforePublish, staged }) {
+  const stage = staged ? null : pdfStaging.begin(path.dirname(savePath))
+  const temporary = path.join(stage?.dir || path.dirname(savePath), `.printpress-tmp-${tempStamp()}-single.pdf`)
   try {
     const result = await printer.exportPdf(html, temporary)
     if (result?.ok === false) throw new Error(result.error || 'PDF 导出失败')
@@ -58,6 +60,7 @@ async function exportPdfSingle({ printer, html, savePath, pages, beforePublish }
     return { ok: true, path: savePath, bytes, pages, batches: 1 }
   } finally {
     tryUnlink(temporary)
+    if (stage) pdfStaging.finish(stage)
   }
 }
 
@@ -109,7 +112,8 @@ async function exportPdfBatched(o) {
     printer, savePath,
     batches, onProgress = () => {}, shouldCancel = () => false,
   } = o
-  const dir = path.dirname(savePath)
+  const stage = o.staged ? null : pdfStaging.begin(path.dirname(savePath))
+  const dir = stage?.dir || path.dirname(savePath)
   const stamp = tempStamp()
   const partPaths = []
   let mergedTmp = ''
@@ -158,6 +162,7 @@ async function exportPdfBatched(o) {
     // 成功发布后批临时件也没用了（合并件已改名走人）——一并清
     for (const p of partPaths) tryUnlink(p)
     tryUnlink(mergedTmp)
+    if (stage) pdfStaging.finish(stage)
   }
 }
 

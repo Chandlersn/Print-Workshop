@@ -95,6 +95,7 @@ async function refresh() {
     page.value = res.page || 1
     pageSize.value = res.pageSize || pageSize.value
     noteMissing(res.missing)
+    if (auditOpen.value) refreshAudit()
   } catch (err) {
     if (request !== listRequest) return
     error.value = toUserMessage(err)

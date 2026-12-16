@@ -40,7 +40,7 @@ async function run(action) {
 <template>
   <WorkflowDialog title="备份与恢复" icon="history" :width="570" :locked="!!busy" @close="emit('close')">
     <p>请先保存正在编辑的内容。备份包括名单、照片、底图、模板、上传字体、历史归档、原件回收站和外置素材。未保存的草稿、撤销记录和目录外的导出成品不在备份内。</p>
-    <p>备份未加密，请妥善保管。仅恢复可信的 v1.0.0 或 v0.9.0 备份。恢复时会创建新目录，原数据会保留。</p>
+    <p>备份未加密，请妥善保管。请仅恢复可信来源的备份。恢复时会创建新目录，原数据会保留。</p>
     <section v-if="busy" role="status">
       <div class="stage">
         <b>{{ canceling ? '正在取消…' : busy }}</b>
@@ -55,8 +55,9 @@ async function run(action) {
     <template v-else>
       <footer><button class="btn" @click="run('restore')">恢复到新目录</button><button class="btn-primary" @click="run('backup')">创建本地备份</button></footer>
       <section v-if="result" role="status">
-        <strong>{{ result.action === 'backup' ? '备份完成' : '副本已恢复，当前目录未切换' }}</strong>
-        <p>{{ result.count }} 个文件 · {{ formatBytes(result.bytes) }} · 已校验<br>{{ result.path }}</p>
+        <strong>{{ result.action === 'backup' ? (result.missingCount ? '已备份现有文件' : '备份完成') : '副本已恢复，当前目录未切换' }}</strong>
+        <p v-if="result.missingCount" role="alert">备份前已缺少 {{ result.missingCount }} 个素材原件，详见备份目录中的《缺失素材清单.txt》。重新导入相同原图可恢复关联。</p>
+        <p>{{ result.count }} 个文件 · {{ formatBytes(result.bytes) }} · 文件已校验<br>{{ result.path }}</p>
         <template v-if="result.canSwitch">
           <p>切换前请保存工作。切换后再次启动时会使用恢复的副本。</p>
           <button class="btn" @click="run('activate')">复核并切换到副本，立即重启</button>

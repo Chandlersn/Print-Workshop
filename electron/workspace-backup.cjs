@@ -8,6 +8,12 @@ const { Worker } = require('node:worker_threads')
 const { LOCK_NAME } = require('./data-lock.cjs')
 const { MANAGED_POOL } = require('./asset-storage.cjs')
 const FORMAT = 1
+const PARTIAL_FORMAT = 2
+const reportName = '缺失素材清单.txt'
+function missingReport(missing) {
+  return ['备份前已缺少以下原件，现有文件和引用记录均已保留。重新导入相同原图可恢复关联。',
+    ...missing.map(row => row.sources.join('、') + '\t' + row.id), ''].join('\r\n')
+}
 const manifestName = 'printpress-backup.json'
 const hash = data => crypto.createHash('sha256').update(data).digest('hex')
 function safe(rel) {
@@ -101,7 +107,7 @@ function validateData(dir, entries, { signal, progress, prefix = '', assetDir = 
       signal?.removeEventListener('abort', cancel)
       if (signal?.aborted) reject(Error('操作已取消，未发布副本'))
       else if (failure || code || !result?.ok) reject(failure || Error(result?.error || '工作区校验未完成'))
-      else resolve()
+      else resolve(result.missing)
     })
   })
 }
@@ -155,13 +161,14 @@ async function backup({ dataDir, assetDir, destination, version, progress, signa
   return publish(parent, 'backup', size, async stage => {
     let count = 0
     await io.mkdir(path.join(stage, 'data'))
+    if (assetDir) await io.mkdir(path.join(stage, 'assets'))
     for (const file of entries) {
       const [name, ...parts] = file.path.split('/')
       file.sha256 = await copyVerified(path.join(roots[name], ...parts), path.join(stage, file.path), file, signal)
       progress?.(++count, entries.length)
     }
     validateFiles(entries, !!assetDir)
-    await validateData(path.join(stage, 'data'), entries, {
+    const missing = await validateData(path.join(stage, 'data'), entries, {
       signal, progress, prefix: 'data/', assetDir: assetDir ? path.join(stage, 'assets') : '',
     })
     for (const [name, root] of Object.entries(roots)) {
@@ -170,8 +177,13 @@ async function backup({ dataDir, assetDir, destination, version, progress, signa
         throw Error('工作目录在备份过程中发生变化，请重试')
     }
     const manifest = { format: FORMAT, version, createdAt: new Date().toISOString(), external: !!assetDir, files: entries }
+    if (missing.length) {
+      manifest.format = PARTIAL_FORMAT
+      manifest.missing = missing
+      await io.writeFile(path.join(stage, reportName), missingReport(missing), { flag: 'wx' })
+    }
     await io.writeFile(path.join(stage, manifestName), JSON.stringify({ manifest, checksum: hash(JSON.stringify(manifest)) }), { flag: 'wx' })
-    return { count: entries.length, external: !!assetDir }
+    return { count: entries.length, external: !!assetDir, missingCount: missing.length }
   }, signal)
 }
 async function restore({ dataDir, assetDir, source, destination, version, progress, signal }) {
@@ -185,14 +197,19 @@ async function restore({ dataDir, assetDir, source, destination, version, progre
   const inventoryBefore = await inventory(root, false, signal)
   if (!inventoryBefore.has(manifestName)) throw Error('请选择包含备份清单的目录')
   const { manifest, checksum } = JSON.parse(await io.readFile(path.join(root, manifestName), 'utf8'))
-  if (!manifest || hash(JSON.stringify(manifest)) !== checksum || manifest.format !== FORMAT)
+  if (!manifest || hash(JSON.stringify(manifest)) !== checksum || ![FORMAT, PARTIAL_FORMAT].includes(manifest.format))
     throw Error('备份清单损坏或格式不支持')
+  const partial = manifest.format === PARTIAL_FORMAT
+  if (partial && (!Array.isArray(manifest.missing) || !manifest.missing.length || !inventoryBefore.has(reportName)))
+    throw Error('缺失素材清单不完整')
   // 0.9.0 used the same format. Apply all current reference checks to its staged copy.
-  const compatible = version === '1.0.0' && manifest.version === '0.9.0'
+  const beta = value => Number(/^1\.4\.0-beta\.(\d+)$/.exec(value)?.[1])
+  const compatible = (version === '1.0.0' && manifest.version === '0.9.0') ||
+    (beta(version) >= 9 && beta(manifest.version) <= beta(version))
   if (!compatible && (!version || manifest.version !== version))
     throw Error('备份版本不匹配，请使用创建备份时的批印坊版本')
   const { files, external } = manifest
-  if (!Array.isArray(files) || files.length + 1 !== inventoryBefore.size || files.some(file => !inventoryBefore.has(file.path)))
+  if (!Array.isArray(files) || files.length + (partial ? 2 : 1) !== inventoryBefore.size || files.some(file => !inventoryBefore.has(file.path)))
     throw Error('备份文件有缺失或额外内容')
   validateFiles(files, external)
   return publish(parent, 'restored', files.reduce((sum, file) => sum + file.size, 0), async stage => {
@@ -203,8 +220,12 @@ async function restore({ dataDir, assetDir, source, destination, version, progre
       expected.push({ path: rel, sha256: file.sha256 })
       progress?.(expected.length, files.length)
     }
-    await validateData(stage, expected, { signal, progress })
-    return { count: files.length, external, expected }
+    const missing = await validateData(stage, expected, { signal, progress })
+    if (JSON.stringify(missing) !== JSON.stringify(partial ? manifest.missing : []) ||
+        (partial && await sha(path.join(root, reportName), signal) !== hash(missingReport(missing)))) {
+      throw Error((missing[0]?.sources.join('、') || '备份') + ' 与缺失素材清单不符，已停止恢复')
+    }
+    return { count: files.length, external, expected, missingCount: missing.length }
   }, signal)
 }
 async function verifyRestored({ path: dir, expected }, signal, progress) {

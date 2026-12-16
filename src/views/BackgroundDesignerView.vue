@@ -933,7 +933,8 @@ async function save(copy = false, apply = false) {
     }
     // 落点就是主进程规范化后的文档本身：它的指纹永远非空，比较基准只能是它。
     savedFingerprint.value = fingerprint(saved)
-    message.value = dirty.value ? '已保存提交时的版本；之后的修改尚未保存。' : owner ? '单人底图已保存。' : `已保存 · 第 ${saved.revision} 版`
+    message.value = dirty.value ? '已保存提交时的版本；之后的修改尚未保存。' : owner ? '单人底图已保存。'
+      : `底图工程已保存 · 第 ${saved.revision} 版${apply ? '' : '。要加入联合 PDF，请在「模板」页应用工程并保存为独立模板。'}`
     await refreshProjects()
     persistDraft()
     if (apply && context.value) {
@@ -2466,8 +2467,8 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
       <template #actions>
         <button data-testid="design-new" :disabled="busy" @click="newDesign"><AppIcon name="add" /> 新建底图</button>
         <label class="preset-picker" title="内置版面与常用工程：选「内置模板」是「已有就打开、没有才新建」——不会每点一次就多一个同名工程；「常用」里只列你自己保存过的工程，选中直接打开那份（也不会复制）">
-          <select data-testid="design-preset" aria-label="常用模板" :disabled="busy || (!presets.length && !recentDesigns.length)" @change="pickPreset">
-            <option value="">常用模板</option>
+          <select data-testid="design-preset" aria-label="常用工程" :disabled="busy || (!presets.length && !recentDesigns.length)" @change="pickPreset">
+            <option value="">常用工程</option>
             <optgroup label="内置模板">
               <option v-for="preset in presets" :key="preset.id" :value="`preset:${preset.id}`" :title="preset.summary">{{ preset.name }}（打开或新建）</option>
             </optgroup>

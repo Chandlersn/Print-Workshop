@@ -4,6 +4,7 @@ const templates = require('./templates.cjs')
 const domain = require('./print.cjs')
 const { preparePrintInputs } = require('./print-inputs.cjs')
 const batch = require('./print-batch.cjs')
+const { exportGroups } = require('./production.cjs')
 const { matchesCondition, validateCondition } = require('./variable-fields.cjs')
 
 // 同一份名单按模板顺序整纸出片。每个模板独立渲染，允许不同纸型、拼版和套打模式。
@@ -34,8 +35,12 @@ async function exportBundle(p, ctx, task, onProgress) {
     for (const b of plan) batches.push({ ...b, group: index })
   }
   if (task.canceled) throw batch.canceledError('pdf')
-  let savePath = p.savePath && String(p.savePath)
-  if (!savePath) {
+  let savePath = p.splitByTemplate ? String(p.outputDir || '').trim() : p.savePath && String(p.savePath)
+  if (!savePath && p.splitByTemplate) {
+    const picked = await ctx.dialog.openDirectory({ title: '选择保存文件夹（每个模板一份 PDF）', properties: ['openDirectory', 'createDirectory'] })
+    if (picked.canceled || !picked.filePaths?.[0]) return { canceled: true }
+    savePath = picked.filePaths[0]
+  } else if (!savePath) {
     const result = await ctx.dialog.saveFile({ title: '联合导出 PDF',
       defaultPath: domain.sanitizeFilename(ds.name) + '-联合输出.pdf', filters: [{ name: 'PDF', extensions: ['pdf'] }] })
     if (result.canceled || !result.filePath) return { canceled: true }
@@ -54,23 +59,31 @@ async function exportBundle(p, ctx, task, onProgress) {
           datasetId: ds.id, datasetName: ds.name, mode: 'pdf', bundle, recordCount: built.recordCount,
           totalRows: ds.rows.length, partial: built.scope.partial, selection: built.selection, selectionIds: built.selectionIds,
           historyRows: built.historyRows, usedAssets: built.usedAssets, snapshotHtml: built.snapshotHtml,
-          photoAssets: built.photoAssets, status, detail,
+          photoAssets: built.photoAssets, status, detail: Array.isArray(detail) ? detail[index] : detail,
         })
       } catch { warning = '联合 PDF 已导出，但部分打印记录未保存。' }
     }
   }
   let result
   try {
-    result = await batch.exportPdfBatched({ prepared, checkInputs, batches, printer: ctx.printer, savePath,
-      shouldCancel: () => task.canceled, onProgress })
+    const options = { prepared, checkInputs, batches, printer: ctx.printer, savePath,
+      shouldCancel: () => task.canceled, onProgress }
+    if (p.splitByTemplate) {
+      prepared.groups = groups.map(({ built }) => ({ name: built.templateName }))
+      result = await exportGroups({ ...options, splitByTemplate: true })
+    } else {
+      result = await batch.exportPdfBatched(options)
+    }
   } catch (err) {
     archive(err.canceled ? 'canceled' : 'failed', String(err.message || err))
     throw err
   }
-  archive('ok', `联合 PDF · ${result.pages} 页 · ${savePath}`)
+  archive('ok', result.files
+    ? result.files.map(file => `按模板分开 · ${file.pages} 页 · ${file.path}`)
+    : `联合 PDF · ${result.pages} 页 · ${savePath}`)
   if (domain.shouldMarkPrinted(domain.scopeInfo([...covered], ds.rows.length))) {
     try { dataset.markPrinted(ds.id, 'pdf') } catch { warning += '联合 PDF 已导出，但名单状态未保存。' }
   }
-  return { ...result, templateCount: groups.length, covered: covered.size, recordWarning: warning }
+  return { ...result, templateCount: groups.length, covered: covered.size, recordWarning: warning + (result.cleanupWarning || '') }
 }
 module.exports = { exportBundle }

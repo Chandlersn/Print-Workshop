@@ -1496,18 +1496,21 @@ const OPS = {
       rows: { required: false, desc: '行级勾选索引集合（0 基）；缺省 = 全量' },
       savePath: { required: false, desc: 'PDF 保存绝对路径；缺省时经 GUI 保存对话框询问' },
       templateParts: { required: false, desc: '同一名单联合 PDF，按序传入各模板的 templateId、when、recordIds 和 preflightFingerprint' },
+      splitByTemplate: { required: false, desc: '联合 PDF 按模板分别保存，每个模板一份 PDF，默认合并' },
       duplex: { required: false, desc: '双面交错排页，传入 backTemplateId、edge（longEdge 或 shortEdge）和背面 preflightFingerprint' },
       groupBy: { required: false, desc: '按名单列 key 分组，每组一个 PDF' },
-      outputDir: { required: false, desc: '分组 PDF 的父目录，缺省打开目录选择框' },
+      outputDir: { required: false, desc: '分组 PDF 的父目录或按模板分开的保存目录，缺省打开目录选择框' },
       batchRows: { required: false, desc: '每批目标记录数；照片缺省25，普通作业缺省100' },
       jobKey: { required: false, desc: '任务键（进度/取消关联）；缺省自动生成并随结果返回' },
       outputDpi: { required: false, desc: '出片分辨率 150/300/600 或 original；缺省 300。照片先降到图框需要的像素再出片' },
       preflightFingerprint: { required: false, desc: '页面预检快照；数据、模板或照片关联变化时拒绝使用旧结果' },
     },
     run: async (p, ctx) => {
+      if (p.splitByTemplate !== undefined && typeof p.splitByTemplate !== 'boolean') throw Error('按模板分开选项必须为布尔值')
+      if (p.splitByTemplate && (!p.templateParts || p.savePath)) throw Error('按模板分开需要联合 PDF 模板和保存文件夹，请勿指定单个文件')
       if (p.templateParts !== undefined) {
         if (p.duplex !== undefined || p.groupBy !== undefined) throw Error('联合、双面和分组输出请分别使用')
-        if (!p.savePath && !ctx.dialog) throw guiRequired('print:exportPdf', '保存对话框')
+        if (!ctx.dialog && !(p.splitByTemplate ? String(p.outputDir || '').trim() : p.savePath)) throw guiRequired('print:exportPdf', '保存对话框')
         const jobKey = p.jobKey ? String(p.jobKey) : newJobKey()
         const task = registerPrintTask(jobKey)
         try {

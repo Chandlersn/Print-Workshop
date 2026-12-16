@@ -281,12 +281,23 @@ function main() {
   }
   try {
     const photoRecovery = require('./photo-library.cjs').recoverPendingImports()
-    if (photoRecovery.failed.length) assetMaintenanceReady = false
+    if (photoRecovery.failed.length || photoRecovery.deferred) assetMaintenanceReady = false
     if (photoRecovery.recovered.length || photoRecovery.rolledBack.length || photoRecovery.failed.length) {
       console.log(`照片导入恢复：完成 ${photoRecovery.recovered.length} 个，回滚 ${photoRecovery.rolledBack.length} 个，失败 ${photoRecovery.failed.length} 个`)
     }
   } catch (err) { assetMaintenanceReady = false; console.error('照片导入恢复异常:', err) }
 
+  if (assetMaintenanceReady && !isSmoke) {
+    try {
+      const maintenance = require('./asset-maintenance.cjs')
+      const detached = maintenance.detachDeleted()
+      const recovered = maintenance.recoverOriginals()
+      if (detached || recovered) console.log('素材关联整理', { detached, recovered })
+    } catch (err) {
+      assetMaintenanceReady = false
+      console.warn('素材关联整理已暂停', err.message)
+    }
+  }
   // Copy legacy photo originals separately in the background; never move or
   // delete old shared files, so existing designs and print history stay valid.
   setImmediate(() => require('./photo-library.cjs').migrateLegacyPhotoAssets()

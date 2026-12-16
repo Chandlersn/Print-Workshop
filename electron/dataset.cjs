@@ -330,10 +330,16 @@ function getDataset(id) {
   return { ...summary(ds), columns: ds.columns, rows: ds.rows, recordIds: ds.recordIds, ...(ds.lastMerge ? { lastMerge: ds.lastMerge } : {}) }
 }
 
+function afterDeletion(datasetIds) {
+  try { require('./record-designs.cjs').forget({ datasetIds }) } catch (error) { console.warn('[record-designs] cleanup deferred:', error.message) }
+  try { require('./asset-maintenance.cjs').detachDeleted(new Set(datasetIds)) } catch (error) { console.warn('照片关联整理延至下次启动', error.message) }
+}
+
 function deleteDataset(id) {
   findDs(id)
+  require('./operation-coordinator.cjs').assertCleanupIdle('删除名单')
   persistAll(loadAll().filter((d) => d.id !== id))
-  try { require('./record-designs.cjs').forget({datasetIds:[id]}) } catch (error) { console.warn('[record-designs] cleanup deferred:', error.message) }
+  afterDeletion([id])
   return { ok: true }
 }
 
@@ -349,8 +355,9 @@ function deleteBatch(ids) {
   const remaining = list.filter((d) => !want.has(d.id))
   const deleted = list.length - remaining.length
   if (deleted === 0) throw new Error('所选数据集均已不存在（可能已被删除），请刷新后重试')
+  require('./operation-coordinator.cjs').assertCleanupIdle('删除名单')
   persistAll(remaining)
-  try { require('./record-designs.cjs').forget({datasetIds:[...want]}) } catch (error) { console.warn('[record-designs] cleanup deferred:', error.message) }
+  afterDeletion(list.filter(d => want.has(d.id)).map(d => d.id))
   return { ok: true, deleted }
 }
 

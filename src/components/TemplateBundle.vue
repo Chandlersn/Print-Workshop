@@ -188,11 +188,11 @@ watch([current,page], async ([item, number], _, onCleanup) => {
     if (!stale) preview.value = fitPreview(result, 398, 278)
   } catch (err) { if (!stale) pageError.value = toUserMessage(err) }
 })
-function submit() {
+function submit(splitByTemplate) {
   if (!preview.value || !checked.value || props.disabled) return
-  const payload = checked.value.map(item => item.part)
+  const templateParts = checked.value.map(item => item.part)
   close()
-  emit('export', payload)
+  emit('export', { templateParts, splitByTemplate })
 }
 function jump(event) {
   const n = event.target.valueAsNumber
@@ -203,7 +203,7 @@ function jump(event) {
 
 <template>
   <div class="bundle">
-    <button data-testid="template-bundle" class="trigger" title="把多个模板的成品合并到一份 PDF" :disabled="disabled" @click="open()">
+    <button data-testid="template-bundle" class="trigger" title="将多个模板合并为一份 PDF，或按模板分别导出" :disabled="disabled" @click="open()">
       <AppIcon name="copy" :size="14" />联合 PDF<span v-if="matchedCount >= 2" class="badge">{{ matchedCount }}</span>
     </button>
     <dialog ref="modal" aria-labelledby="bundle-title" @cancel.prevent="close" @click.self="close">
@@ -211,7 +211,7 @@ function jump(event) {
         <header>
           <div>
             <h2 id="bundle-title">联合 PDF</h2>
-            <p>把多个模板合成一份 PDF，每个模板另起一页。需要正反面配对时，请用「双面打印」。</p>
+            <p>预览后可合并为一份 PDF，或按模板分别保存到同一文件夹。正反面配对请用「双面打印」。</p>
           </div>
           <button class="close" @click="close" aria-label="关闭" data-testid="bundle-close"><AppIcon name="close" /></button>
         </header>
@@ -269,7 +269,7 @@ function jump(event) {
               <p v-if="search.trim() && !results.length">没有找到匹配的模板或字段。清空搜索可查看全部模板。</p>
               <p v-else-if="search.trim()">搜索只改变显示范围。清空搜索后可调整顺序。</p>
               <p class="placeholder" v-else-if="choices.filter(p => !p.template.bundleIssue).length < 2 && !error">
-                这份名单还缺少可一起导出的模板。可以新建或复制，保存后会自动勾选。
+                联合 PDF 需要同一份名单下的两份独立模板。如果只保存了底图工程，请点「复制当前模板」，应用另一份工程，再点「保存并加入联合 PDF」。
               </p>
             </template>
           </div>
@@ -291,7 +291,7 @@ function jump(event) {
                 </span>
               </button>
             </div>
-            <p>PDF 使用模板原坐标，打印历史按模板分别保存。</p>
+            <p>按模板分开时，每份 PDF 包含该模板的所有匹配人员。文件按上方顺序编号，重名自动加序号。</p>
           </aside>
           <div class="page-preview">
             <div class="paper">
@@ -321,7 +321,10 @@ function jump(event) {
             <small v-else-if="coverage.filtered && coverage.repeated.length">将获得多份　{{ sample(coverage.repeated) }}</small>
           </div>
           <button v-if="checked" @click="edit">返回修改</button>
-          <button v-if="checked" class="primary" data-testid="bundle-export" :disabled="disabled || !preview" @click="submit">
+          <button v-if="checked" class="split-export" data-testid="bundle-split" :disabled="disabled || !preview" @click="submit(true)">
+            <AppIcon name="folder" :size="15" />按模板分开导出 · {{ checked.length }} 份
+          </button>
+          <button v-if="checked" class="primary" data-testid="bundle-export" :disabled="disabled || !preview" @click="submit(false)">
             <AppIcon name="download" :size="15" />导出联合 PDF · {{ totalPages }} 页
           </button>
           <button v-else data-testid="bundle-review" class="primary" :disabled="disabled || !!progress || !canReview" @click="review">
@@ -404,7 +407,8 @@ iframe { border: 0; transform-origin: top left; pointer-events: none; }
 .pager input { width: 74px; text-align: center; padding: 6px; }
 .warn { color: var(--warn); }
 .error { padding: 7px 12px; background: var(--danger-soft); color: var(--danger); border-radius: 6px; }
-footer { padding: 16px 0; }
+footer { padding: 16px 0; flex-wrap: wrap; }
+.split-export { color: var(--accent-ink); border-color: var(--accent-solid); font-weight: 600; padding: 9px 12px; }
 .count { flex: 1; min-width: 0; font-size: 12px; }
 .count small { margin-top: 3px; max-height: 42px; overflow: auto; }
 .primary { font-weight: 600; padding: 9px 15px; }

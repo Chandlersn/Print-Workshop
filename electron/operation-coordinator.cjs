@@ -41,8 +41,8 @@ function cancelWorkspace() {
   return true
 }
 
-function assertCleanupIdle() {
-  if (printing || photosBusy()) throw Error('正在出片、导入或处理照片，请等待完成后再清理原件')
+function assertCleanupIdle(action = '清理原件') {
+  if (printing || photosBusy()) throw Error('正在出片、导入或处理照片，请等待完成后再' + action)
 }
 
 async function cleanOriginals(verify, commit) {
@@ -56,4 +56,4 @@ async function cleanOriginals(verify, commit) {
   } finally { cleaning = false }
 }
 
-module.exports = { enterWrite, runWorkspace, cancelWorkspace, cleanOriginals, get printing() { return printing > 0 } }
+module.exports = { enterWrite, runWorkspace, cancelWorkspace, cleanOriginals, assertCleanupIdle, get printing() { return printing > 0 } }

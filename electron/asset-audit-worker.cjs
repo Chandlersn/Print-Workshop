@@ -77,7 +77,7 @@ async function audit(fullCheck = true) {
   let missingReferences = 0
   for (const [id, refs] of referenceResult.refs) {
     if (groups.has(id.slice(6))) continue
-    const consumer = refs.find(ref => ref.type !== '打印归档独立照片副本')
+    const consumer = refs.find(ref => ref.type !== '打印归档独立照片副本' && ref.type !== '历史出片')
     if (!consumer) continue
     missingReferences++
     issues.push({ pool: consumer.type, hash: id.slice(6), reason: (consumer.name || '记录') + ' 引用的原件缺失' })

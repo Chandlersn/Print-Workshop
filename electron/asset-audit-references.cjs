@@ -200,6 +200,18 @@ async function references() {
       const snapshot = await fs.promises.lstat(path.join(root, ...parts, 'snapshot.html'))
       if (!snapshot.isFile() || snapshot.isSymbolicLink()) throw Error('invalid')
     } catch { issue('打印归档', '历史快照不可读取或类型异常'); continue }
+    if (job.assetsDigest) {
+      try {
+        const file = path.join(root, ...parts, 'assets.json')
+        const stat = await fs.promises.lstat(file)
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > 64 * 1024 * 1024) throw Error('invalid')
+        const bytes = await fs.promises.readFile(file)
+        if (crypto.createHash('sha256').update(bytes).digest('hex') !== job.assetsDigest) throw Error('changed')
+        const ids = JSON.parse(bytes)
+        if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !ID.test(id))) throw Error('invalid')
+        for (const id of ids) add(id, '历史出片', job.templateName || job.datasetName || job.id)
+      } catch { issue('打印归档', '历史素材清单缺失或损坏') }
+    }
     const photosDir = path.join(root, ...parts, 'photos')
     let names
     try {

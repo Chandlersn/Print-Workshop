@@ -132,6 +132,7 @@ const progressText = computed(() => {
     : '正在取消，等待当前批次结束。已提交的打印内容无法撤回。'
   if (!p) return '正在准备出片…'
   if (p.phase === 'merge') return '正在合并 PDF…'
+  if (p.phase === 'template') return `正在导出第 ${p.index} / ${p.total} 个模板 · ${p.name}`
   if (p.phase === 'group') return `正在导出第 ${p.index} / ${p.total} 组 · ${p.name}`
   if (p.phase === 'publish') return 'PDF 已生成，正在保存归档…'
   if (p.phase === 'image-start' || p.phase === 'image-done') return `已导出 ${p.index} / ${p.total} 张图片`
@@ -1208,7 +1209,8 @@ async function execute(action, preflightFingerprint, params) {
       if (r.canceled) { say('已取消导出'); return }
       // 体积用**真实字节数**报（估算只是模型，见 I-49）；页数分批时以实际合并结果为准
       const pages = r.pages ?? previewInfo.value?.pageCount ?? '?'
-      if (r.groupCount) say(`分组 PDF 已导出 · ${r.groupCount} 个文件 · ${pages} 页 · ${r.path}`, true)
+      if (payload.splitByTemplate) say(`已按模板导出 ${r.templateCount} 份 PDF · 共 ${pages} 页 · ${r.path}`, true)
+      else if (r.groupCount) say(`分组 PDF 已导出 · ${r.groupCount} 个文件 · ${pages} 页 · ${r.path}`, true)
       else say(`${payload.templateParts ? '联合 ' : payload.duplex ? '双面 ' : ''}PDF 已导出（${pages} 页${r.bytes ? ` · ${formatBytes(r.bytes)}` : ''}）${outputResultText(r.output)}`, true)
     } else {
       if (printOffset.value) payload.printOffset = { ...printOffset.value }
@@ -1505,7 +1507,7 @@ onDeactivated(() => {
         :dpi="outputDpi" :pending-draft="!!pendingDraft" @create="createOutputTemplate('bundle', $event)"
         :disabled="busy || refreshingRecords || photoEditBusy || photoEditDirty || photoInteraction || scopeNeedsReview || showValidate"
         @refresh-templates="templates = $event"
-        @export="outputProduction('pdf', undefined, { templateId: $event[0].templateId, templateParts: $event })" />
+        @export="outputProduction('pdf', undefined, { templateId: $event.templateParts[0].templateId, ...$event })" />
       <ProductionTools v-if="ready && dsDetail?.id === selDs && boundTpl?.datasetId === selDs" ref="productionTools"
         :key="selTpl + '/' + selDs" :dataset="dsDetail" :template="boundTpl" :templates="templates" :rows="selRows"
         :offset="printOffset" :dpi="outputDpi" :print-disabled="invalidOffset || comparingOffset"
@@ -1642,7 +1644,7 @@ onDeactivated(() => {
       </div>
       <p v-else class="hint-main">先在上方选择模板，系统会带出关联名单</p>
       <div v-if="tplOptions.length" class="output-hints">
-        <p><b>联合 PDF</b>自动勾选使用同一份名单的模板，确认顺序后合成一份 PDF。</p>
+        <p><b>联合 PDF</b>自动勾选使用同一份名单的模板，可合并为一份 PDF 或按模板分开导出。</p>
         <p><b>双面打印</b>先选正面模板，再选择或制作背面，按正反面交替排页。</p>
       </div>
       <p class="hint-sub">在「模板」页选择名单，添加字段或照片并保存。底图可选，也可以只用固定底图。</p>

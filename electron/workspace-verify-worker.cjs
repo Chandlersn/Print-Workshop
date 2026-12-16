@@ -7,14 +7,16 @@ const { workerData, parentPort } = require('node:worker_threads')
 const { collectReferences } = require('./asset-audit-references.cjs')
 const { effectiveSource } = require('./asset-library.cjs')
 const { assetInfo } = require('./designs.cjs')
+const { originalAbsent } = require('./asset-maintenance.cjs')
 const { archiveDirectoryForJob, readHistoryRows } = require('./print.cjs')
 
 const files = workerData.files
 async function verifyArchive(job) {
-  if (!job.snapshot && !job.scopeDigest) return // Canceled jobs have no archive.
+  if (!job.snapshot && !job.scopeDigest && !job.assetsDigest) return // Canceled jobs have no archive.
   const dir = archiveDirectoryForJob(job)
   if (!dir || !files.has(job.snapshot)) throw Error('缺少历史归档 ' + job.id)
   const prefix = path.posix.dirname(job.snapshot) + '/'
+  if (job.assetsDigest && files.get(prefix + 'assets.json') !== job.assetsDigest) throw Error('历史素材清单校验失败 ' + job.id)
   if (job.scopeDigest) {
     try {
       if (files.get(prefix + 'scope.json') !== job.scopeDigest) throw Error('摘要不匹配')
@@ -62,11 +64,18 @@ async function verify() {
     }
   }
   report()
-  for (const [id, [required]] of refs) {
+  const missing = []
+  for (const [id, consumers] of refs) {
     try { assetInfo(id) }
     catch (error) {
-      const name = required.name && required.name !== id ? '「' + required.name + '」' : ''
-      throw Error(required.type + name + '的素材校验失败（' + id.slice(6, 18) + '）' + error.message)
+      // Only an entirely absent pair can be listed as pre-existing loss. A
+      // mismatched image, partial pair or unreadable pool still fails closed.
+      const required = consumers[0]
+      if (!originalAbsent(id)) {
+        const name = required.name && required.name !== id ? '「' + required.name + '」' : ''
+        throw Error(required.type + name + '的素材校验失败（' + id.slice(6, 18) + '）' + error.message)
+      }
+      missing.push({ id, sources: [...new Set(consumers.map(item => item.type))].sort() })
     }
     count++
     report()
@@ -76,6 +85,7 @@ async function verify() {
     count++
     report()
   }
+  return missing.sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
 }
 
-verify().then(() => parentPort.postMessage({ ok: true }), err => parentPort.postMessage({ error: err.message }))
+verify().then(missing => parentPort.postMessage({ ok: true, missing }), err => parentPort.postMessage({ error: err.message }))

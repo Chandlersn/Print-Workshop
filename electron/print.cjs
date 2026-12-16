@@ -660,11 +660,15 @@ function createJob({ templateId, templateName, datasetId, datasetName, mode, bun
     } : {}),
   }
   const prev = loadJson(JOBS_STORE, { expect: 'array' }) || []
-  // 只保留最近 200 条：历史无上限会让 print-jobs.json 无限膨胀（实测 60 条
+  // 保留最近约 200 条，边界上的联合任务整组保留。历史无上限会让索引膨胀（实测 60 条
   // 带 5000 行 selection 即 3.4MB），而 listJobs 每次都要全量解析，久了会卡主进程。
   // 达到留存上限时，在新索引与恢复备份同步后清理已淘汰任务的归档目录。
-  const next = [job, ...prev].slice(0, 200)
-  const evicted = [job, ...prev].slice(200)
+  const all = [job, ...prev]
+  let limit = 200
+  const boundary = all[limit - 1]?.bundle?.id
+  while (boundary && all[limit]?.bundle?.id === boundary) limit++
+  const next = all.slice(0, limit)
+  const evicted = all.slice(limit)
   // 先读通索引，再独占创建本次目录。写照片、快照或索引失败时只回收本次创建的文件。
   const jobDir = archiveDirectoryForJob(job)
   let owned = false
@@ -674,6 +678,16 @@ function createJob({ templateId, templateName, datasetId, datasetName, mode, bun
       fs.mkdirSync(jobDir)
       owned = true
       if (job.scopeDigest) fs.writeFileSync(path.join(jobDir, 'scope.json'), JSON.stringify(historyRows), { flag: 'wx' })
+      // Photo copies already carry their hashes. Record the remaining design
+      // assets outside the history index, without retaining another bitmap.
+      if (job.status === 'ok' && Array.isArray(usedAssets)) {
+        const photos = new Set(photoAssets)
+        const ids = [...new Set(usedAssets.filter(id => typeof id === 'string' && /^asset_[a-f0-9]{64}$/.test(id) && !photos.has(id)))]
+        if (ids.length) {
+          job.assetsDigest = rowDigest(ids)
+          fs.writeFileSync(path.join(jobDir, 'assets.json'), JSON.stringify(ids), { flag: 'wx' })
+        }
+      }
       const snapshot = require('./photo-output.cjs').archivePhotos(jobDir, snapshotHtml || '', photoAssets)
       fs.writeFileSync(path.join(jobDir, 'snapshot.html'), snapshot, { flag: 'wx' })
     }

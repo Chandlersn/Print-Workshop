@@ -3,6 +3,8 @@ const path = require('node:path')
 const { getTemplate } = require('./templates.cjs')
 const domain = require('./print.cjs')
 const batch = require('./print-batch.cjs')
+const pdfStaging = require('./pdf-staging.cjs')
+const { toUserMessage } = require('./user-error.cjs')
 const { preparePrintInputs } = require('./print-inputs.cjs')
 const { pageSpec, resolveLayout } = require('./render-engine.cjs')
 const { paperLayout, duplexAxis } = require('./output-plan.cjs')
@@ -53,37 +55,79 @@ async function preparePagedOutput(p, mode) {
   } }
 }
 
-// 全组先在本次独占的临时目录中完成。最后一次核对通过后，一起移到新目录。
-async function exportGroups({ prepared, batches, savePath, printer, checkInputs, shouldCancel, onProgress }) {
+// 只发布已校验的文件。独占创建避免检查重名到实际写入之间覆盖其他任务的文件。
+function publishTemplateFiles(staging, parent, files) {
+  const saved = []
+  try {
+    for (const { name, pages } of files) {
+      const source = path.join(staging, name)
+      for (let n = 1; ; n++) {
+        const target = path.join(parent, n === 1 ? name : `${path.basename(name, '.pdf')} (${n}).pdf`)
+        try {
+          // 临时目录和成品在同一卷。优先链接完整文件，U 盘等不支持硬链接时再独占复制。
+          try { fs.linkSync(source, target) }
+          catch (err) {
+            if (err.code === 'EEXIST') throw err
+            fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL)
+          }
+          saved.push({ path: target, pages })
+          break
+        } catch (err) {
+          if (err.code !== 'EEXIST') throw err
+        }
+      }
+    }
+    return saved
+  } catch (err) {
+    const remaining = []
+    for (const file of saved) {
+      try { fs.unlinkSync(file.path) } catch (e) { if (e.code !== 'ENOENT') remaining.push(file.path) }
+    }
+    if (remaining.length) throw Error(`保存失败，以下文件未能撤回，请检查：${remaining.join('、')}。\n${toUserMessage(err)}`)
+    throw err
+  }
+}
+
+// 先在本次独占的临时目录中完成全部渲染，再核对输入并发布。
+async function exportGroups({ prepared, batches, savePath, printer, checkInputs, shouldCancel, onProgress, splitByTemplate = false }) {
   const parent = path.resolve(savePath)
-  const staging = fs.mkdtempSync(path.join(parent, '.printpress-groups-'))
-  const target = path.join(parent, '分组PDF-' + Date.now() + '-' + staging.slice(-6))
   const plans = prepared.groups.map(() => [])
   for (const b of batches) plans[b.group].push(b)
-  let published = false, bytes = 0, pages = 0
+  const names = prepared.groups.map((group, index) => String(index + 1).padStart(3, '0') + '-' + domain.sanitizeFilename(group.name) + '.pdf')
+  const stage = pdfStaging.begin(parent, names)
+  const staging = stage.dir
+  const files = []
+  let publishedFiles, bytes = 0, pages = 0
   try {
-    for (const [index, group] of prepared.groups.entries()) {
+    for (const [index, name] of names.entries()) {
       if (shouldCancel()) throw batch.canceledError('pdf')
       checkInputs()
-      const name = String(index + 1).padStart(3, '0') + '-' + domain.sanitizeFilename(group.name) + '.pdf'
       const file = path.join(staging, name)
-      onProgress({ phase: 'group', index: index + 1, total: plans.length, name })
+      onProgress({ phase: splitByTemplate ? 'template' : 'group', index: index + 1, total: plans.length, name })
       const plan = plans[index]
       const result = plan.length === 1
-        ? await batch.exportPdfSingle({ printer, html: prepared.renderBatch(plan[0]), savePath: file,
+        ? await batch.exportPdfSingle({ printer, html: prepared.renderBatch(plan[0]), savePath: file, staged: true,
           pages: plan[0].pages, beforePublish: () => checkInputs() })
-        : await batch.exportPdfBatched({ printer, prepared, checkInputs, shouldCancel, batches: plan, savePath: file })
+        : await batch.exportPdfBatched({ printer, prepared, checkInputs, shouldCancel, batches: plan, savePath: file, staged: true })
       bytes += result.bytes
       pages += result.pages
+      files.push({ name, pages: result.pages })
     }
     if (shouldCancel()) throw batch.canceledError('pdf')
     checkInputs(true)
+    if (splitByTemplate) {
+      const saved = publishTemplateFiles(staging, parent, files)
+      publishedFiles = { ok: true, path: parent, files: saved, pages, bytes, batches: batches.length }
+      onProgress({ phase: 'publish' })
+      return publishedFiles
+    }
+    const target = path.join(parent, '分组PDF-' + Date.now() + '-' + staging.slice(-6))
     fs.renameSync(staging, target)
-    published = true
     onProgress({ phase: 'publish' })
     return { ok: true, path: target, groupCount: plans.length, pages, bytes, batches: batches.length }
   } finally {
-    if (!published) fs.rmSync(staging, { recursive: true, force: true, maxRetries: 3 })
+    const warning = pdfStaging.finish(stage)
+    if (warning && publishedFiles) publishedFiles.cleanupWarning = '成品已保存，' + warning
   }
 }
 

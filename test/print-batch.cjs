@@ -176,9 +176,59 @@ async function run() {
   } }), e => e.canceled)
   check(fs.readFileSync(bundlePath).equals(previousPdf) && !fs.readdirSync(tmp).some(f => f.startsWith('.printpress-tmp-')),
     '联合导出拒绝重复模板和过期预检，失败及取消时不覆盖旧文件')
+  const splitDir = path.join(tmp, 'split-templates')
+  fs.mkdirSync(splitDir)
+  const separate = { ...bundle, savePath:undefined, splitByTemplate:true, outputDir:splitDir }
+  const runSplit = (p = separate, extra = {}) => api.call('print:exportPdf', p, { ...ctx, printer:printer(), ...extra })
+  const existing = path.join(splitDir, '001-多联模板.pdf')
+  fs.writeFileSync(existing, 'keep')
+  const canceled = await runSplit({ ...separate, outputDir:undefined }, {dialog:{openDirectory:async()=>({canceled:true})}})
+  assert.equal(canceled.canceled,true)
+  await assert.rejects(runSplit({ ...separate, savePath:bundlePath }), /保存文件夹/)
+  await assert.rejects(runSplit({ ...separate, rows:[0,1] }), /范围已变化/)
+  await assert.rejects(runSplit(separate, {emit:(_,event)=>{
+    if (event.phase === 'template' && event.index === 2) api.call('print:cancel', params, ctx)
+  }}), e=>e.canceled)
+  const bad = printer()
+  const single = bad.exportPdf
+  let exported = 0
+  bad.exportPdf = async (...args) => {
+    if (++exported === 2) throw Error('second file failed')
+    return single(...args)
+  }
+  await assert.rejects(runSplit(separate, {printer:bad}), /second file failed/)
+  assert.deepEqual(fs.readdirSync(splitDir),[path.basename(existing)])
+  const link = fs.linkSync, copy = fs.copyFileSync
+  try {
+    fs.linkSync = () => { throw Object.assign(Error('unsupported'), {code:'ENOTSUP'}) }
+    fs.copyFileSync = (src,dst,flags) => {
+      if (path.dirname(dst)===splitDir && path.basename(dst).startsWith('002-')) throw Error('disk full')
+      return copy(src,dst,flags)
+    }
+    await assert.rejects(runSplit(), /disk full/)
+    assert.deepEqual(fs.readdirSync(splitDir),[path.basename(existing)])
+    assert.equal(fs.readFileSync(existing,'utf8'),'keep')
+  } finally { fs.linkSync = link; fs.copyFileSync = copy }
+  const splitResult = await runSplit()
+  assert.deepEqual(splitResult.files.map(f=>path.basename(f.path)),['001-多联模板 (2).pdf','002-分批模板.pdf'])
+  assert.deepEqual(splitResult.files.map(f=>countPdfPagesFromFile(f.path)),[1,1])
+  const [job2,job1] = domain.listJobs()
+  check(splitResult.covered===3 && job1.selection.join()==='0,2' && job2.selection.join()==='1' &&
+    job1.bundle.id===job2.bundle.id && job1.detail.includes(splitResult.files[0].path) &&
+    job2.detail.includes(splitResult.files[1].path) && fs.readFileSync(existing,'utf8')==='keep' &&
+    require('../electron/dataset.cjs').getDataset(ds.id).printCount===printCount,
+    '按模板分开保留筛选、顺序和逐份归档，不覆盖同名文件，取消和失败不留成品')
   const remainingRows = ds.rows.map((_, i) => i).filter(i => i !== 1)
   await api.call('print:exportPdf', { ...bundle, rows: null, templateParts: [await part(gridTpl, remainingRows, others), templateParts[1]] }, { ...ctx, printer: printer() })
   check(require('../electron/dataset.cjs').getDataset(ds.id).printCount === printCount + 1, '多份条件模板合计覆盖全员时，名单只记一次完整输出')
+  const all = ds.rows.map((_, i) => i)
+  const many = await runSplit({ ...separate, rows:null,
+    templateParts:[await part(template, all), await part(gridTpl, all)] })
+  const expected = [all.length, domain.buildBatchHtml(ds.id, gridTpl.id, null).pageCount]
+  assert.deepEqual(many.files.map(f=>countPdfPagesFromFile(f.path)), expected)
+  check(many.batches > 2 && many.pages === expected[0]+expected[1] && many.covered===all.length &&
+    require('../electron/dataset.cjs').getDataset(ds.id).printCount === printCount + 2,
+    '250 人跨批分开导出，每模板一份完整 PDF，单页和多联均按各自纸型分页，名单仅计一次')
 
   let lateCancellation
   const beforePrint = require('../electron/dataset.cjs').getDataset(ds.id).printCount

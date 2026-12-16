@@ -1,7 +1,25 @@
 const path = require('path')
+const fs = require('fs')
 const { Worker } = require('worker_threads')
 let worker = null, state = { phase: 'idle', report: null }
+let scannedAt
+// Reuse a completed report until a relevant index or pool changes. No idle
+// polling, and no new full-file hash scan on each asset library visit.
+function revision() {
+  const storage = require('./asset-storage.cjs')
+  const files = ['datasets', 'templates', 'designs', 'record-designs', 'print-jobs', 'asset-library',
+    'photo-bindings', 'photo-overrides', 'photo-processing', 'photo-processing-singles',
+    'photo-processing-cache', 'photo-processing-jobs'].map(name => path.join(process.env.PRINTPRESS_DATA_DIR, name + '.json'))
+  files.push(...[storage.MANAGED_POOL, storage.PHOTO_POOL, storage.EPHEMERAL_POOL].map(storage.poolDir))
+  return files.map(file => {
+    try {
+      const stat = fs.lstatSync(file, { bigint: true })
+      return [stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join('/')
+    } catch (err) { return err.code }
+  }).join('|')
+}
 function status(options = {}) {
+  if (state.report && !worker && scannedAt !== revision()) return start(false)
   const maintenance = require('./asset-thumbnail-cleanup.cjs').status()
   if (!state.report) return { ...state, maintenance }
   const { groups, issues, assets, ...summary } = state.report
@@ -14,6 +32,7 @@ function status(options = {}) {
 }
 function start(fullCheck = true) {
   if (worker) return status()
+  scannedAt = revision()
   state = { phase: 'starting', report: null }
   const current = new Worker(path.join(__dirname, 'asset-audit-worker.cjs'), { workerData: { audit: true, fullCheck } })
   worker = current

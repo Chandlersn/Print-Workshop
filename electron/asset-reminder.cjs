@@ -93,6 +93,12 @@ function report({ details = false } = {}, now = Date.now()) {
     try { history = read(HISTORY, {}) } catch { unavailable = true }
   }
   const items = assess(entries, history, now)
+  if (items.some(item => item.recommended)) {
+    try {
+      const keep = require('./asset-trash.cjs').protectedHashes(items.filter(item => item.recommended))
+      for (const item of items) if (keep.has(item.hash)) item.recommended = false
+    } catch { unavailable = true }
+  }
   if (unavailable) for (const item of items) item.recommended = false
   const due = items.filter(item => item.recommended)
   return { ...p, unavailable, notify: !quiet && due.length > 0, count: due.length,

@@ -166,7 +166,7 @@ console.log('== 4. 前端静态核查：模板画布与数据页 ==')
 
   // P1-14 模态守卫 + P1-15 合并撤销
   const kd = tv.slice(tv.indexOf('function onKeydown'), tv.indexOf('async function saveTemplate'))
-  ok(/pendingConfirm\.value\) return/.test(kd), '模态开着时不响应全局快捷键')
+  ok(/if \(pendingConfirm\.value \|\| saveDialog\.value\) return/.test(kd), '确认和另存弹窗开着时不响应全局快捷键')
   ok(!/pendingConfirm[\s\S]{0,80}onKeydown/.test(kd.split('const pendingConfirm')[0] || ''), '守卫在函数前部而非末尾')
   ok(/pushUndoForNudge/.test(kd), '方向键走合并撤销入口')
   ok(/NUDGE_MERGE_MS\s*=\s*800/.test(fe), '合并窗口已定义（按住 1.3s 不冲光 50 级栈）')

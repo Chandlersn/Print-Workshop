@@ -13,6 +13,7 @@ import { ref, computed, watch, onMounted, onBeforeUnmount, onActivated, onDeacti
 import CustomSelect from '../components/CustomSelect.vue'
 import { isNonFunctionalArea } from '../lib/interaction-area.js'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
+import BaseDialog from '../components/BaseDialog.vue'
 import DesignSurface from '../components/DesignSurface.vue'
 import PrintGuideSettings from '../components/PrintGuideSettings.vue'
 import PrintGuideOverlay from '../components/PrintGuideOverlay.vue'
@@ -254,6 +255,39 @@ watch([activeDatasetId, sample, activeDesign, () => activeTpl.value?.id, photoPr
 })
 const selectedDesignId = ref('')
 const templateKey = ref('')
+// 保存选择以最后一次落盘的工程为准。下拉框只是候选，同一工程升级版本仍可直接保存。
+const savedTemplate = ref(null)
+const saveDialog = ref(null)
+const canSaveCopy = computed(() => !props.outputDraft && !activeIsBuiltin.value &&
+  !!activeTpl.value?.id && savedTemplate.value?.id === activeTpl.value.id)
+const changedDesign = computed(() => {
+  if (!canSaveCopy.value) return false
+  const next = activeTpl.value.backgroundDesign?.id
+  return next !== savedTemplate.value.designId && Boolean(next || activeTpl.value.background)
+})
+const copyNameIssue = computed(() => {
+  if (!saveDialog.value) return ''
+  const name = saveDialog.value.name.trim()
+  if (!name) return '请填写新模板名称'
+  return templates.value.some(t => t.name.trim() === name) ? '名称已存在，请换一个便于区分的名称' : ''
+})
+function useSavedTemplate(t) {
+  savedTemplate.value = { id: t.id, name: t.name, designId: t.backgroundDesign?.id }
+  activeTpl.value = t
+  templateKey.value = t.id
+  selectedDesignId.value = ''
+  saveDialog.value = null
+}
+function showSaveDialog(allowUpdate) {
+  const t = activeTpl.value
+  const input = t.name.trim()
+  const project = designs.value.find(d => d.id === t.backgroundDesign?.id)
+  const base = (input && input !== savedTemplate.value.name.trim() ? input : '')
+    || (changedDesign.value && project?.name) || (input || savedTemplate.value.name) + ' · 副本'
+  let name = base
+  for (let i = 2; templates.value.some(item => item.name.trim() === name); i++) name = base + ' ' + i
+  saveDialog.value = { name, allowUpdate, project: project?.name || '新底图' }
+}
 let requestedDesignNonce = null
 let designReadToken = 0
 const hasBackground = computed(() => Boolean(activeTpl.value?.background || activeTpl.value?.backgroundDesign))
@@ -691,6 +725,9 @@ const showStatusBand = computed(() => Boolean(
 
 function newTemplate() {
   cancelRulerDrag()
+  savedTemplate.value = null
+  selectedDesignId.value = ''
+  saveDialog.value = null
   errorMsg.value = '' // 切换编辑对象前清掉上一次的报错，避免提示张冠李戴
   msg.value = ''
   templateTab.value = 'user'
@@ -742,8 +779,7 @@ async function openTemplate(id) {
     cancelRulerDrag()
     errorMsg.value = '' // 换模板即清掉旧报错——错误属于上一个模板，不该跟过来
     msg.value = ''
-    activeTpl.value = await window.printpress.getTemplate(id)
-    templateKey.value = id
+    useSavedTemplate(await window.printpress.getTemplate(id))
     ensureLayout() // 旧模板没有 layout 字段：补默认单页，避免下游读到 undefined
     selectedIdx.value = -1
     multiSel.value = new Set()
@@ -1371,7 +1407,7 @@ function onKeydown(e) {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
   // 模态开着时一律不响应全局快捷键：确认弹窗上按 Delete 会把字段删掉，
   // 而弹窗问的正是「要不要删」——用户看着问号，字段已经没了。
-  if (pendingConfirm.value) return
+  if (pendingConfirm.value || saveDialog.value) return
   if (!activeTpl.value) return
   if (e.key === 'Escape') { clearSelection(); return }
 
@@ -1410,7 +1446,7 @@ function onKeydown(e) {
   }
 }
 
-async function saveTemplate() {
+async function saveTemplate(mode = 'save') {
   if (!activeTpl.value || savingOutput.value) return
   errorMsg.value = ''
   if (designSizeWarning.value) {
@@ -1421,6 +1457,13 @@ async function saveTemplate() {
     errorMsg.value = '模板必须关联数据集：请先在工具栏选择数据集，再保存'
     return
   }
+  if (canSaveCopy.value && (mode === 'askCopy' || (mode === 'save' && changedDesign.value))) {
+    showSaveDialog(mode === 'save')
+    return
+  }
+  const copy = mode === 'copy'
+  if (copy && (!canSaveCopy.value || !saveDialog.value || copyNameIssue.value)) return
+  if (mode === 'update' && !saveDialog.value?.allowUpdate) return
   if (props.outputDraft) {
     const t = activeTpl.value
     const visibleLayers = activeDesign.value?.layers?.filter(l => l.visible && !l.editorOnly && l.opacity > 0) || []
@@ -1429,27 +1472,28 @@ async function saveTemplate() {
       errorMsg.value = t.overprint ? '套打只输出名单字段和变量照片，请先添加内容。' : '请添加名单字段或底图，避免输出空白页。'
       return
     }
-    savingOutput.value = true
   }
+  savingOutput.value = true
   try {
     const payload = JSON.parse(JSON.stringify(activeTpl.value))
     payload.datasetId = activeDatasetId.value // 模板 × 数据集绑定：打印中心按模板直接带出
     const savingBuiltinCopy = activeIsBuiltin.value
-    if (savingBuiltinCopy) {
+    if (savingBuiltinCopy || copy) {
       // 内置模板是只读原件。第一次保存修改时生成独立常用模板，原件继续留在内置列表。
       delete payload.id
       payload.origin = 'user'
+      if (copy) payload.name = saveDialog.value.name.trim()
     }
     const saved = await window.printpress.saveTemplate(payload)
     if (props.outputDraft) {
       finishDraft(saved.id)
       return
     }
-    activeTpl.value = saved
-    templateKey.value = saved.id
-    if (savingBuiltinCopy) templateTab.value = 'user'
+    useSavedTemplate(saved)
+    templateTab.value = 'user'
     await refreshLists()
-    flash(savingBuiltinCopy ? '已另存为常用模板，内置模板保持不变' : '模板已保存')
+    flash(copy ? `已另存为「${saved.name}」，原模板已保留。可在打印中心的「联合 PDF」中选择。`
+      : savingBuiltinCopy ? '已另存为常用模板，内置模板保持不变' : '模板已保存')
   } catch (err) {
     errorMsg.value = extractError(err)
   } finally { savingOutput.value = false }
@@ -1524,7 +1568,7 @@ function clearSelection() {
 }
 
 function onBlankPointerDown(event) {
-  if (event.button !== 0 || pendingConfirm.value) return
+  if (event.button !== 0 || pendingConfirm.value || saveDialog.value) return
   if (isNonFunctionalArea(event.target, '.field-box, .canvas-bg, .canvas-design, .props, .align-bar, .template-ruler')) clearSelection()
 }
 
@@ -1698,7 +1742,7 @@ defineExpose({ newTemplate })
           <div class="tb-row">
             <button :disabled="savingOutput" @click="uploadBackground">更换图片</button>
             <button :disabled="savingOutput" @click="simpleBack=false">添加字段</button>
-            <button class="btn-primary" :disabled="savingOutput || !bgUrl" data-testid="save-template" @click="saveTemplate">保存并用作背面</button>
+            <button class="btn-primary" :disabled="savingOutput || !bgUrl" data-testid="save-template" @click="saveTemplate()">保存并用作背面</button>
           </div>
         </div>
       </div>
@@ -1804,7 +1848,8 @@ defineExpose({ newTemplate })
           <div class="tb-row tb-row-actions">
           <!-- 撤销/重做只走快捷键（Ctrl+Z / Ctrl+Shift+Z 或 Ctrl+Y），工具栏不放按钮：
                这一排已经十几个控件，而这两个操作的发现路径本来就是键盘。 -->
-          <button class="btn-primary" :disabled="savingOutput" data-testid="save-template" @click="saveTemplate">{{ outputDraft ? (duplexDraft ? '保存并用作背面' : '保存并加入联合 PDF') : activeIsBuiltin ? '另存为常用' : '保存' }}</button>
+          <button class="btn-primary" :disabled="savingOutput" data-testid="save-template" @click="saveTemplate()">{{ outputDraft ? (duplexDraft ? '保存并用作背面' : '保存并加入联合 PDF') : activeIsBuiltin ? '另存为常用' : '保存' }}</button>
+          <button v-if="canSaveCopy" class="btn-ghost" :disabled="savingOutput" data-testid="save-template-as" @click="saveTemplate('askCopy')">另存为</button>
           <button
             v-if="!outputDraft"
             class="btn-danger"
@@ -2310,6 +2355,26 @@ defineExpose({ newTemplate })
       </div>
     </div>
 
+    <BaseDialog v-if="saveDialog" title-id="save-choice-title" width="480px"
+      :busy="savingOutput" @close="saveDialog = null">
+      <form class="save-choice" data-testid="save-choice" @submit.prevent="saveTemplate('copy')">
+        <h3 id="save-choice-title">{{ saveDialog.allowUpdate ? '已切换底图，如何保存？' : '另存为新模板' }}</h3>
+        <p v-if="saveDialog.allowUpdate">更新当前模板会把「{{ savedTemplate.name }}」的底图换成「{{ saveDialog.project }}」。</p>
+        <p>另存会保留原模板，并将当前名单关联和字段排版一起保存。两份模板使用同一份名单时，可在「联合 PDF」中一起勾选。</p>
+        <label>新模板名称
+          <input v-model="saveDialog.name" data-testid="copy-template-name" data-dialog-initial
+            :disabled="savingOutput" @focus="$event.target.select()" @input="errorMsg = ''" />
+        </label>
+        <p v-if="copyNameIssue || errorMsg" class="save-issue" role="alert">{{ copyNameIssue || errorMsg }}</p>
+        <div class="save-actions">
+          <button type="button" class="btn-ghost" :disabled="savingOutput" @click="saveDialog = null">取消</button>
+          <button v-if="saveDialog.allowUpdate" type="button" class="btn-ghost" data-testid="update-template"
+            :disabled="savingOutput" @click="saveTemplate('update')">更新当前模板</button>
+          <button type="submit" class="btn-primary" data-testid="confirm-save-copy"
+            :disabled="savingOutput || !!copyNameIssue">另存为新模板</button>
+        </div>
+      </form>
+    </BaseDialog>
     <!-- 危险操作确认（删除模板/字体） -->
     <ConfirmDialog
       v-if="pendingConfirm"
@@ -2323,6 +2388,13 @@ defineExpose({ newTemplate })
 </template>
 
 <style scoped>
+.save-choice { display: grid; gap: 12px; overflow-wrap: anywhere; }
+.save-choice h3, .save-choice p { margin: 0; }
+.save-choice p { font-size: 13px; line-height: 1.65; color: var(--ink-2); }
+.save-choice .save-issue { color: var(--danger); }
+.save-choice label { display: grid; gap: 6px; font-size: 13px; }
+.save-choice input { width: 100%; padding: 8px 10px; }
+.save-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 .overprint-note { margin: 6px 0; padding: 8px 12px; border-left: 3px solid var(--cinnabar); background: var(--cinnabar-soft); color: var(--accent-ink); font-size: 12px; line-height: 1.6; }
 /* 提示条：与底图制作页 `.notice` 同一套（整条带底色、按钮靠右） */
 .notice {

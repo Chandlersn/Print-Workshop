@@ -175,11 +175,11 @@ assert.ok(view.indexOf('class="field-palette"', dockStart) < view.indexOf('class
   && view.indexOf('class="props"', dockStart) < dockEnd, 'field palette and properties are inside the dock')
 assert.match(view, /\.field-dock\s*\{[\s\S]*?position:\s*fixed[\s\S]*?top:\s*50%[\s\S]*?right:\s*clamp\([\s\S]*?max-height:\s*calc\(100dvh - 24px\)/,
   'floating panel follows the viewport and adapts to its height')
-const saveFn = view.slice(view.indexOf('async function saveTemplate()'), view.indexOf('// ---- 危险操作确认'))
+const saveFn = view.slice(view.indexOf('async function saveTemplate('), view.indexOf('// ---- 危险操作确认'))
 assert.match(saveFn, /const savingBuiltinCopy = activeIsBuiltin\.value/)
-assert.match(saveFn, /if \(savingBuiltinCopy\)\s*\{\s*\/\/ 内置模板是只读原件[\s\S]*?delete payload\.id\s*payload\.origin = 'user'/,
+assert.match(saveFn, /if \(savingBuiltinCopy \|\| copy\)\s*\{\s*\/\/ 内置模板是只读原件[\s\S]*?delete payload\.id\s*payload\.origin = 'user'/,
   'saving an edited built-in creates a separate user template')
-assert.match(saveFn, /if \(savingBuiltinCopy\) templateTab\.value = 'user'/,
+assert.match(saveFn, /useSavedTemplate\(saved\)\s*templateTab\.value = 'user'/,
   'the new copy is shown in the Common tab after saving')
 assert.match(view, /:disabled="activeIsBuiltin"[\s\S]*?内置模板不可删除/,
   'the delete control is unavailable while a built-in is open')

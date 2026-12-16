@@ -1285,6 +1285,8 @@ async function main() {
   await click('[data-testid="design-apply"]')
   await waitFor(`Boolean(document.querySelector('.editor .name-input')) && document.querySelector('.warn-line')?.textContent.includes('底图工程')`, '保存并返回模板')
   await clickText('.editor .toolbar .btn-primary', '保存')
+  await waitFor(`!!document.querySelector('[data-testid="update-template"]')`, '改用另一份工程后需明确选择保存方式')
+  await click('[data-testid="update-template"]')
   await waitFor(`window.printpress.getTemplate(${JSON.stringify(priorTemplate.id)}).then(t=>t.backgroundDesign.id!==${JSON.stringify(priorRef.id)})`, '模板固定引用落盘')
   const appliedTemplate = templates.getTemplate(priorTemplate.id)
   const appliedDoc = designs.getDesign(appliedTemplate.backgroundDesign.id, appliedTemplate.backgroundDesign.revision)
