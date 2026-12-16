@@ -286,17 +286,18 @@ async function main() {
   const manifestPath = path.join(independent.path,'printpress-backup.json')
   const before = fs.readFileSync(manifestPath)
   await assert.rejects(backup.restore({ ...opts, source:independent.path, version:'0.8.0' }),/版本不匹配/)
-  const offline = await backup.restore({ ...opts, source:independent.path, version:'1.0.0' })
-  assert.deepEqual(fs.readFileSync(manifestPath),before)
-  await backup.verifyRestored(offline)
-  assert.deepEqual(fs.readFileSync(path.join(offline.path,path.relative(dataDir,archive))),png)
-  const previous = await backup.backup({ ...opts, version:'1.0.0' })
-  for (const source of [independent.path, previous.path]) {
-    const restored = await backup.restore({ ...opts, source, version:'1.0.1' })
-    await backup.verifyRestored(restored)
-    assert.deepEqual(fs.readFileSync(path.join(restored.path, path.relative(dataDir, archive))), png)
+  const previous = [{ version:'0.9.0', path:independent.path }]
+  for (const version of ['1.0.0', '1.0.1', '1.0.2']) {
+    const saved = await backup.backup({ ...opts, version })
+    for (const older of previous) {
+      const restored = await backup.restore({ ...opts, source:older.path, version })
+      await backup.verifyRestored(restored)
+      assert.deepEqual(fs.readFileSync(path.join(restored.path, path.relative(dataDir, archive))), png)
+      await assert.rejects(backup.restore({ ...opts, source:saved.path, version:older.version }), /版本不匹配/)
+    }
+    previous.push({ version, path:saved.path })
   }
-  await assert.rejects(backup.restore({ ...opts, source:previous.path, version:'0.9.0' }), /版本不匹配/)
+  assert.deepEqual(fs.readFileSync(manifestPath),before)
   console.log('PASS 归档照片跨块校验、人员范围、原件损坏、旧备份缺件隔离、独立快照恢复')
 }
 main().catch(err => { console.error(err); process.exitCode = 1 }).finally(() => rmDeep(tmp))

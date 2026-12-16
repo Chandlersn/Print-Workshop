@@ -70,7 +70,7 @@ async function verifyPicker() {
   await evaluate(`document.querySelector('[data-testid="tpl-edit-background"]').click()`)
   await waitFor(`Boolean(document.querySelector('[data-testid="design-apply"]') && document.querySelector('[data-layer-id]'))`)
   await waitFor(`document.querySelector('.project-meta')?.textContent.includes('1 个图层')`)
-  for (const width of [960, 1440]) {
+  for (const width of [960, 1051, 1181, 1280, 1440]) {
     win.setContentSize(width, 860)
     await new Promise(resolve => setTimeout(resolve, 260))
     assert.ok(await evaluate(`(() => {
@@ -80,7 +80,32 @@ async function verifyPicker() {
         && rect('.canvas-toolbar').right <= rect('.inspector').left
         && rect('.canvas-toolbar button[title="放大"]').right <= rect('.canvas-toolbar').right
     })()`), '保存按钮、工程名称和画布缩放控件在 ' + width + 'px 下可见')
+    const blocked = await evaluate(`(() => {
+      const workspace = document.querySelector('.designer-workspace')
+      const previous = workspace.style.getPropertyValue('--tools-w')
+      const toolbar = document.querySelector('.canvas-toolbar')
+      const blocked = []
+      for (const size of [previous, '420px']) {
+        workspace.style.setProperty('--tools-w', size)
+        if (toolbar.scrollWidth > toolbar.clientWidth) blocked.push(size + ' 横向溢出')
+        for (const control of toolbar.querySelectorAll(':scope > button:not(:disabled), .board-zoom, .guide-panel > summary')) {
+          const { x, y, width, height } = control.getBoundingClientRect()
+          if (!control.contains(document.elementFromPoint(x + width / 2, y + height / 2)))
+            blocked.push(size + ' ' + (control.title || control.className))
+        }
+      }
+      workspace.style.setProperty('--tools-w', previous)
+      return blocked
+    })()`)
+    assert.deepEqual(blocked, [], width + 'px 下拉宽工具面板后仍能直接操作画布工具栏')
   }
+  await evaluate(`document.querySelector('[data-testid="design-layout-toggle"]').click()`)
+  await waitFor(`(() => {
+    const snap = document.querySelector('[data-testid="design-snap"]')
+    const r = snap.getBoundingClientRect()
+    return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === snap
+  })()`)
+  await evaluate(`document.querySelector('[data-testid="design-layout-toggle"]').click()`)
   if (sample) {
     const screenshot = await win.webContents.capturePage()
     fs.writeFileSync(path.join(root, 'release', '批印坊-底图制作.png'), screenshot.resize({ width: 1440 }).toPNG())

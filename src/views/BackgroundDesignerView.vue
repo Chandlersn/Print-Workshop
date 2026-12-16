@@ -2649,7 +2649,7 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
           <button class="order-button" aria-label="图层置顶" :disabled="!editable.length || hasPartialGroup" :title="hasPartialGroup ? '先点击组名选中完整分组再调整层级' : '选中图层置顶'" @click="reorder('top')"><AppIcon name="move-top" :size="16" /><span>置顶</span></button>
           <button class="order-button" aria-label="图层置底" :disabled="!editable.length || hasPartialGroup" :title="hasPartialGroup ? '先点击组名选中完整分组再调整层级' : '选中图层置底'" @click="reorder('bottom')"><AppIcon name="move-bottom" :size="16" /><span>置底</span></button>
           <details class="guide-panel" ref="layoutPanel">
-            <summary data-testid="design-layout-toggle" title="吸附、标尺、网格和参考线"><AppIcon name="layout" :size="15" /> 布局辅助 <span>▾</span></summary>
+            <summary data-testid="design-layout-toggle" aria-label="布局辅助" title="吸附、标尺、网格和参考线"><AppIcon name="layout" :size="15" /><span>布局辅助</span><span class="caret">▾</span></summary>
             <div class="layout-menu">
               <div class="layout-row">
                 <label class="inline"><input v-model="snap" data-testid="design-snap" type="checkbox"> 智能吸附</label>
@@ -3377,10 +3377,11 @@ h3 span { font-weight: 400; font-size: 10px; color: var(--stone); } h4 { font-si
    窄窗口下「仅编辑」会被拆成两行（同 I-14 的 .det-flag）。 */
 .layer-flag { flex: none; display: inline-block; white-space: nowrap; font-size: 11px; line-height: 1.4; padding: 0 5px; border-radius: 999px; color: var(--accent-ink); background: var(--cinnabar-soft); border: 1px solid currentColor; }
 .canvas-column { min-width: 0; position: relative; --inspector-reserve: 276px; }
+.canvas-column.inspector-open { container: design-column / inline-size; }
 .canvas-column:not(.inspector-open) { --inspector-reserve: 0px; }
 .canvas-toolbar { display: flex; align-items: center; gap: 7px; overflow-x: auto; scrollbar-width: thin; background: var(--paper-card); border: 1px solid var(--line); padding: 8px; border-radius: 8px 8px 0 0; }
 .canvas-toolbar > button, .canvas-toolbar > label { flex: 0 0 auto; white-space: nowrap; }
-.canvas-toolbar .board-zoom { width: 88px; flex: 0 0 88px; padding: 0; accent-color: var(--cinnabar); }
+.canvas-toolbar .board-zoom { flex: 0 1 88px; min-width: 56px; padding: 0; margin: 0; accent-color: var(--cinnabar); }
 .canvas-toolbar::-webkit-scrollbar { height: 6px; }
 .canvas-toolbar::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 6px; }
 .order-button { display: inline-flex; align-items: center; justify-content: center; gap: 3px; }
@@ -3509,7 +3510,7 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; } fieldset:disabled {
 .arrange-actions button:only-child { grid-column: 1 / -1; }
 .layout-shortcut { width: 100%; }
 .guide-panel summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--ink); }
-.guide-panel summary span { margin-left: 6px; font-weight: 400; color: var(--stone); }
+.guide-panel summary .caret { margin-left: 6px; font-weight: 400; color: var(--stone); }
 .guide-list { margin-top: 8px; max-height: 170px; overflow: auto; }
 .guide-row { display: flex; gap: 5px; align-items: center; margin: 5px 0; font-size: 11px; }
 .guide-row input { flex: 1; width: 65px; padding: 5px 3px; }
@@ -3541,10 +3542,23 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; } fieldset:disabled {
 .package-font-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; padding: 6px 0; border-top: 1px solid var(--line); }
 .package-font-name { font-weight: 600; }
 .package-font-missing { color: var(--warn); }
-@media (max-width: 1180px) { .designer-workspace { --actual-tools-w: min(260px, var(--tools-w, 176px)); grid-template-columns: var(--actual-tools-w) minmax(0, 1fr); gap: 8px; } .designer-panel.asset-library { width: 230px; left: calc(var(--actual-tools-w) + 8px); } .designer-panel.inspector { width: 236px; } .canvas-column { --inspector-reserve: 248px; } .designer-panel { padding: 9px; } .order-button span { display: none; } }
-@media (max-width: 1050px) {
+/* 画布列包含右侧最多 276px 的属性面板。拉宽左栏时逐级收起文字，保留缩放控件。 */
+@container design-column (max-width: 1004px) {
+  .order-button span { display: none; }
+}
+@container design-column (max-width: 894px) {
   .canvas-toolbar { gap: 4px; padding: 8px 5px; }
   .canvas-toolbar > button { padding: 6px 5px; }
+}
+@container design-column (max-width: 800px) {
+  .guide-panel > summary { padding: 6px 5px; }
+  .guide-panel > summary > span { display: none; }
+}
+@container design-column (max-width: 700px) {
+  .canvas-toolbar > button { padding-inline: 3px; }
+}
+@media (max-width: 1180px) { .designer-workspace { --actual-tools-w: min(260px, var(--tools-w, 176px)); grid-template-columns: var(--actual-tools-w) minmax(0, 1fr); gap: 8px; } .designer-panel.asset-library { width: 230px; left: calc(var(--actual-tools-w) + 8px); } .designer-panel.inspector { width: 236px; } .canvas-column { --inspector-reserve: 248px; } .designer-panel { padding: 9px; } }
+@media (max-width: 1050px) {
   .canvas-toolbar label.inline { gap: 1px; font-size: 11px; }
   .canvas-toolbar label.inline input { margin: 2px; }
 }
