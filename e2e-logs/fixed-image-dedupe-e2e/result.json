@@ -1,0 +1,28 @@
+{
+  "checks": 46,
+  "plain": {
+    "ratio": 1.002,
+    "imgsMany": 1
+  },
+  "opacity": {
+    "ratio": 1.003
+  },
+  "blend": {
+    "ratio": 1.004
+  },
+  "bright": {
+    "ratio": 1.02,
+    "baked": 1
+  },
+  "shadow": {
+    "ratio": 1.02,
+    "baked": 1,
+    "marginalBytes": 574.5238095238095
+  },
+  "a4": {
+    "ratio": 1,
+    "perPage": 7901665.666666667,
+    "marginalBytes": 703.5
+  },
+  "artifactDir": "D:\\a\\Print-Workshop\\Print-Workshop\\.workbuddy-ai\\tmp\\fixed-image-dedupe-e2e"
+}

@@ -1,0 +1,23 @@
+
+> printpress@1.0.1 test:output-dpi-e2e
+> node test/helpers/electron-runner.cjs test/output-dpi-e2e.cjs
+
+
+  夹具：3000×3000 原件 7.53 MB · 存储 1200×800 / O=6 竖拍原件
+  ok - 两张照片都完成匹配与入库
+== 1. prepareRows 顺手量到的几何：必须是「显示坐标」 ==
+  ok - prepareRows 返回 geometry（出片分辨率的规划靠它，零额外 I/O）
+  ok - O=6 原件的几何是显示坐标 800×1200（存储 1200×800），orientation=6 一并带出
+== 2. 派生件：尺寸与方向都不能错 ==
+  ok - 两张都真的编码了，没有失败降级
+  ok - 3000×3000 → 591×591 存储像素（34×50mm@300dpi 需 402×591，cover 后短边盖住框）
+  ok - O=6 竖拍原件 → 存储 603×402（显示 402×603），不是把显示坐标当存储坐标算出的 591×887
+  ok - 降采样后 EXIF 方向原样保留（丢了会把竖拍照片转错 90°，且界面不会报错）
+  ok - O=1 的原件不写多余的方向标记
+== 3. 真实 PDF：降到 300dpi 到底省了多少 ==
+  ok - 同一张照片：PDF 17889813 → 446881 字节（降到 300dpi 后更小）
+  ok - 体积差至少一个量级（实测 40.0×）——这正是「8.5 GB → 0.2 GB」的来源
+== 4. 归档只认原件 URL：所以归档快照必须用原图准备 ==
+  ok - 归档只收下了原件这一张
+  ok - 派生件 URL 不在归档的白名单里（photo-output 只认 pp://media/asset_<sha>）——所以 print.cjs 必须显式按 outputDpi:null 再准备一份归档工程
+OUTPUT_DPI_E2E_OK {"checks":12,"artifactDir":"D:\\a\\Print-Workshop\\Print-Workshop\\.workbuddy-ai\\tmp\\output-dpi-e2e"}

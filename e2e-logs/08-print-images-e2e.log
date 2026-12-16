@@ -1,0 +1,216 @@
+
+> printpress@1.0.1 test:print-images-e2e
+> node test/helpers/electron-runner.cjs test/print-images-e2e.cjs
+
+
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS a4-150.png actual PNG 1241x1754
+PASS a4-150.png corner 1 has artwork, no external canvas (0,0,255,255)
+PASS a4-150.png corner 2 has artwork, no external canvas (0,128,0,255)
+PASS a4-150.png corner 3 has artwork, no external canvas (255,0,0,255)
+PASS a4-150.png corner 4 has artwork, no external canvas (0,255,255,255)
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":3.125},"width":2478,"height":3506}
+PASS a4-300.png actual PNG 2481x3508
+PASS a4-300.png corner 1 has artwork, no external canvas (0,0,255,255)
+PASS a4-300.png corner 2 has artwork, no external canvas (0,128,0,255)
+PASS a4-300.png corner 3 has artwork, no external canvas (255,0,0,255)
+PASS a4-300.png corner 4 has artwork, no external canvas (0,255,255,255)
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":6.25},"width":4956,"height":7013}
+PASS a4-600.png actual PNG 4961x7016
+PASS a4-600.png corner 1 has artwork, no external canvas (0,0,255,255)
+PASS a4-600.png corner 2 has artwork, no external canvas (0,128,0,255)
+PASS a4-600.png corner 3 has artwork, no external canvas (255,0,0,255)
+PASS a4-600.png corner 4 has artwork, no external canvas (0,255,255,255)
+RAW_CAPTURE {"clip":{"x":75.5875015258789,"y":51.01250076293945,"width":321.25,"height":204.08750915527344,"scale":3.125},"width":1003,"height":638}
+PASS grid-cell-300.png actual PNG 1004x638
+PASS grid-cell-300.png corner 1 has artwork, no external canvas (0,0,255,255)
+PASS grid-cell-300.png corner 2 has artwork, no external canvas (0,128,0,255)
+PASS grid-cell-300.png corner 3 has artwork, no external canvas (255,0,0,255)
+PASS grid-cell-300.png corner 4 has artwork, no external canvas (0,255,255,255)
+RAW_CAPTURE {"clip":{"x":75.5875015258789,"y":51.01250076293945,"width":321.25,"height":204.08750915527344,"scale":3.125},"width":1003,"height":638}
+PASS jpeg grid exports the cell at exact requested dimensions
+RAW_CAPTURE {"clip":{"x":75.5875015258789,"y":51.01250076293945,"width":321.25,"height":204.08750915527344,"scale":3.125},"width":1003,"height":638}
+PASS webp grid exports the cell at exact requested dimensions
+PASS mixed batch loads or clears the current record photo
+PASS mixed batch loads or clears the current record photo
+PASS mixed batch loads or clears the current record photo
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":302.3500061035156,"height":226.7624969482422,"scale":3.125},"width":944,"height":706}
+PASS 300dpi 实际 PNG 可扫码还原中文前缀、前导零和行值，条件不匹配时隐藏
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS all-20 full API record count correct
+PASS all-20 file count equals progress and success count
+A4 PNG 150 dpi, 20 records (ms): 6540
+PASS filename combines selected values and all-row indexing reaches row 20
+PASS full PNG export creates successful history with 20 completed records
+PASS PNG history preserves naming fields, DPI and archived snapshot
+PASS PNG history snapshot includes the entire exported scope
+PASS successful full PNG export automatically marks the dataset printed
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS selected full API record count correct
+PASS selected file count equals progress and success count
+PASS successive records render different artwork
+PASS the same record in a second batch renders identically
+PASS selected records keep original dataset indexes
+PASS partial PNG export archives stable selected record identities
+PASS partial PNG export does not mark the entire dataset printed
+PASS 1_Review1.png actual PNG 1241x1754
+PASS PNG records chosen physical DPI in pHYs
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS existing files get duplicate suffix and original bytes stay unchanged
+PASS missing written file causes an explicit export failure
+PASS no success result or progress emitted before file exists
+PASS PNG export failure is recorded in history with zero completed files
+PASS failed PNG export does not change dataset print status
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS mid-export rendering failure propagates
+PASS failed full export records one saved image out of twenty
+PASS partially saved full export does not mark dataset printed
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS changed input stops the batch before writing another record
+PASS canceling the folder chooser adds no print record or dataset mark
+PASS file:// loads the user guide on demand
+PASS history list absent from print center document flow by default
+PASS 文字与二维码模板标出当前表格，未绑定名单的模板只显示提醒
+PASS 选中的模板保留单字印标记
+PASS 两份可用模板已勾选，直接确认即可预览
+PASS history opens in fixed overlay, not preview layout
+PASS history dialog fits viewport 1280
+PASS desktop history dialog is wide enough for the table
+RAW_CAPTURE {"width":1600,"height":1000}
+PASS history dialog fits viewport 816
+PASS narrow history dialog scrolls the table horizontally
+PASS close button hides history dialog
+PASS 旧版未绑定模板重打恢复历史名单和原选人员
+PASS 纸面保持原位，放大定位图和墨迹同步移动
+PASS 按住对照暂时回到原位
+PASS 松开对照还原偏移
+PASS 套打切到仅看出片时保留名单字段并隐藏纸面图案
+PASS reprint closes history before opening validation
+PASS 第二次实测只补偿余下偏差
+PASS 校准值越界时不可保存
+PASS 试打仅提交第二张纸的记录和偏移，整批范围保持 20 人
+PASS 试打单独记录，不计入正式出片与补打统计
+PASS opening and closing history does not move the print preview
+PASS scope and record/page summary stay on one desktop row
+PASS 恢复试打仅进入预览，不自动提交纸张
+PASS 当前模板在首位，同名名单和同名字段不串用，另一个新保存的模板自动加载
+PASS 纯固定图仅供手动选择
+PASS 手动勾选可加入固定图
+PASS 只选当前时不能误导出一份模板
+PASS 允许重新勾选任意两份名单模板
+PASS 取消当前模板后只导出并归档勾选的两份模板
+PASS 保存独立副本，沿用名单和字段，原模板保持不变
+PASS 条件零命中在模板旁提示，不能误导出
+PASS 同一人员匹配多份模板时给出提示
+PASS 按模板跳到准确的 PDF 起始页
+PASS 真实联合 PDF 具有 21 页，按模板分别归档并保留筛选人员
+PASS 导出后回到打印中心
+PASS 智能补打仅改变选择，未直接提交打印
+PASS 尺寸不符的背面不可选，不自动选错模板
+PASS new-output-template 自动沿用正面规格
+PASS copy-output-template 自动沿用正面规格
+PASS 固定背面无需变量字段，自动沿用正面尺寸、名单和选择
+PASS 两位人员各有固定背面，历史保留模板
+PASS 双面 PDF 共四页，保留翻页设置
+PASS 模拟打印机收到正反交错页和正确的双面模式
+PASS 分组输出仅含勾选人员，每组独立成页
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS 25%, 50% and 125% preview zoom produce byte-identical PNG through actual IPC
+PASS 出片设置默认收起并显示当前格式
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS cancel keeps completed files and leaves full print status unchanged
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS actual PNG button marks full dataset after success
+PASS PNG success immediately refreshes the history dialog
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS PNG history reprint preserves PNG format, naming fields, DPI and partial scope
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS JPG history retains format, quality and scope
+PASS JPG extension, real encoding and dimensions match
+PASS JPG preserves red artwork and opaque background
+PASS JPG records chosen DPI in JFIF
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS JPG collision never overwrites an existing image
+PASS lossless PNG has no quality control
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS JPG reprint writes a new JPG file
+PASS reprint restores JPG and original quality
+PASS WebP explains DPI metadata and uses its default quality
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS WebP has real encoding and selected output dimensions
+PASS WebP decodes to the intended red artwork and opaque background
+PASS WebP history stores the selected format and quality
+PASS incorrect image signature records failure instead of success
+PASS unsupported formats and invalid quality are rejected
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+RAW_CAPTURE {"clip":{"x":0,"y":0,"width":793.7000122070312,"height":1122.5125732421875,"scale":1.5625},"width":1239,"height":1753}
+PASS resume verified all prior images, retained timestamps, and published exactly 20 images
+PASS 制作背面和联合模板未覆盖普通编辑器的草稿
+PASS 模板页使用首条记录排版，不显示样张切换控件
+PASS one-click collapse hides the field list
+PASS one-click expand restores the field list
+PASS 调整显示条件后，同一条排版示例即时更新二维码状态
+PASS preflight computes samples from real fonts and records 出片预检关闭检查 1 行 · 0 行需核对 · 0 项提示整行查重按 编号 查重按 姓名 查重排版按当前字体测宽和行高估算。建议抽看首尾、中间和各字段最长的记录
+PASS preview field changes before merge 更新同名列。保留原顺序、缺少的列和未出现的人员，新增人员排在末尾。选择更新表 patch.csv唯一字段 编号姓名 用空白覆盖原值新增 0　修改 1　未变 0　未出现 19保留示例　2、3、4、5、6、7、8、9、10、111姓名　Review1 → Review1Updated取消预览差异确认更新
+PASS merge applies selected patch to the existing dataset
+PASS backup via real GUI 件已校验D:\a\Print-Workshop\Print-Workshop\test\.tmp-print-images-e2e-wXKZoV\backups\PrintPress-backup-1797416756406-8222e22a1fab
+PASS restored copy separate from live data st\.tmp-print-images-e2e-wXKZoV\backups\PrintPress-restored-1797416756963-0f9e7e7152e4切换前请保存工作。切换后再次启动时会使用恢复的副本。复核并切换到副本，立即重启
+PRINT_IMAGES_REVIEW_PASS 128

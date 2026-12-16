@@ -1,0 +1,19 @@
+
+> printpress@1.0.1 test:builtin-templates-e2e
+> node test/helpers/electron-runner.cjs test/builtin-templates-e2e.cjs
+
+
+荣誉证书 · 金桂 1 条 4 个字段
+校园奖状 · 追光 1 条 4 个字段
+会议桌牌 · 青岚 1 条 6 个字段
+参会证 · 律动 10 条 30 个字段
+座位贴 · 明序 8 条 32 个字段
+AssertionError [ERR_ASSERTION]: 保存按钮、工程名称和画布缩放控件在 960px 下可见
+    at verifyPicker (D:\a\Print-Workshop\Print-Workshop\test\builtin-templates-e2e.cjs:76:12)
+    at async run (D:\a\Print-Workshop\Print-Workshop\test\builtin-templates-e2e.cjs:138:3) {
+  generatedMessage: false,
+  code: 'ERR_ASSERTION',
+  actual: false,
+  expected: true,
+  operator: '=='
+}

@@ -1,0 +1,6 @@
+
+> printpress@1.0.1 test:builtin-fonts-e2e
+> node test/helpers/electron-runner.cjs test/builtin-fonts-e2e.cjs
+
+
+BUILTIN_FONTS_OK { fonts: 5, html: 58781, pdf: 304963 }

@@ -1,0 +1,6 @@
+
+> printpress@1.0.1 test:asset-audit-e2e
+> node test/helpers/electron-runner.cjs test/asset-audit-e2e.cjs
+
+
+AUDIT_E2E_OK: restore, reminder, snooze, disable, enable and manual confirmation
