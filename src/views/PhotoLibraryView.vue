@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, onBeforeUnmount, ref } from 'vue'
+import { onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
 import PhotoImportPanel from '../components/PhotoImportPanel.vue'
 import PhotoProcessingPanel from '../components/PhotoProcessingPanel.vue'
 import PhotoReviewPanel from '../components/PhotoReviewPanel.vue'
@@ -9,7 +9,8 @@ import { gotoCell } from '../lib/cell-nav.js'
 import { activeDataset, rememberDataset } from '../lib/active-dataset.js'
 import { toUserMessage } from '../../electron/user-error.cjs'
 const emit = defineEmits(['navigate'])
-const detail = ref(null)
+const detail = shallowRef(null)
+const report = shallowRef(null)
 const error = ref('')
 const loading = ref(true)
 const guidance = ref('')
@@ -64,9 +65,9 @@ onMounted(async () => {
     <button v-if="incoming && !singleFromPrint" class="btn-ghost" data-testid="photo-return-print" :disabled="importPanel?.isBusy" @click="returnToPrint">返回打印预览</button>
     <div v-if="!loading && !detail && !error" class="empty-library"><h2>先在数据页确定配图名单</h2><p>{{ guidance }}</p><button class="btn-primary" @click="emit('navigate', 'dataset')">前往数据页</button></div>
     <div v-if="detail" class="matching-context" data-testid="photo-auto-context"><span>当前配图：<strong>{{ detail.name }}</strong> · {{ detail.columns.find(c => c.key === detail.photoMatchColumn)?.alias || detail.photoMatchColumn }}</span><button class="btn-ghost" @click="emit('navigate', 'dataset')">返回数据页</button></div>
-    <PhotoProcessingPanel v-if="detail" :key="`processing-${detail.id}`" :dataset-id="detail.id" :refresh-key="processingRefresh" @applied="importPanel?.refresh()" @navigate="page => emit('navigate', page)" />
+    <PhotoProcessingPanel v-if="detail && report" :key="`processing-${detail.id}`" :dataset-id="detail.id" :dataset="detail" :report="report" @applied="importPanel?.refresh()" @navigate="page => emit('navigate', page)" />
     <PhotoReviewPanel v-if="detail" :key="`review-${detail.id}`" :dataset-id="detail.id" :column="detail.photoMatchColumn" :refresh-key="processingRefresh" @applied="importPanel?.refresh()" />
-    <PhotoImportPanel v-if="detail" ref="importPanel" :key="detail.id" embedded :dataset-id="detail.id" :columns="detail.columns" :match-column="detail.photoMatchColumn || ''" @report="processingRefresh++" @changed="singleChanged = true" @edit-cell="({ rowIndex, key }) => gotoCell(detail.id, rowIndex, key)" />
+    <PhotoImportPanel v-if="detail" ref="importPanel" :key="detail.id" embedded :dataset-id="detail.id" :dataset="detail" :columns="detail.columns" :match-column="detail.photoMatchColumn || ''" @report="report = $event; processingRefresh++" @changed="singleChanged = true" @edit-cell="({ rowIndex, key }) => gotoCell(detail.id, rowIndex, key)" />
     <PhotoSingleEditor v-if="detail && singleFromPrint" :dataset-id="detail.id" :row="singleFromPrint" return-to-print @close="returnToPrint" @applied="singleApplied" />
   </section>
 </template>

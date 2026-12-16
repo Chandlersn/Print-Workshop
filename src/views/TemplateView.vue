@@ -9,8 +9,10 @@ import { registerBuiltinFonts } from '../lib/builtin-fonts.js'
  * - 排版示例：取名单首条非空记录，空值半透明提示（打印时将留空）
  * 吸附对齐 / 多选 / 撤销重做在 M4。
  */
-import { ref, computed, watch, onMounted, onBeforeUnmount, onActivated, onDeactivated } from 'vue'
+import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, onActivated, onDeactivated } from 'vue'
 import CustomSelect from '../components/CustomSelect.vue'
+import DimensionInput from '../components/DimensionInput.vue'
+import CanvasNotice from '../components/CanvasNotice.vue'
 import { isNonFunctionalArea } from '../lib/interaction-area.js'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import BaseDialog from '../components/BaseDialog.vue'
@@ -21,6 +23,7 @@ import ColumnCondition from '../components/ColumnCondition.vue'
 import { matchesCondition } from '../../electron/variable-fields.cjs'
 import { printInsets, exceedsSafeArea, unsafeLayerNames } from '../lib/print-guides.js'
 import TemplateFieldText from '../components/TemplateFieldText.vue'
+import { fieldDirection } from '../../electron/field-text.cjs'
 import { designerNav, openDesigner } from '../lib/designer-nav.js'
 import { photoProcessingRevision } from '../lib/photo-processing.js'
 import { anchorRatio } from '../lib/field-layout.cjs'
@@ -195,7 +198,7 @@ function onCutMarks(on) {
   activeTpl.value.layout.showCutMarks = Boolean(on)
 }
 
-const templates = ref([])
+const templates = shallowRef([])
 const templateTab = ref('builtin')
 const visibleTemplates = computed(() => templates.value.filter((template) =>
   templateTab.value === 'builtin' ? template.origin === 'builtin' : template.origin !== 'builtin',
@@ -212,22 +215,24 @@ const activeIsBuiltin = computed(() => Boolean(activeTpl.value && (
   || templates.value.some((template) => template.id === activeTpl.value.id && template.origin === 'builtin')
 )))
 const activeDatasetId = ref('')
-const catalog = ref([])
-const sample = ref(null)
+const catalog = shallowRef([])
+const sample = shallowRef(null)
 const sampleRow = computed(() => sample.value?.row ?? null)
 const samplePhotos = ref({})
 const samplePhotoStyles = ref({})
 let photoReadToken = 0
+let viewActive = true
 const selectedIdx = ref(-1)
 const fieldPaletteCollapsed = ref(false)
 const msg = ref('')
 const errorMsg = ref('')
 const dragState = ref(null)
 const canvasEl = ref(null)
-const designs = ref([])
-const activeDesign = ref(null)
+const designs = shallowRef([])
+const activeDesign = shallowRef(null)
 watch([activeDatasetId, sample, activeDesign, () => activeTpl.value?.id, photoProcessingRevision], async ([datasetId, example, design, templateId]) => {
   const token = ++photoReadToken
+  if (!viewActive) return
   samplePhotos.value = {}
   samplePhotoStyles.value = {}
   if (!datasetId || !example || !design) return
@@ -235,7 +240,7 @@ watch([activeDatasetId, sample, activeDesign, () => activeTpl.value?.id, photoPr
   const columns = [...new Set(layers.map(l => l.bindColumn))]
   const entries = await Promise.all(columns.map(async column => {
     try {
-      const report = await window.printpress.photoReport({ datasetId, column, rows: [example.index] })
+      const report = await window.printpress.photoReport({ datasetId, column, rows: [example.index], rowsOnly: true })
       const row = report.results[0]
       if (row?.processingError) { if (token === photoReadToken) errorMsg.value = row.processingError; return [column, ''] }
       return [column, row?.status === 'matched' ? `pp://media/${row.processedAssetId || row.assetId}` : '']
@@ -464,6 +469,18 @@ const newGuideAxis = ref('x')
 const newGuidePosition = ref(50)
 const rulerDrag = ref(null)
 const pagePxPerMm = computed(() => canvasDisplayW.value / Number(activeTpl.value?.pageSize?.w || 1))
+// 多联的 DOM 用真实毫米排一次。缩放和纸张尺寸只改变外层比例及留白，
+// 文字、工程和二维码不随每一次缩放重新布局。
+const CSS_PX_PER_MM = 96 / 25.4
+const gridStyle = computed(() => ({
+  width: activeTpl.value.pageSize.w + 'mm',
+  height: activeTpl.value.pageSize.h + 'mm',
+  transform: 'scale(' + pagePxPerMm.value / CSS_PX_PER_MM + ')',
+  gridTemplateColumns: 'repeat(' + gridInfo.value.cols + ', ' + itemSpec.value.w + 'mm)',
+  gridAutoRows: itemSpec.value.h + 'mm',
+}))
+const gridCount = computed(() => gridInfo.value?.ok ? gridInfo.value.perPage : 0)
+const gridDesignWidth = computed(() => (activeDesign.value?.artboard.w || 0) * CSS_PX_PER_MM)
 const printArea = computed(() => activeTpl.value && printInsets(outputItemSpec.value))
 const bleedPx = computed(() => (printArea.value?.bleed || 0) * pagePxPerMm.value)
 const guideFrames = computed(() => {
@@ -476,18 +493,19 @@ const guideFrames = computed(() => {
 const unsafeFields = ref([])
 const unsafeLayers = computed(() => designSizeWarning.value ? [] : unsafeLayerNames(activeDesign.value, printArea.value, activeTpl.value?.overprint))
 // 读样张中排版后的实际文字框，兼容自动缩字、竖排及右对齐。多联只检查一格。
-watch([printArea, canvasEl, pagePxPerMm, () => activeTpl.value?.fields, sampleRow, outputItemSpec], () => {
+watch([printArea, canvasEl, () => printArea.value && activeTpl.value?.fields, () => !isGrid.value && pagePxPerMm.value, sampleRow, outputItemSpec], () => {
   const frame = printArea.value && refFrameEl()
-  if (!frame) { unsafeFields.value = []; return }
+  if (!frame) { if (unsafeFields.value.length) unsafeFields.value = []; return }
   const rect = frame.getBoundingClientRect()
   const scale = pagePxPerMm.value
   const fields = activeTpl.value.fields
-  unsafeFields.value = [...frame.querySelectorAll('.field-box')].flatMap((el, i) => {
+  const unsafe = [...frame.querySelectorAll('.field-box')].flatMap((el, i) => {
     if (!fields[i] || !matchesCondition(fields[i].when, sampleRow.value)) return []
     const r = el.getBoundingClientRect()
     const box = { x: (r.left - rect.left) / scale, y: (r.top - rect.top) / scale, w: r.width / scale, h: r.height / scale }
     return exceedsSafeArea(box, outputItemSpec.value, printArea.value) ? [fields[i].column || fields[i].key] : []
   })
+  if (unsafe.length !== unsafeFields.value.length || unsafe.some((name, i) => name !== unsafeFields.value[i])) unsafeFields.value = unsafe
 }, { deep: true, flush: 'post' })
 const rulerTicksX = computed(() => showRulers.value ? rulerTicks(activeTpl.value?.pageSize?.w, pagePxPerMm.value) : [])
 const rulerTicksY = computed(() => showRulers.value ? rulerTicks(activeTpl.value?.pageSize?.h, pagePxPerMm.value) : [])
@@ -674,6 +692,7 @@ const canvasH = computed(() => {
 function ptToPx(pt) {
   const t = activeTpl.value
   if (!t) return pt
+  if (isGrid.value) return pt * 96 / 72
   return ptToPxOf(pt, t.pageSize.w, canvasDisplayW.value)
 }
 
@@ -795,8 +814,8 @@ async function openTemplate(id) {
       return
     }
     if (activeTpl.value.datasetId) {
-      activeDatasetId.value = activeTpl.value.datasetId
-      await loadCatalog(activeDatasetId.value)
+      if (activeDatasetId.value === activeTpl.value.datasetId) await loadCatalog(activeDatasetId.value)
+      else activeDatasetId.value = activeTpl.value.datasetId // 由 watch 加载一次
     } else {
       activeDatasetId.value = ''
       catalog.value = []
@@ -814,14 +833,11 @@ async function loadCatalog(dsId) {
   sample.value = null
   if (!dsId) return
   try {
-    const [fields, ds] = await Promise.all([
-      window.printpress.fieldCatalog(dsId), window.printpress.getDataset(dsId),
-    ])
+    const result = await window.printpress.fieldCatalog(dsId, true)
     if (token !== catalogReadToken || dsId !== activeDatasetId.value) return
-    catalog.value = fields
+    catalog.value = result.fields
     // 模板只保留一条排版示例，照片和文字共用同一条记录。逐人预览在打印中心。
-    const index = ds.rows.findIndex(row => Object.values(row).some(value => String(value ?? '').trim()))
-    if (index >= 0) sample.value = { row: ds.rows[index], index, id: ds.recordIds?.[index] }
+    sample.value = result.sample
   } catch (err) {
     if (token === catalogReadToken && dsId === activeDatasetId.value) errorMsg.value = extractError(err)
   }
@@ -849,6 +865,7 @@ function onPageDim(which, val) {
   const t = activeTpl.value
   if (!t) return
   const n = clampPageDim(val)
+  if (t.pageSize[which] === n) return
   t.pageSize = {
     id: 'custom',
     w: which === 'w' ? n : Number(t.pageSize?.w) || 210,
@@ -935,9 +952,9 @@ async function removeBackground() {
  * 磁盘上那条模板记录还留着指向已删文件的引用。
  * 不管哪种，把引用清掉并说明原因，别把一张破图留在画布上。
  */
-function onBgError() {
+function onBgError(event) {
   const t = activeTpl.value
-  if (!t || !t.background) return
+  if (!t || !t.background || event.currentTarget.getAttribute('src') !== bgUrl.value) return
   t.background = ''
   t.bgSize = null
   bgSelected.value = false
@@ -1131,24 +1148,29 @@ function removeField() {
  * v0.2.3 前画布缺这段位移，导致「画布看着居中、出片偏左半个身位」。
  */
 import { fitField, usesFit } from '../../electron/field-fit.cjs'
-function sampleFit(f) {
-  if (f.kind === 'qr') return null
+const sampleFits = computed(() => {
+  const fits = new Map()
   const { w, h } = outputItemSpec.value
-  return usesFit(f) ? fitField(f, fieldText(f), w, h) : null
-}
+  for (const f of activeTpl.value.fields) {
+    if (f.kind !== 'qr' && usesFit(f)) fits.set(f, fitField(f, fieldText(f), w, h))
+  }
+  return fits
+})
+function sampleFit(f) { return sampleFits.value.get(f) }
 function fieldStyle(f) {
-  const fit = sampleFit(f)
+  const gridFit = isGrid.value && f.kind !== 'qr' && usesFit(f)
+  const fit = isGrid.value ? null : sampleFit(f)
   const shift = anchorRatio(f)
-  const side = f.kind === 'qr' ? Math.min(200, Math.max(8, Number(f.qrSize) || 20)) * pagePxPerMm.value + 'px' : null
+  const side = f.kind === 'qr' ? Math.min(200, Math.max(8, Number(f.qrSize) || 20)) * (isGrid.value ? CSS_PX_PER_MM : pagePxPerMm.value) + 'px' : null
   const family = fonts.value.uploaded.find((font) => font.family === f.fontFamily)?.cssFamily || f.fontFamily
   return {
     left: `${f.x}%`,
     top: `${f.y}%`,
     transform: shift ? `translateX(-${shift * 100}%)` : 'none',
-    fontSize: ptToPx(fit?.size ?? f.fontSize) + 'px',
+    fontSize: gridFit ? undefined : ptToPx(fit?.size ?? f.fontSize) + 'px',
     letterSpacing: fit?.spacing ? ptToPx(fit.spacing) + 'px' : undefined,
-    whiteSpace: fit ? 'pre' : undefined,
-    lineHeight: fit ? 1.2 : undefined,
+    whiteSpace: gridFit || fit ? 'pre' : undefined,
+    lineHeight: gridFit || fit ? 1.2 : undefined,
     color: f.color,
     fontFamily: family ? JSON.stringify(family) : 'inherit',
     fontWeight: f.bold ? 700 : 400,
@@ -1214,11 +1236,37 @@ function fieldEmpty(f) {
 }
 
 // 失效字段：模板字段的列在当前数据集中不存在（如旧模板残留字段）——画布标红，定位打印中心「字段不匹配」警告的来源
+const catalogKeys = computed(() => new Set(catalog.value.map(c => c.key)))
 function fieldMissing(f) {
   if (!catalog.value.length) return false
   const col = f.column || f.key
-  return Boolean(col) && !catalog.value.some((c) => c.key === col)
+  return Boolean(col) && !catalogKeys.value.has(col)
 }
+
+// 成品变宽时缩字结果可能逐帧改变。整页共用一套字号和字距，只在内容或换行改变时更新各格。
+const gridFontCss = computed(() => {
+  const rules = []
+  activeTpl.value.fields.forEach((field, idx) => {
+    const fit = sampleFit(field)
+    if (!fit) return
+    rules.push(`.canvas-grid .grid-field-${idx}{font-size:${ptToPx(fit.size)}px;letter-spacing:${fit.spacing ? ptToPx(fit.spacing) + 'px' : 'normal'}}`)
+  })
+  return rules.join('\n')
+})
+const gridText = computed(previous => {
+  const lines = activeTpl.value.fields.map(field => sampleFit(field)?.lines.join('\n') ?? fieldText(field))
+  return previous?.length === lines.length && lines.every((line, i) => line === previous[i]) ? previous : lines
+})
+const gridFields = computed(() => activeTpl.value.fields.map((field, idx) => {
+  const stale = fieldMissing(field)
+  const selected = selectedIdx.value === idx
+  return {
+    field, style:fieldStyle(field), text:gridText.value[idx],
+    plain:field.kind !== 'qr' && fieldDirection(field) === 'horizontal',
+    classes:{ [`grid-field-${idx}`]:true, selected, stale, nodata:!stale && fieldEmpty(field), inmulti:multiSel.value.size > 1 && multiSel.value.has(idx) },
+    resize:selected && multiSel.value.size <= 1,
+  }
+}))
 
 function onFieldPointerDown(e, idx) {
   bgSelected.value = false // 摸到字段即取消底图选中态（两者互斥）
@@ -1268,12 +1316,15 @@ function onFieldPointerDown(e, idx) {
   })
   // Persistent guides are measured on the whole sheet. Convert each one into
   // the active cell/half's local pixels so grid and fold dragging stay aligned.
-  const guideTargets = guideTargetsForFrame(visibleEditorGuides.value, canvasEl.value.getBoundingClientRect(), rect, pagePxPerMm.value)
+  const canvasRect = canvasEl.value.getBoundingClientRect()
+  const guideTargets = guideTargetsForFrame(visibleEditorGuides.value, canvasRect, rect, pagePxPerMm.value)
   targetsV.push(...guideTargets.x)
   targetsH.push(...guideTargets.y)
 
   dragState.value = {
     idx,
+    offX: rect.left - canvasRect.left,
+    offY: rect.top - canvasRect.top,
     grabX: e.clientX - rect.left - (f.x / 100) * rect.width,
     grabY: e.clientY - rect.top - (f.y / 100) * rect.height,
     rect,
@@ -1286,6 +1337,7 @@ function onFieldPointerDown(e, idx) {
   }
   window.addEventListener('pointermove', onPointerMove)
   window.addEventListener('pointerup', onPointerUp)
+  window.addEventListener('pointercancel', onPointerUp)
 }
 
 function onPointerMove(e) {
@@ -1328,9 +1380,7 @@ function onPointerMove(e) {
   }
 
   // 辅助线用「画布坐标系」定位：多联时参照格有原点偏移，要加上去，否则线会画错位置
-  const cRect = canvasEl.value.getBoundingClientRect()
-  const offX = d.rect.left - cRect.left
-  const offY = d.rect.top - cRect.top
+  const { offX, offY } = d
   guideV.value = snapV ? offX + snapV.line : null
   guideH.value = snapH ? offY + snapH.line : null
 }
@@ -1341,6 +1391,7 @@ function onPointerUp() {
   guideH.value = null
   window.removeEventListener('pointermove', onPointerMove)
   window.removeEventListener('pointerup', onPointerUp)
+  window.removeEventListener('pointercancel', onPointerUp)
 }
 
 // ---- 多选对齐：以选中盒子的实际包围盒为基准 ----
@@ -1573,7 +1624,6 @@ function onBlankPointerDown(event) {
 }
 
 let viewMounted = false
-let viewActive = true
 function bindTemplateEvents() {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('pointerdown', onBlankPointerDown, true)
@@ -1582,14 +1632,10 @@ function bindTemplateEvents() {
 function unbindTemplateEvents() {
   cancelRulerDrag()
   stopFieldResize()
+  onPointerUp()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('pointerdown', onBlankPointerDown, true)
   window.removeEventListener('paste', onPaste)
-  window.removeEventListener('pointermove', onPointerMove)
-  window.removeEventListener('pointerup', onPointerUp)
-  dragState.value = null
-  guideV.value = null
-  guideH.value = null
   dragging.value = false
   dragDepth = 0
 }
@@ -1609,6 +1655,8 @@ onActivated(() => {
 })
 onDeactivated(() => {
   viewActive = false
+  photoReadToken++
+  catalogReadToken++
   clearSelection()
   unbindTemplateEvents()
 })
@@ -1642,16 +1690,7 @@ defineExpose({ newTemplate })
 <template>
   <section class="page">
 
-    <!--
-      提示条：原先挤在 page-head 右侧当 12px 小字，而操作点在下方工具栏/画布上，
-      视线要来回跳。搬成整条带底色的横条（对齐底图制作页的 `.notice`）。
-      error 优先于 success 显示；success 5 秒自动消失，error 常驻并给「关闭」——
-      报错往往要用户对照着改，自动消失会把依据一起带走。
-    -->
-    <div v-if="errorMsg" class="notice error" role="alert">
-      {{ errorMsg }}<button class="notice-close" @click="errorMsg = ''">关闭</button>
-    </div>
-    <div v-else-if="msg" class="notice success" role="status">{{ msg }}</div>
+    <CanvasNotice :error="errorMsg" :message="msg" @close="errorMsg ? errorMsg = '' : msg = ''" />
     <div v-if="outputDraft" class="draft-banner" data-testid="output-draft">
       <b>{{ duplexDraft ? '双面打印 · 制作背面' : '联合 PDF · 制作新模板' }}</b>
       <span>已关联「{{ outputDraft.datasetName }}」。保存后自动返回{{ duplexDraft ? '正反面预览' : '联合 PDF 并加入列表' }}。</span>
@@ -1767,25 +1806,11 @@ defineExpose({ newTemplate })
             @change="onPageSizeChange"
           />
           <template v-if="activeTpl.pageSize.id === 'custom'">
-            <input
-              class="item-input"
-              type="number"
-              min="10"
-              max="2000"
-              :value="activeTpl.pageSize.w"
-              title="纸张宽度（mm）"
-              @change="onPageDim('w', $event.target.value)"
-            />
+            <DimensionInput class="item-input" :min="10" :max="2000" :value="activeTpl.pageSize.w"
+              title="纸张宽度（mm）" @resize="onPageDim('w', $event)" />
             <span class="tb-unit">×</span>
-            <input
-              class="item-input"
-              type="number"
-              min="10"
-              max="2000"
-              :value="activeTpl.pageSize.h"
-              title="纸张高度（mm）"
-              @change="onPageDim('h', $event.target.value)"
-            />
+            <DimensionInput class="item-input" :min="10" :max="2000" :value="activeTpl.pageSize.h"
+              title="纸张高度（mm）" @resize="onPageDim('h', $event)" />
             <span class="tb-unit">mm</span>
           </template>
           <!-- 版式：单页 = 一记录一页；多联 = 一页排多个成品（画布切换为单个成品） -->
@@ -1803,25 +1828,11 @@ defineExpose({ newTemplate })
               width="150px"
               @change="onItemSizeChange"
             />
-            <input
-              class="item-input"
-              type="number"
-              min="5"
-              max="500"
-              :value="itemSpec.w"
-              title="成品宽度（mm）"
-              @change="onItemDim('w', $event.target.value)"
-            />
+            <DimensionInput class="item-input" :min="5" :max="500" :value="itemSpec.w"
+              title="成品宽度（mm）" @resize="onItemDim('w', $event)" />
             <span class="tb-unit">×</span>
-            <input
-              class="item-input"
-              type="number"
-              min="5"
-              max="500"
-              :value="itemSpec.h"
-              title="成品高度（mm）"
-              @change="onItemDim('h', $event.target.value)"
-            />
+            <DimensionInput class="item-input" :min="5" :max="500" :value="itemSpec.h"
+              title="成品高度（mm）" @resize="onItemDim('h', $event)" />
             <span class="tb-unit">mm</span>
             <label class="cut-toggle" title="在格子边缘画 0.2mm 虚线，便于手工裁切">
               <input
@@ -1878,6 +1889,37 @@ defineExpose({ newTemplate })
           <label class="template-ruler-toggle" title="预印纸已包含固定内容，只输出名单字段和变量照片">
             <input v-model="activeTpl.overprint" type="checkbox" data-testid="tpl-overprint"> 预印纸套打
           </label>
+        </div>
+        <div class="canvas-view-toolbar" role="group" aria-label="画布缩放">
+          <label class="template-ruler-toggle"><input v-model="showRulers" data-testid="template-rulers" type="checkbox"> 标尺</label>
+          <label class="template-ruler-toggle"><input v-model="showGuides" data-testid="template-guides-visible" type="checkbox"> 参考线</label>
+          <span class="tb-label">画布缩放</span>
+          <input type="range" class="canvas-zoom-slider" aria-label="画布缩放比例" :min="MIN_CANVAS_ZOOM * 100"
+            :max="MAX_CANVAS_ZOOM * 100" :value="canvasZoomPercent" @input="setCanvasZoom($event.target.valueAsNumber / 100)">
+          <button
+            class="btn-ghost btn-icon"
+            type="button"
+            :disabled="canvasZoomPercent <= MIN_CANVAS_ZOOM * 100"
+            title="缩小画布"
+            aria-label="缩小画布"
+            @click="stepCanvasZoomBy(-1)"
+          >−</button>
+          <button
+            class="btn-ghost canvas-zoom-value"
+            type="button"
+            title="恢复到 100%"
+            aria-label="恢复画布到 100%"
+            @click="setCanvasZoom(1)"
+          >{{ canvasZoomPercent }}%</button>
+          <button
+            class="btn-ghost btn-icon"
+            type="button"
+            :disabled="canvasZoomPercent >= MAX_CANVAS_ZOOM * 100"
+            title="放大画布"
+            aria-label="放大画布"
+            @click="stepCanvasZoomBy(1)"
+          >＋</button>
+          <button class="btn-ghost" type="button" title="按当前可用宽度缩放画布" @click="fitCanvasToWidth">适合宽度</button>
         </div>
         <p v-if="activeTpl.overprint" class="overprint-note" data-testid="tpl-overprint-note">
           底图仅供定位。保存后，打印、PDF 和逐条图片只输出名单字段和变量照片，固定图层、裁切线及折线均隐藏。
@@ -1953,35 +1995,6 @@ defineExpose({ newTemplate })
           <button class="btn-ghost btn-mini" @click="alignSelected('bottom')">底对齐</button>
         </div>
 
-        <div class="canvas-view-toolbar" role="group" aria-label="画布缩放">
-          <label class="template-ruler-toggle"><input v-model="showRulers" data-testid="template-rulers" type="checkbox"> 标尺</label>
-          <label class="template-ruler-toggle"><input v-model="showGuides" data-testid="template-guides-visible" type="checkbox"> 参考线</label>
-          <span class="tb-label">画布缩放</span>
-          <button
-            class="btn-ghost btn-icon"
-            type="button"
-            :disabled="canvasZoomPercent <= MIN_CANVAS_ZOOM * 100"
-            title="缩小画布"
-            aria-label="缩小画布"
-            @click="stepCanvasZoomBy(-1)"
-          >−</button>
-          <button
-            class="btn-ghost canvas-zoom-value"
-            type="button"
-            title="恢复到 100%"
-            aria-label="恢复画布到 100%"
-            @click="setCanvasZoom(1)"
-          >{{ canvasZoomPercent }}%</button>
-          <button
-            class="btn-ghost btn-icon"
-            type="button"
-            :disabled="canvasZoomPercent >= MAX_CANVAS_ZOOM * 100"
-            title="放大画布"
-            aria-label="放大画布"
-            @click="stepCanvasZoomBy(1)"
-          >＋</button>
-          <button class="btn-ghost" type="button" title="按当前可用宽度缩放画布" @click="fitCanvasToWidth">适合宽度</button>
-        </div>
         <details class="template-guide-panel">
           <summary>参考线（{{ activeTpl.editorGuides?.length || 0 }}）与印刷辅助<span>仅供编辑定位，不会打印</span></summary>
           <PrintGuideSettings class="template-print-guides" :size="outputItemSpec" />
@@ -2277,44 +2290,26 @@ defineExpose({ newTemplate })
 
               <!-- 多联：一页 M 列 × N 行格子，每格铺一张成品底图 + 同一套字段 -->
               <template v-else-if="isGrid">
-                <div
-                  v-for="c in gridCells"
-                  :key="c.k"
-                  class="canvas-cell"
-                  :class="{ cut: cutMarks }"
-                  :style="{ left: c.left + '%', top: c.top + '%', width: c.w + '%', height: c.h + '%' }"
-                >
-                  <div v-if="activeDesign" class="canvas-design" :class="{ selected: bgSelected }" @click="selectBackground">
-                    <DesignSurface :design="activeDesign" :width="designSurfaceWidth" :photos="samplePhotos" :photo-styles="samplePhotoStyles" />
-                  </div>
-                  <img
-                    v-if="bgUrl"
-                    :src="bgUrl"
-                    class="canvas-bg"
-                    :class="{ selected: bgSelected }"
-                    alt=""
-                    draggable="false"
-                    @click="selectBackground"
-                    @error="onBgError"
-                  />
-                  <div
-                    v-for="(f, idx) in activeTpl.fields"
-                    :key="idx"
-                    class="field-box"
-                    :class="{
-                      selected: idx === selectedIdx,
-                      inmulti: multiSel.has(idx) && multiSel.size > 1,
-                      nodata: fieldEmpty(f) && !fieldMissing(f),
-                      stale: fieldMissing(f),
-                    }"
-                    :style="fieldStyle(f)"
-                    @pointerdown.prevent="onFieldPointerDown($event, idx)"
-                  >
-                    <TemplateFieldText :field="f" :text="sampleFit(f)?.lines.join('\n') ?? fieldText(f)" />
-                    <span v-if="idx === selectedIdx && multiSel.size <= 1" class="field-resize" title="拖动调整大小和字号" @pointerdown.stop.prevent="startFieldResize($event, idx)"></span>
+                <div v-if="gridCount" class="canvas-grid" :style="gridStyle">
+                  <component :is="'style'" v-if="gridFontCss">{{ gridFontCss }}</component>
+                  <div class="grid-items" v-memo="[gridCount, gridFields, cutMarks, activeDesign, samplePhotos, samplePhotoStyles, bgUrl, bgSelected]">
+                    <div v-for="n in gridCount" :key="n" class="canvas-cell" :class="{ cut: cutMarks }"
+                      v-memo="[gridFields, cutMarks, activeDesign, samplePhotos, samplePhotoStyles, bgUrl, bgSelected]">
+                      <div v-if="activeDesign" class="canvas-design" :class="{ selected: bgSelected }" @click="selectBackground">
+                        <DesignSurface :design="activeDesign" :width="gridDesignWidth" :photos="samplePhotos" :photo-styles="samplePhotoStyles" />
+                      </div>
+                      <img v-if="bgUrl" :src="bgUrl" class="canvas-bg" :class="{ selected: bgSelected }"
+                        alt="" draggable="false" @click="selectBackground" @error="onBgError" />
+                      <div v-for="(item, idx) in gridFields" :key="idx" class="field-box" :class="item.classes"
+                        :style="item.style" @pointerdown.prevent="onFieldPointerDown($event, idx)">
+                        <template v-if="item.plain">{{ item.text }}</template>
+                        <TemplateFieldText v-else :field="item.field" :text="item.text" />
+                        <span v-if="item.resize" class="field-resize" title="拖动调整大小和字号" @pointerdown.stop.prevent="startFieldResize($event, idx)"></span>
+                      </div>
+                    </div>
                   </div>
                 </div>
-                <p v-if="!gridCells.length" class="canvas-hint">
+                <p v-else class="canvas-hint">
                   当前纸张放不下 2 个成品——请调整纸张或成品尺寸
                 </p>
               </template>
@@ -2396,32 +2391,6 @@ defineExpose({ newTemplate })
 .save-choice input { width: 100%; padding: 8px 10px; }
 .save-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 .overprint-note { margin: 6px 0; padding: 8px 12px; border-left: 3px solid var(--cinnabar); background: var(--cinnabar-soft); color: var(--accent-ink); font-size: 12px; line-height: 1.6; }
-/* 提示条：与底图制作页 `.notice` 同一套（整条带底色、按钮靠右） */
-.notice {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
-  margin-bottom: 10px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  font-size: 12px;
-}
-.notice.success { background: var(--ok-soft); color: var(--ok); }
-.notice.error { background: var(--danger-soft); color: var(--danger); border-color: var(--danger); }
-/* 模板页的按钮都是类选择器（没有全局 button 元素样式），所以这里要写全，
-   并用 currentColor 跟随所在条带的配色（error 是红色、success 是绿色） */
-.notice-close {
-  margin-left: auto;
-  flex-shrink: 0;
-  padding: 4px 10px;
-  border: 1px solid currentColor;
-  border-radius: 5px;
-  background: transparent;
-  color: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
 
 .btn-primary {
   padding: 7px 18px;
@@ -2655,7 +2624,7 @@ defineExpose({ newTemplate })
 
 /* ---- 多联版式控件 ---- */
 .item-input {
-  width: 62px;
+  width: 76px;
   padding: 6px 8px;
   border: 1px solid var(--line-strong);
   border-radius: 6px;
@@ -2728,11 +2697,16 @@ defineExpose({ newTemplate })
 
 .canvas-view-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 6px;
   margin: 0 0 8px;
 }
+.canvas-zoom-slider { width: 112px; accent-color: var(--cinnabar); cursor: pointer; }
+/* 浮动字段面板展开后，右侧仍须留出输入和缩放控件的可点击区域。 */
+.editor:has(.field-dock) .tb-row:first-child,
+.editor:has(.field-dock) .canvas-view-toolbar { padding-right: min(276px, 36vw); }
 
 .canvas-zoom-value { min-width: 68px; font-variant-numeric: tabular-nums; }
 
@@ -2861,11 +2835,22 @@ defineExpose({ newTemplate })
 .canvas:hover .bg-tip { opacity: 1; }
 
 /* ---- 多联格子：页面上的一个成品位 ---- */
-/* 必须是 absolute 且形成包含块，字段的百分比坐标才是「相对格子」——
-   与渲染引擎输出（.cell）保持同一语义，画布所见即打印所得 */
-.canvas-cell {
+.canvas-grid {
   position: absolute;
+  left: 0;
+  top: 0;
+  display: grid;
+  place-content: center;
+  transform-origin: top left;
+}
+.grid-items { display: contents; }
+/* 每格独立形成字段的百分比定位参照系。 */
+.canvas-cell {
+  position: relative;
   overflow: hidden;
+  /* 格子宽高由网格轨道决定。屏幕外的成品无需跟着每次输入立即排字。 */
+  contain: strict;
+  content-visibility: auto;
 }
 
 .canvas-cell.cut {

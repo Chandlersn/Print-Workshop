@@ -202,9 +202,10 @@ async function restore({ dataDir, assetDir, source, destination, version, progre
   const partial = manifest.format === PARTIAL_FORMAT
   if (partial && (!Array.isArray(manifest.missing) || !manifest.missing.length || !inventoryBefore.has(reportName)))
     throw Error('缺失素材清单不完整')
-  // 0.9.0 used the same format. Apply all current reference checks to its staged copy.
+  // These releases share backup formats. All current reference checks still apply.
   const beta = value => Number(/^1\.4\.0-beta\.(\d+)$/.exec(value)?.[1])
-  const compatible = (version === '1.0.0' && manifest.version === '0.9.0') ||
+  const compatible = (['1.0.0', '1.0.1'].includes(version) && manifest.version === '0.9.0') ||
+    (version === '1.0.1' && manifest.version === '1.0.0') ||
     (beta(version) >= 9 && beta(manifest.version) <= beta(version))
   if (!compatible && (!version || manifest.version !== version))
     throw Error('备份版本不匹配，请使用创建备份时的批印坊版本')

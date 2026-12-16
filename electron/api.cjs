@@ -679,7 +679,7 @@ const OPS = {
     run: p => photoLibrary.listTasks(p.datasetId),
   },
   'photo:report': {
-    params: { datasetId: { required: true, desc: '数据集 id' }, column: { required: true, desc: '照片文件名列 key' }, rows: { required: false, desc: '原始行号数组（0 基）' } },
+    params: { datasetId: { required: true, desc: '数据集 id' }, column: { required: true, desc: '照片文件名列 key' }, rows: { required: false, desc: '原始行号数组（0 基）' }, rowsOnly: { required: false, desc: '只检查指定行，省略文件清单' } },
     run: p => photoLibrary.report(p),
   },
   'photo:delete': {
@@ -774,9 +774,9 @@ const OPS = {
   'print:recordDesignClear': { write:true, params: { datasetId:{required:true}, templateId:{required:true}, rowId:{required:true} }, run: p => require('./record-designs.cjs').clear(p) },
 
   'catalog:fields': {
-    params: { id: { required: true, desc: '数据集 id' } },
-    fromIpc: (id) => ({ id }),
-    run: (p) => dataset.fieldCatalog(String(p.id)),
+    params: { id: { required: true, desc: '数据集 id' }, includeSample: { required: false, desc: '同时取一行非空排版示例' } },
+    fromIpc: (id, includeSample) => includeSample === true ? { id, includeSample } : { id },
+    run: (p) => dataset.fieldCatalog(String(p.id), p.includeSample === true),
   },
 
   // ==================== 模板 ====================

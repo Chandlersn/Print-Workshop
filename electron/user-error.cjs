@@ -51,7 +51,15 @@ const ABS_PATH =
 const ENGINE_TAIL =
   /[:：]?\s*(?:Unexpected token|Unexpected end of JSON|Unexpected identifier|Unexpected number|Cannot read propert|Cannot set propert|Cannot read from|is not a function|is not defined|is not iterable|Maximum call stack|Converting circular|Invalid or unexpected token|Invalid array length|not enough arguments|too many arguments|Bad control character|Unterminated string|assignment to undeclared|Out of memory|heap out of memory)[\s\S]*$/i
 
-const ASCII_PROSE = /\b[A-Za-z][A-Za-z0-9_'.-]*(?:\s+[A-Za-z][A-Za-z0-9_'.-]*)+/
+// 只需找到连续两个词的起点。不要在长文件名的每一个连字符后重新扫描余串。
+const ASCII_PROSE = /(?<![A-Za-z0-9_'.-])([A-Za-z0-9_'.-]+)\s+(?=[A-Za-z])/g
+function proseStart(text) {
+  for (const match of text.matchAll(ASCII_PROSE)) {
+    const word = match[1].search(/\b[A-Za-z]/)
+    if (word >= 0) return match.index + word
+  }
+  return -1
+}
 
 /** 只要句子里有一个汉字，就说明它是写给用户看的 */
 const HAS_CJK = /[\u3400-\u4dbf\u4e00-\u9fff]/
@@ -77,20 +85,22 @@ function stripWrapper(text) {
  */
 function toUserMessage(err, fallback = DEFAULT_FALLBACK) {
   let text = err instanceof Error ? err.message : err == null ? '' : String(err)
-  text = stripWrapper(text)
+  // 先合并空白，避免尾部规则在长空白串的每一个起点重复回溯。
+  text = stripWrapper(text).replace(/\s+/g, ' ')
   // 顺序有讲究：先把 errno 尾巴（含路径）整段砍掉，再单独清残留的绝对路径，
   // 最后才处理英文散文——否则散文规则会先吃掉 errno 前面的中文断句。
   text = text.replace(ERRNO_TAIL, '')
   text = text.replace(ENGINE_TAIL, '')
   text = text.replace(ABS_PATH, '')
-  const prose = text.search(ASCII_PROSE)
+  const prose = proseStart(text)
   if (prose > 0 && HAS_CJK.test(text.slice(0, prose))) text = text.slice(0, prose)
   text = text.replace(ASSET_ID, '该素材')
-  text = text.replace(/\s+/g, ' ')
+  text = text.replace(/ +/g, ' ')
   // 掏空之后会留下「：」「（ 」「，」这类尾巴，清掉，别让句子断在标点上
   text = text.replace(/[（(]\s*[)）]/g, '')
-  text = text.replace(/[\s:：,，;；、/\\-]+$/, '')
-  text = text.replace(/[\s:：,，;；、]+$/, '')
+  let end = text.length
+  while (end && /[\s:：,，;；、/\\-]/.test(text[end - 1])) end--
+  text = text.slice(0, end)
   text = text.replace(/[（(]\s*$/, '')
   text = text.replace(/^[\s:：,，;；、]+/, '')
   text = text.trim()

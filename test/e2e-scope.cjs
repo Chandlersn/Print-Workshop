@@ -125,7 +125,7 @@ async function main() {
       `(function(){return {
         hasBar: !!document.querySelector('.range-bar'),
         barText: document.querySelector('.range-bar')?.textContent.replace(/\\s+/g,' ').trim()||'',
-        previewMeta: document.querySelector('.preview-meta')?.textContent.replace(/\\s+/g,' ').trim()||'',
+        previewMeta: document.querySelector('[data-testid=print-preview-paging]')?.textContent.replace(/\\s+/g,' ').trim()||'',
       }})()`)).value
     ok(initial.hasBar, '出片范围栏出现', initial)
     ok(initial.barText.includes('全量出片') && initial.barText.includes('全部 6 行'), '默认全量 6 行', initial.barText)
@@ -171,7 +171,7 @@ async function main() {
     const partial = (await evalJs(
       `(function(){return {
         barText: document.querySelector('.range-bar')?.textContent.replace(/\\s+/g,' ').trim()||'',
-        previewMeta: document.querySelector('.preview-meta')?.textContent.replace(/\\s+/g,' ').trim()||'',
+        previewMeta: document.querySelector('[data-testid=print-preview-paging]')?.textContent.replace(/\\s+/g,' ').trim()||'',
         hasReset: [...document.querySelectorAll('.range-bar button')].some(x=>x.textContent.trim()==='恢复全量'),
         toast: document.querySelector('.toast')?.textContent.trim()||'',
       }})()`)).value

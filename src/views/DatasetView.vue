@@ -517,7 +517,7 @@ async function commitEdit() {
   }
   const cell = editingCell.value
   if (!cell || !detail.value) return true
-  const id = detail.value.id
+  const source = detail.value, id = source.id
   const value = editingValue.value
   const original = detail.value.rows[cell.rowIndex]?.[cell.key]
   editingCell.value = null
@@ -525,9 +525,13 @@ async function commitEdit() {
   gridBusy.value = true
   const task = (async () => {
     try {
-      await window.printpress.updateCell(id, cell.rowIndex, cell.key, value)
-      const refreshed = await window.printpress.getDataset(id)
-      if (activeId.value === id) detail.value = refreshed
+      const saved = await window.printpress.updateCell(id, cell.rowIndex, cell.key, value)
+      if (activeId.value === id && detail.value === source) {
+        source.rows[saved.rowIndex] = { ...source.rows[saved.rowIndex], [saved.key]: saved.value }
+        const col = source.columns.find(item => item.key === saved.key)
+        const { type, filled, avgLen } = saved.column
+        Object.assign(col, { type, filled, avgLen })
+      }
       return true
     } catch (err) {
       errorMsg.value = extractError(err)
@@ -624,8 +628,9 @@ async function commitRename() {
   editingKey.value = ''
   if (!key || !detail.value) return
   try {
-    await window.printpress.renameColumn(detail.value.id, key, editingAlias.value)
-    await selectDataset(detail.value.id)
+    const source = detail.value
+    const saved = await window.printpress.renameColumn(source.id, key, editingAlias.value)
+    if (source === detail.value) source.columns.find(item => item.key === key).alias = saved.alias
   } catch (err) {
     errorMsg.value = extractError(err)
   }
@@ -970,7 +975,9 @@ defineExpose({ startImport, importing, errorMsg, prepareLeave })
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(row, idx) in pagedRows" :key="pageStart + idx">
+              <tr v-for="(row, idx) in pagedRows" :key="pageStart + idx"
+                v-memo="[row, visibleColumns, gridBusy, editingCell?.rowIndex === pageStart + idx ? editingCell.key : null,
+                  editingCell?.rowIndex === pageStart + idx ? editingValue : null, flashCell?.rowIndex === pageStart + idx ? flashCell.key : null]">
                 <td class="rownum-col">{{ pageStart + idx + 1 }}</td>
                 <td
                   v-for="col in visibleColumns"

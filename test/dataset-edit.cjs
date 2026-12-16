@@ -194,6 +194,24 @@ function main() {
     ok(legacy.recordIds.length === 1 && typeof legacy.recordIds[0] === 'string', '旧数据首次读取时迁移并持久化记录 ID')
     ok(!legacy.columns.some(c => c.key === 'recordIds') && Object.keys(legacy.rows[0]).join() === 'name',
       '迁移 ID 不进入用户字段或名单行')
+    const first = dataset.getDataset(legacy.id)
+    const sample = dataset.fieldCatalog(legacy.id, true).sample
+    ok(sample.id === first.recordIds[0] && sample.index === 0 && sample.row.name === '甲', '模板示例和名单使用相同人员 ID')
+    ok(Object.isFrozen(first.rows[0]) && Object.isFrozen(first.columns[0]), '缓存记录和列只读')
+    const replaced = loadJson('datasets')
+    replaced.find(item => item.id === legacy.id).rows[0].name = '乙'
+    saveJson('datasets', replaced)
+    ok(dataset.getDataset(legacy.id).rows[0].name === '乙' && first.rows[0].name === '甲', '同长度文件替换立即失效，已有读者保留一致快照')
+    dataset.updateCell(legacy.id, 0, 'name', '丙')
+    ok(dataset.fieldCatalog(legacy.id, true).sample.row.name === '丙', '编辑后示例立即取到新值')
+    const rename = fs.renameSync
+    try {
+      fs.renameSync = () => { throw new Error('模拟写入失败') }
+      throws(() => dataset.updateCell(legacy.id, 0, 'name', '未保存'), '原子替换失败时如实报告')
+    } finally { fs.renameSync = rename }
+    ok(dataset.getDataset(legacy.id).rows[0].name === '丙', '写入失败的草稿不进入缓存')
+    dataset.deleteDataset(legacy.id)
+    throws(() => dataset.getDataset(legacy.id), '删除名单后不返回过期快照')
   }
 
   console.log(`\n共 ${passCount + failCount} 项断言：${passCount} 通过，${failCount} 失败`)

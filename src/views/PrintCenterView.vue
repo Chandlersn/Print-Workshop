@@ -6,6 +6,7 @@
  */
 import { ref, shallowRef, computed, watch, onActivated, onDeactivated, onBeforeUnmount, nextTick } from 'vue'
 import CustomSelect from '../components/CustomSelect.vue'
+import PagedItems from '../components/PagedItems.vue'
 import { isNonFunctionalArea } from '../lib/interaction-area.js'
 import PageHeader from '../components/PageHeader.vue'
 import AppIcon from '../components/AppIcon.vue'
@@ -21,9 +22,9 @@ import { openSinglePhoto, photoNav } from '../lib/photo-nav.js'
 
 defineOptions({ name:'PrintCenterView' })
 
-const datasets = ref([])
-const templates = ref([])
-const jobs = ref([])
+const datasets = shallowRef([])
+const templates = shallowRef([])
+const jobs = shallowRef([])
 import PreflightDialog from '../components/PreflightDialog.vue'
 import PrintCalibration from '../components/PrintCalibration.vue'
 import TemplateBundle from '../components/TemplateBundle.vue'
@@ -42,13 +43,13 @@ function previewReview(position) {
   previewPage.value = Math.floor(position / (previewInfo.value?.layout?.perPage || 1))
 }
 const historyOpen = ref(false)
-const selectedJobIds = ref([])
+const selectedJobIds = ref(new Set())
 const historyDeleting = ref(false)
-const allHistorySelected = computed(() => jobs.value.length > 0 && jobs.value.every(job => selectedJobIds.value.includes(job.id)))
+const allHistorySelected = computed(() => jobs.value.length > 0 && selectedJobIds.value.size === jobs.value.length)
 const selDs = ref('')
 const selTpl = ref('')
 const previewHtml = ref('')
-const previewInfo = ref(null)
+const previewInfo = shallowRef(null)
 const zoom = ref('75')
 const busy = ref(false)
 const previewPage = ref(0)
@@ -166,16 +167,19 @@ let previewSeq = 0
 
 // 出口校验弹窗：pendingAction 记录用户最初想执行的动作
 const showValidate = ref(false)
-const validateResult = ref(null)
+const validateResult = shallowRef(null)
 const pendingAction = ref('')
 const pendingPhotoFingerprint = ref('')
-const photoPreflight = ref(null)
+const photoPreflight = shallowRef(null)
 const photoPreflightLoading = ref(false)
 const photoPreflightError = ref('')
 const photoIssueFilter = ref('')
 const photoIssuesOpen = ref(false)
 let photoPreflightSeq = 0
-const visiblePhotoIssues = computed(() => photoPreflight.value?.issues.filter(item => !photoIssueFilter.value || item.status === photoIssueFilter.value) || [])
+const visiblePhotoIssues = computed(() => {
+  const issues = photoPreflight.value?.issues || []
+  return photoIssueFilter.value ? issues.filter(item => item.status === photoIssueFilter.value) : issues
+})
 const photoStatusLabel = { missing: '缺图', ambiguous: '同名冲突', invalid: '名称无效', broken: '坏图' }
 /** 字段缺失是结构性错误，放行只会白版——弹窗中不可「仍要继续」 */
 const hasMissingIssue = computed(() =>
@@ -256,8 +260,8 @@ const boundDsMissing = computed(() =>
 // ---- 行级出片范围（不变量「留痕必全，状态只认全量」）----
 // selRows = null 表示全量；数组为 0 基索引集合（基于数据集全量行序）。
 // 部分出片不回写数据集「已打」状态，避免「打了 3 个人却显示整份已打」。
-const selRows = ref(null)
-const selRowsMeta = ref(null) // { dsId, recordIds }：以人员身份追踪选择
+const selRows = shallowRef(null)
+const selRowsMeta = shallowRef(null) // { dsId, recordIds }：以人员身份追踪选择
 const scopeNeedsReview = ref(false)
 const dsDetail = shallowRef(null)    // 当前数据集完整数据（行选择面板用）
 const imageNameField1 = ref('')
@@ -273,7 +277,6 @@ const imageNameFieldOptions = computed(() => (dsDetail.value?.columns || []).map
 const scopeOpen = ref(false)
 const scopeSearch = ref('')
 const scopePicked = ref(new Set())
-const SCOPE_RENDER_CAP = 300  // 面板最多渲染行数（大表防卡顿，搜索仍作用于全量）
 
 const dsRowCount = computed(() => dsDetail.value?.rows.length ?? 0)
 const partialScope = computed(() => selRows.value && selRows.value.length !== dsRowCount.value)
@@ -295,7 +298,6 @@ onBeforeUnmount(() => clearTimeout(scopeSearchTimer))
 
 const scopeFiltered = computed(() =>
   filterRowIndexes(dsDetail.value?.rows, scopeSearchDebounced.value))
-const scopeVisible = computed(() => scopeFiltered.value.slice(0, SCOPE_RENDER_CAP))
 
 function rowPreview(row) {
   const cols = dsDetail.value?.columns || []
@@ -304,10 +306,14 @@ function rowPreview(row) {
 }
 
 const pageRecordIndexes = computed(() => {
-  const rows = selRows.value || Array.from({ length:dsDetail.value?.rows?.length || 0 }, (_, i) => i)
-  if (!previewInfo.value) return rows
-  const perPage = previewInfo.value?.layout?.perPage || 1
-  return rows.slice(previewPage.value * perPage, (previewPage.value + 1) * perPage)
+  // 预览出错时仍可恢复当前人的底图，但不能把全名单挂进下拉框。
+  const info = previewInfo.value
+  const total = selRows.value?.length ?? dsRowCount.value
+  if (!total || dsDetail.value?.id !== selDs.value || (!info && previewBuilding.value)) return []
+  const perPage = info?.layout?.perPage || boundTpl.value?.paper?.perPage || 1
+  const start = Math.min((info?.previewPage ?? previewPage.value) * perPage, total - 1)
+  if (selRows.value) return selRows.value.slice(start, start + perPage)
+  return Array.from({ length:Math.min(perPage, total - start) }, (_, i) => start + i)
 })
 watch(pageRecordIndexes, indexes => { if (dsDetail.value && !indexes.includes(recordDesignRow.value)) recordDesignRow.value = indexes[0] ?? null })
 watch([recordDesignRow, selDs, selTpl, dsDetail, scopeNeedsReview], async () => {
@@ -336,7 +342,7 @@ async function editSinglePhoto() {
   try {
     const detail = await window.printpress.getDataset(datasetId), rowIndex = detail.recordIds?.indexOf(rowId) ?? -1
     if (rowIndex < 0 || !detail.photoMatchColumn) throw new Error('人员记录或配图设置已变化，请重新预览')
-    const report = await window.printpress.photoReport({ datasetId, column: detail.photoMatchColumn, rows: [rowIndex] })
+    const report = await window.printpress.photoReport({ datasetId, column: detail.photoMatchColumn, rows: [rowIndex], rowsOnly: true })
     if (report.results.find(row => row.rowIndex === rowIndex)?.status !== 'matched') throw new Error('此人没有可用的匹配照片，请先在变量照片页检查')
     if (datasetId !== selDs.value || templateId !== selTpl.value) return
     openSinglePhoto({ origin: 'print', datasetId, templateId, rowId, label: rowPreview(detail.rows[rowIndex]) })
@@ -373,17 +379,21 @@ watch(() => designerNav.result, async result => {
   if (!result.canceled) say(result.restored ? '已删除此人的独立底图，恢复模板默认底图' : '已保存此人的独立底图，其他人员保持原模板')
 })
 
-async function loadDetail() {
+let pendingDetail = null
+function loadDetail() {
   const id = selDs.value
+  if (pendingDetail?.id === id) return pendingDetail.promise
   // 同一名单重载期间保留当前人员和页码，避免返回打印中心时操作按钮短暂消失。
   if (dsDetail.value?.id !== id) dsDetail.value = null
-  if (!id) return
-  try {
-    const detail = await window.printpress.getDataset(id)
-    if (selDs.value === id) dsDetail.value = detail
-  } catch {
-    if (selDs.value === id) dsDetail.value = null
-  }
+  if (!id) { pendingDetail = null; return }
+  const request = { id }
+  request.promise = window.printpress.getDataset(id).then(detail => {
+    if (pendingDetail === request && selDs.value === id) dsDetail.value = detail
+  }, () => {
+    if (pendingDetail === request && selDs.value === id) dsDetail.value = null
+  }).finally(() => { if (pendingDetail === request) pendingDetail = null })
+  pendingDetail = request
+  return request.promise
 }
 
 /** 设置出片范围：null = 全量；数组 = 部分。同时记录行数快照供漂移守卫比对 */
@@ -394,10 +404,11 @@ function setScope(rows) {
 }
 
 /** 重新按稳定人员 ID 定位，删除所选人员时要求用户重新确认范围。 */
-async function guardScope() {
+function guardScope() {
   if (!selRows.value || !selRowsMeta.value) return
   try {
-    const cur = await window.printpress.getDataset(selRowsMeta.value.dsId)
+    const cur = dsDetail.value
+    if (cur?.id !== selRowsMeta.value.dsId) throw new Error('名单已变化')
     const resolved = resolveReprintScope({ partial: true, selection: selRows.value, selectionIds: selRowsMeta.value.recordIds }, cur.recordIds)
     if (resolved.reason) throw new Error(resolved.reason)
     if (resolved.rows.some((row, i) => row !== selRows.value[i])) selRows.value = resolved.rows
@@ -419,9 +430,8 @@ function openScope() {
 }
 
 function toggleScopeRow(i) {
-  const s = new Set(scopePicked.value)
+  const s = scopePicked.value
   if (s.has(i)) s.delete(i); else s.add(i)
-  scopePicked.value = s
 }
 
 function scopeSelectAll() { scopePicked.value = new Set(Array.from({ length: dsRowCount.value }, (_, i) => i)) }
@@ -500,7 +510,11 @@ function say(msg, persistent = false) {
   toastTimer = persistent ? null : setTimeout(dismissToast, 6000)
 }
 
-watch(jobs, (items) => { const valid = new Set(items.map(job => job.id)); selectedJobIds.value = selectedJobIds.value.filter(id => valid.has(id)) })
+watch(jobs, items => {
+  if (!selectedJobIds.value.size) return
+  const valid = new Set(items.map(job => job.id))
+  for (const id of selectedJobIds.value) if (!valid.has(id)) selectedJobIds.value.delete(id)
+})
 
 async function refreshAll() {
   // 三个清单各自独立 catch：任何一个失败都不该让整页空白（onMounted 直调，
@@ -522,7 +536,10 @@ async function refreshAll() {
   }
   if (!datasets.value.some((d) => d.id === selDs.value)) selDs.value = ''
   if (!templates.value.some((t) => t.id === selTpl.value)) selTpl.value = ''
-  await guardScope()
+  if (ready.value || selRowsMeta.value) {
+    await loadDetail()
+    guardScope()
+  }
 }
 
 async function rebuildPreview() {
@@ -1251,9 +1268,10 @@ async function openSnapshot(jobId) {
 // ---- 打印历史管理：删除（应用内确认弹窗） ----
 const pendingDelete = ref(null)
 function toggleHistoryJob(id, event) {
-  selectedJobIds.value = event.target.checked ? [...new Set([...selectedJobIds.value, id])] : selectedJobIds.value.filter(value => value !== id)
+  if (event.target.checked) selectedJobIds.value.add(id)
+  else selectedJobIds.value.delete(id)
 }
-function toggleAllHistory(event) { selectedJobIds.value = event.target.checked ? jobs.value.map(job => job.id) : [] }
+function toggleAllHistory(event) { selectedJobIds.value = new Set(event.target.checked ? jobs.value.map(job => job.id) : []) }
 function requestDeleteJobs(targets) {
   if (!targets.length || historyDeleting.value) return
   const count = targets.length
@@ -1263,7 +1281,7 @@ function requestDeleteJobs(targets) {
   pendingDelete.value = { jobs: targets, message }
 }
 function deleteJob(job) { requestDeleteJobs([job]) }
-function deleteSelectedJobs() { requestDeleteJobs(jobs.value.filter(job => selectedJobIds.value.includes(job.id))) }
+function deleteSelectedJobs() { requestDeleteJobs(jobs.value.filter(job => selectedJobIds.value.has(job.id))) }
 async function confirmDelete() {
   const request = pendingDelete.value
   if (!request || historyDeleting.value) return
@@ -1280,7 +1298,6 @@ async function confirmDelete() {
       } catch (err) { failures.push(toUserMessage(err)) }
     }
     jobs.value = await window.printpress.listJobs()
-    selectedJobIds.value = selectedJobIds.value.filter(id => jobs.value.some(job => job.id === id))
     if (failures.length) say('\u5df2\u5220\u9664 ' + deleted + ' \u6761\uff0c\u5931\u8d25 ' + failures.length + ' \u6761\uff1a' + failures[0])
     else if (archiveWarnings) say('\u5df2\u5220\u9664 ' + deleted + ' \u6761\u8bb0\u5f55\uff0c\u4f46\u6709 ' + archiveWarnings + ' \u4e2a\u5f52\u6863\u76ee\u5f55\u672a\u6e05\u7406\u5b8c\u6210\u3002')
     else if (backupWarnings) say('\u5df2\u5220\u9664 ' + deleted + ' \u6761\u8bb0\u5f55\uff0c\u5386\u53f2\u6062\u590d\u526f\u672c\u66f4\u65b0\u5931\u8d25\u3002')
@@ -1417,7 +1434,6 @@ onActivated(async () => {
   refreshingRecords.value = true
   try {
     await refreshAll()
-    if (ready.value) await loadDetail()
   } finally { refreshingRecords.value = false }
   const result = props.draftResult
   if (result) {
@@ -1432,8 +1448,7 @@ onActivated(async () => {
   const row = returnedPhotoRowId ? dsDetail.value?.recordIds?.indexOf(returnedPhotoRowId) : -1
   if (returnedPhotoRowId && row < 0) say('人员记录已变化，请重新选择并检查照片')
   if (row >= 0 && !scopeNeedsReview.value) {
-    const rows = selRows.value || Array.from({ length: dsDetail.value?.rows?.length || 0 }, (_, i) => i)
-    const position = rows.indexOf(row)
+    const position = selRows.value ? selRows.value.indexOf(row) : row
     if (position >= 0) {
       previewPage.value = Math.floor(position / (previewInfo.value?.layout?.perPage || 1))
       await nextTick()
@@ -1611,20 +1626,32 @@ onDeactivated(() => {
           <template v-if="dsPrintStats.partialTimes">（另有补打 {{ dsPrintStats.partialTimes }} 次 · {{ dsPrintStats.partialRows }} 行，不计入全量）</template>
         </span>
       </template>
-      <details v-if="photoPreflight?.warnings?.length" class="photo-issues" data-testid="print-photo-quality"><summary>{{ photoPreflight.warnings.length }} 人有清晰度、人物对齐或裁切提示（建议输出前检查）</summary><div class="photo-issues-list"><div v-for="item in photoPreflight.warnings" :key="item.rowIndex" class="photo-issue-row"><button class="btn btn-mini" @click="goPhotoIssue(item)">第 {{ item.rowIndex + 1 }} 行</button><span>{{ item.name }}</span><span class="scope-note">{{ item.reasons.join('；') }}</span></div></div></details>
+      <details v-if="photoPreflight?.warnings?.length" class="photo-issues" data-testid="print-photo-quality">
+        <summary>{{ photoPreflight.warnings.length }} 人有清晰度、人物对齐或裁切提示（建议输出前检查）</summary>
+        <PagedItems :items="photoPreflight.warnings" :size="30" v-slot="{ items, page }">
+          <div :key="page" class="photo-issues-list">
+            <div v-for="item in items" :key="item.rowIndex" class="photo-issue-row">
+              <button class="btn btn-mini" @click="goPhotoIssue(item)">第 {{ item.rowIndex + 1 }} 行</button>
+              <span>{{ item.name }}</span><span class="scope-note">{{ item.reasons.join('；') }}</span>
+            </div>
+          </div>
+        </PagedItems>
+      </details>
       <div v-if="photoIssuesOpen && visiblePhotoIssues.length" class="photo-issues">
         <div class="photo-issues-head">
           <strong>{{ photoIssueFilter ? photoStatusLabel[photoIssueFilter] : '照片问题' }} · {{ visiblePhotoIssues.length }} 人</strong>
           <button class="btn btn-mini" @click="photoIssuesOpen = false">收起</button>
         </div>
-        <div class="photo-issues-list">
-          <div v-for="item in visiblePhotoIssues" :key="item.rowIndex" class="photo-issue-row">
-            <button class="btn btn-mini" @click="goPhotoIssue(item)">第 {{ item.rowIndex + 1 }} 行</button>
-            <span>{{ item.name || '（空值）' }}</span>
-            <span>{{ photoStatusLabel[item.status] }}</span>
-            <span v-if="item.reason" class="scope-note">{{ item.reason }}</span>
+        <PagedItems :items="visiblePhotoIssues" :size="30" v-slot="{ items, page }">
+          <div :key="page" class="photo-issues-list">
+            <div v-for="item in items" :key="item.rowIndex" class="photo-issue-row">
+              <button class="btn btn-mini" @click="goPhotoIssue(item)">第 {{ item.rowIndex + 1 }} 行</button>
+              <span>{{ item.name || '（空值）' }}</span>
+              <span>{{ photoStatusLabel[item.status] }}</span>
+              <span v-if="item.reason" class="scope-note">{{ item.reason }}</span>
+            </div>
           </div>
-        </div>
+        </PagedItems>
       </div>
     </div>
     </div>
@@ -1737,8 +1764,8 @@ onDeactivated(() => {
         <header class="history-head">
           <div>
             <h3 id="history-title" class="modal-title">打印历史</h3>
-            <p class="history-count">&#x5171; {{ jobs.length }} &#x6761; &#x5DF2;&#x9009; {{ selectedJobIds.length }} &#x6761;</p>
-            <button class="btn btn-mini job-del" data-testid="history-delete-selected" :disabled="!selectedJobIds.length || historyDeleting" @click="deleteSelectedJobs">&#x5220;&#x9664;&#x6240;&#x9009; ({{ selectedJobIds.length }})</button>
+            <p class="history-count">共 {{ jobs.length }} 条 已选 {{ selectedJobIds.size }} 条</p>
+            <button class="btn btn-mini job-del" data-testid="history-delete-selected" :disabled="!selectedJobIds.size || historyDeleting" @click="deleteSelectedJobs">删除所选 ({{ selectedJobIds.size }})</button>
           </div>
           <button class="btn btn-mini" @click="historyOpen = false">关闭</button>
         </header>
@@ -1751,12 +1778,13 @@ onDeactivated(() => {
             <button class="btn btn-mini" :disabled="busy" @click="discardImages(item.id)">移除记录</button>
           </div>
           <p class="history-count">查看快照可按原版打印。重打使用原人员与当前内容。选变更只勾选名单中修改的记录，原全量任务也包含新增人员。</p>
-          <table v-if="jobs.length" class="job-table">
+          <PagedItems v-if="jobs.length" :items="jobs" v-slot="{ items }">
+          <table class="job-table">
             <thead>
               <tr><th class="history-select"><input type="checkbox" aria-label="Select all print history" :checked="allHistorySelected" :disabled="historyDeleting || !jobs.length" @change="toggleAllHistory($event)"></th><th>时间</th><th>模板</th><th>数据集</th><th>方式</th><th>份数</th><th>状态</th><th>操作</th></tr>
             </thead>
             <tbody>
-              <tr v-for="j in jobs" :key="j.id"><td class="history-select"><input type="checkbox" :aria-label="'Select ' + j.templateName + ' history'" :checked="selectedJobIds.includes(j.id)" :disabled="historyDeleting" @change="toggleHistoryJob(j.id, $event)"></td>
+              <tr v-for="j in items" :key="j.id"><td class="history-select"><input type="checkbox" :aria-label="'Select ' + j.templateName + ' history'" :checked="selectedJobIds.has(j.id)" :disabled="historyDeleting" @change="toggleHistoryJob(j.id, $event)"></td>
                 <td>{{ fmtTime(j.createdAt) }}</td>
                 <td>{{ j.templateName }}</td>
                 <td>{{ j.datasetName }}</td>
@@ -1780,6 +1808,7 @@ onDeactivated(() => {
               </tr>
             </tbody>
           </table>
+          </PagedItems>
           <p v-else class="hint-sub history-empty">暂无打印记录</p>
         </div>
       </section>
@@ -1839,7 +1868,8 @@ onDeactivated(() => {
               </span>
               <span class="det-flag st-partial">重复</span>
             </div>
-            <div v-for="(g, gi) in validateResult.duplicates" :key="'dup-' + gi" class="fix-row">
+            <PagedItems :items="validateResult.duplicates" :size="10" v-slot="{ items }">
+            <div v-for="g in items" :key="g.rowIdx[0]" class="fix-row">
               <span class="fix-label">{{ g.preview }}</span>
               <button
                 v-for="ri in g.rowIdx"
@@ -1850,6 +1880,7 @@ onDeactivated(() => {
               >第 {{ ri + 1 }} 行</button>
               <span v-if="g.count > g.rowIdx.length" class="fix-more">共 {{ g.count }} 行，仅列前 {{ g.rowIdx.length }}</span>
             </div>
+            </PagedItems>
           </template>
         </div>
         <div class="modal-actions">
@@ -1906,17 +1937,16 @@ onDeactivated(() => {
           <button class="btn btn-mini" @click="scopeSelectNone">取消全选</button>
           <button v-if="scopeSearchDebounced.trim()" class="btn btn-mini" @click="scopeAddFiltered">勾选命中项</button>
         </div>
-        <div class="scope-list">
-          <label v-for="i in scopeVisible" :key="i" class="scope-row" :class="{ on: scopePicked.has(i) }">
-            <input type="checkbox" :checked="scopePicked.has(i)" @change="toggleScopeRow(i)" />
-            <span class="scope-no">第 {{ i + 1 }} 行</span>
-            <span class="scope-text" :title="rowPreview(dsDetail.rows[i])">{{ rowPreview(dsDetail.rows[i]) }}</span>
-          </label>
-          <p v-if="!scopeFiltered.length" class="hint-sub">没有匹配的行</p>
-          <p v-else-if="scopeFiltered.length > SCOPE_RENDER_CAP" class="hint-sub">
-            共 {{ scopeFiltered.length }} 行命中，仅列出前 {{ SCOPE_RENDER_CAP }} 行；请用搜索缩小范围
-          </p>
-        </div>
+        <PagedItems :items="scopeFiltered" v-slot="{ items, page }">
+          <div :key="page" class="scope-list">
+            <label v-for="i in items" :key="i" v-memo="[dsDetail, scopePicked.has(i)]" class="scope-row" :class="{ on: scopePicked.has(i) }">
+              <input type="checkbox" :checked="scopePicked.has(i)" @change="toggleScopeRow(i)" />
+              <span class="scope-no">第 {{ i + 1 }} 行</span>
+              <span class="scope-text" :title="rowPreview(dsDetail.rows[i])">{{ rowPreview(dsDetail.rows[i]) }}</span>
+            </label>
+            <p v-if="!scopeFiltered.length" class="hint-sub">没有匹配的行</p>
+          </div>
+        </PagedItems>
         <div class="modal-actions">
           <span class="scope-count">已选 {{ scopePicked.size }} / 共 {{ dsRowCount }} 行</span>
           <span class="tb-spacer"></span>

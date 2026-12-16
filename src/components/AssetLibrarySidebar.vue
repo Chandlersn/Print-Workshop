@@ -22,6 +22,7 @@ import { trashNav } from '../lib/asset-trash.js'
 import { toUserMessage } from '../../electron/user-error.cjs'
 import { draftAssetIds } from '../lib/asset-drafts.js'
 import { formatBytes } from '../lib/format-bytes.cjs'
+import PagedItems from './PagedItems.vue'
 
 const emit = defineEmits(['insert', 'error'])
 
@@ -455,6 +456,20 @@ onMounted(() => {
     </div>
 
     <p v-if="error" class="asset-error" data-testid="asset-error">{{ error }}</p>
+    <div v-if="missingNotice.length" class="asset-missing-box" role="alert" data-testid="asset-missing-dialog">
+      <details>
+        <summary class="asset-missing-title">{{ missingNotice.length }} 个素材原件缺失</summary>
+        <p class="asset-missing-lead">以下素材已从列表隐藏。重新导入原图后即可继续使用。</p>
+        <PagedItems :items="missingNotice" :size="20" v-slot="{ items: missing, page: currentPage }">
+          <ul :key="currentPage" class="asset-missing-list">
+            <li v-for="m in missing" :key="m.assetId">{{ m.displayName }}</li>
+          </ul>
+        </PagedItems>
+      </details>
+      <div class="asset-missing-actions">
+        <button data-testid="asset-missing-ok" @click="dismissMissing">知道了</button>
+      </div>
+    </div>
     <p v-if="loading" class="muted">读取素材库中…</p>
     <p v-else-if="!items.length" class="muted">还没有素材。点「导入图片」收常用图；工程里粘贴的图在图层行上点「＋」即可加入。</p>
 
@@ -504,23 +519,6 @@ onMounted(() => {
       <button :disabled="page <= 1" data-testid="asset-prev" @click="prevPage">上一页</button>
       <span class="muted">{{ page }} / {{ totalPages }}</span>
       <button :disabled="page >= totalPages" data-testid="asset-next" @click="nextPage">下一页</button>
-    </div>
-
-    <!-- 原件已被删除：告诉用户发生了什么，列表里对应的条目已经不渲染了 -->
-    <div v-if="missingNotice.length" class="asset-missing-mask" @click.self="dismissMissing">
-      <div class="asset-missing-box" role="alertdialog" aria-labelledby="asset-missing-title" data-testid="asset-missing-dialog">
-        <h4 id="asset-missing-title" class="asset-missing-title">素材文件已被删除</h4>
-        <p class="asset-missing-lead">
-          以下素材的原文件已不在磁盘上，无法再插入画布，已从列表中隐藏：
-        </p>
-        <ul class="asset-missing-list">
-          <li v-for="m in missingNotice" :key="m.assetId">{{ m.displayName }}</li>
-        </ul>
-        <p class="asset-missing-hint">如需继续使用，请重新导入这些图片。</p>
-        <div class="asset-missing-actions">
-          <button data-testid="asset-missing-ok" @click="dismissMissing">知道了</button>
-        </div>
-      </div>
     </div>
 
   </aside>
@@ -576,16 +574,11 @@ onMounted(() => {
 .asset-edit-actions button { flex: 1; font-size: 11px; padding: 5px; }
 .asset-pager { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .asset-pager button { font-size: 11px; padding: 5px 9px; }
-/* 「原件已被删除」提示弹窗（与 ConfirmDialog 同调的宣纸墨韵）。
-   整体下移到画布工具栏那一行（撤销 / 重做 / 上移 / 下移 / 置顶 / 置底）下方：原本垂直居中，
-   窗口一矮（≲720px）弹窗顶部就压到那排按钮上。给遮罩留出上方 216px 再居中 ⇒ 顶部始终 ≥216px
-   （工具栏底 ≈211px）；弹窗比可用空间还高时改为滚动，也不会顶到按钮上。 */
-.asset-missing-mask { position: fixed; inset: 0; background: rgba(30, 26, 20, 0.45); display: flex; align-items: center; justify-content: center; padding: 216px 20px 24px; overflow: auto; z-index: 120; }
-.asset-missing-box { width: 380px; max-width: calc(100vw - 40px); background: var(--paper-card); border: 1px solid var(--line-strong); border-radius: 10px; padding: 18px 20px; box-shadow: 0 8px 28px rgba(30, 26, 20, 0.18); }
-.asset-missing-title { margin: 0 0 8px; font-size: 15px; color: var(--danger); }
+/* 缺件清单收在素材侧栏内，保留画布和尺寸输入区的鼠标操作。 */
+.asset-missing-box { padding: 8px; background: var(--danger-soft); border-radius: 6px; overflow-wrap: anywhere; }
+.asset-missing-title { margin: 0 0 8px; font-size: 13px; color: var(--danger); cursor: pointer; }
 .asset-missing-lead { margin: 0 0 8px; font-size: 13px; line-height: 1.7; color: var(--ink-2); }
 .asset-missing-list { margin: 0 0 8px; padding-left: 18px; max-height: 180px; overflow: auto; font-size: 12px; line-height: 1.8; color: var(--ink); }
-.asset-missing-hint { margin: 0 0 14px; font-size: 12px; color: var(--stone); }
 .asset-missing-actions { display: flex; justify-content: flex-end; }
 .asset-missing-actions button { padding: 6px 16px; font-size: 13px; border: 1px solid var(--line-strong); border-radius: 6px; background: transparent; color: var(--ink); cursor: pointer; }
 .asset-missing-actions button:hover { background: var(--cinnabar-soft); }

@@ -1,7 +1,9 @@
 <script setup>
 import { draftAssetIds, registerAssetDraft } from '../lib/asset-drafts.js'
 import { registerBuiltinFonts } from '../lib/builtin-fonts.js'
-import { ref, reactive, computed, watch, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
+import { ref, shallowRef, reactive, computed, watch, nextTick, toRaw, onMounted, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
+import DimensionInput from '../components/DimensionInput.vue'
+import CanvasNotice from '../components/CanvasNotice.vue'
 import PageHeader from '../components/PageHeader.vue'
 import PrintGuideSettings from '../components/PrintGuideSettings.vue'
 import PrintGuideOverlay from '../components/PrintGuideOverlay.vue'
@@ -45,7 +47,7 @@ import { SNAP_PX } from '../lib/field-edit.cjs'
 defineOptions({ name: 'BackgroundDesignerView' })
 
 const DRAFT_KEY = 'printpress-background-designer-draft-v1'
-const clone = (value) => JSON.parse(JSON.stringify(value))
+const clone = (value) => JSON.parse(JSON.stringify(toRaw(value)))
 const uid = (prefix = 'layer') => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`
 const portraitPicker = ref(false)
 const portraitDatasets = ref([])
@@ -63,26 +65,33 @@ const portraitTarget = computed(() => {
 })
 const canAddPortrait = computed(() => !portraitChecking.value && !!portraitTarget.value?.photoMatchColumn)
 const variablePhotoSample = ref('')
+const hasVariableLayers = computed(() => design.value.layers.some(layer => layer.variable))
 let photoSampleRequest = 0
 const variablePhotoUrls = computed(() => Object.fromEntries(design.value.layers.filter(layer => layer.variable).map(layer => [layer.bindColumn, variablePhotoSample.value]).filter(([, url]) => url)))
 async function refreshVariablePhotoSample() {
   const datasetId = portraitTarget.value?.id, request = ++photoSampleRequest
   variablePhotoSample.value = ''
-  if (!datasetId) { variablePhotoSample.value = ''; return }
+  if (!active || !hasVariableLayers.value || !portraitTarget.value?.photoMatchColumn) return
   try {
-    const [ds, processing] = await Promise.all([window.printpress.getDataset(datasetId), window.printpress.getPhotoProcessing(datasetId)])
-    if (!ds.photoMatchColumn || request !== photoSampleRequest) return
-    const report = await window.printpress.photoReport({ datasetId, column: ds.photoMatchColumn })
-    if (request !== photoSampleRequest) return
     if (context.value?.origin === 'print') {
+      const ds = await window.printpress.getDataset(datasetId)
+      if (!ds.photoMatchColumn || request !== photoSampleRequest || !context.value) return
       const rowIndex = ds.recordIds.indexOf(context.value.rowId)
+      if (rowIndex < 0) return
+      const report = await window.printpress.photoReport({ datasetId, column: ds.photoMatchColumn, rows: [rowIndex], rowsOnly: true })
+      if (request !== photoSampleRequest) return
       const row = report.results.find(item => item.rowIndex === rowIndex && item.status === 'matched')
       variablePhotoSample.value = row && !row.processingError ? `pp://media/${row.processedAssetId || row.assetId}` : ''
       return
     }
+    const column = portraitTarget.value.photoMatchColumn
+    const [report, processing] = await Promise.all([
+      window.printpress.photoReport({ datasetId, column }), window.printpress.getPhotoProcessing(datasetId),
+    ])
+    if (request !== photoSampleRequest) return
     const rows = report.results.filter(row => row.status === 'matched'), sample = rows.find(row => row.assetId === processing.state?.sampleAssetId) || rows[0]
     const preview = photoProcessingSample.value
-    if (preview?.datasetId === datasetId && preview.column === ds.photoMatchColumn && rows.some(row => row.assetId === preview.sourceAssetId)) { variablePhotoSample.value = `pp://media/${preview.assetId}`; return }
+    if (preview?.datasetId === datasetId && preview.column === report.column && rows.some(row => row.assetId === preview.sourceAssetId)) { variablePhotoSample.value = `pp://media/${preview.assetId}`; return }
     variablePhotoSample.value = sample ? `pp://media/${processing.state?.items?.[sample.assetId] || sample.assetId}` : ''
   } catch { if (request === photoSampleRequest) variablePhotoSample.value = '' }
 }
@@ -165,8 +174,9 @@ function fingerprint(value) {
     ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item)
 }
 const design = ref(normalizeDesign(blank()))
-const savedFingerprint = ref(fingerprint(design.value))
-const dirty = computed(() => fingerprint(design.value) !== savedFingerprint.value)
+const currentFingerprint = computed(() => fingerprint(design.value))
+const savedFingerprint = ref(currentFingerprint.value)
+const dirty = computed(() => currentFingerprint.value !== savedFingerprint.value)
 const boardOrientation = computed(() => {
   const { w, h } = design.value.artboard
   return w === h ? '方形' : w > h ? '横版' : '竖版'
@@ -211,11 +221,12 @@ const groupRows = computed(() => {
 const layerDrag = ref(null)
 const layerDrop = ref(null)
 let layerDragFromControl = false
+// 锁定状态只随图层和分组变化。一次算出全体可编辑成员，避免逐行扫描整份工程。
+const draggableIds = computed(() => new Set(editableSelection(design.value, design.value.layers.map(layer => layer.id))))
 function canDragLayerRow(row) {
   if (busy.value || modalOpen.value) return false
   const ids = row.kind === 'group' ? row.group.layerIds : [row.id]
-  const allowed = editableSelection(design.value, ids)
-  return ids.every(id => allowed.includes(id))
+  return ids.every(id => draggableIds.value.has(id))
 }
 function startLayerDrag(event, row) {
   if (layerDragFromControl || !active || !canDragLayerRow(row)) { event.preventDefault(); return }
@@ -444,13 +455,14 @@ function updateNavigator() {
   const previewWidth = Math.max(1, Math.round(width * factor)), previewHeight = Math.max(1, Math.round(height * factor))
   const clipX = Math.max(0, Math.min(width, scroll.scrollLeft - left))
   const clipY = Math.max(0, Math.min(height, scroll.scrollTop - top))
-  navigator.value = {
+  const next = {
     needed: width > scroll.clientWidth - 60 || height > scroll.clientHeight - 60,
     width: previewWidth, height: previewHeight,
     left: clipX * factor, top: clipY * factor,
     boxWidth: Math.max(1, Math.min(width - clipX, scroll.clientWidth) * factor),
     boxHeight: Math.max(1, Math.min(height - clipY, scroll.clientHeight) * factor),
   }
+  if (Object.keys(next).some(key => next[key] !== navigator.value[key])) navigator.value = next
 }
 function navigateCanvas(event) {
   const scroll = canvasScroll.value, board = stage.value
@@ -590,7 +602,6 @@ const canvasHeight = computed(() => design.value.artboard.h * pxPerMm.value)
 const printArea = computed(() => printInsets(design.value.artboard))
 const bleedPx = computed(() => (printArea.value?.bleed || 0) * pxPerMm.value)
 const unsafeLayers = computed(() => unsafeLayerNames(design.value, printArea.value))
-watch(bleedPx, () => nextTick(updateNavigator))
 function recordFieldStyle(field) {
   if (!matchesCondition(field.when, context.value?.previewRecord)) return { display: 'none' }
   const side = field.kind === 'qr' ? (field.qrSize || 20) * pxPerMm.value + 'px' : null
@@ -602,7 +613,7 @@ function recordFieldStyle(field) {
     fontSize:`${size * 25.4 / 72 * pxPerMm.value}px`, color:/^#[0-9a-f]{3,8}$/i.test(field.color || '') ? field.color : undefined,
     fontFamily:family ? JSON.stringify(family) : 'inherit', fontWeight:field.bold ? 700 : 400, textAlign:align }
 }
-watch([zoom, focusCanvas, canvasWidth, canvasHeight], () => nextTick(updateNavigator))
+watch([focusCanvas, canvasWidth, canvasHeight, bleedPx], updateNavigator, { flush: 'post' })
 /**
  * 标尺刻度与网格线的位置（毫米）。
  *
@@ -631,6 +642,17 @@ let initialized = false
 let active = false
 let draftTimer = null
 let gesture = null
+// 移动时主画布和导航图共用按下时的排版，只平移正在拖动的图层。
+// 使用独立的 translate 属性，保留图层自身的旋转和翻转。
+const movingLayers = shallowRef(null)
+const movePreviewCss = computed(() => {
+  const move = movingLayers.value
+  if (!move) return ''
+  return move.originals.map(original => {
+    const layer = move.targets.get(original.id)
+    return `.designer-view [data-design-layer="${CSS.escape(original.id)}"]{translate:${layer.x - original.x}mm ${layer.y - original.y}mm}`
+  }).join('\n')
+})
 // 双击文字图层的判定状态（见 pointerDown 里的说明）
 let lastTextDown = { id: '', at: 0 }
 let keyBefore = null
@@ -657,11 +679,12 @@ function pushCapped(stack, snapshot) {
   while (stack.value.length > UNDO_LIMIT) stack.value.shift()
 }
 function record(before) {
-  if (fingerprint(before) === fingerprint(design.value)) return
+  if (fingerprint(before) === currentFingerprint.value) return
   pushCapped(history, before)
   future.value = []
 }
 function commit(change) {
+  finishArtboardEdit()
   endGesture()
   finishKeyboardMove()
   colorDraft.value = null // 别的编辑一来就让取色快照失效，免得撤销时连带回滚无关改动
@@ -680,12 +703,14 @@ function commit(change) {
   }
 }
 function undo() {
+  finishArtboardEdit()
   endGesture(); finishKeyboardMove()
   if (!history.value.length) return
   pushCapped(future, clone(design.value))
   restoreHistory(history.value.pop())
 }
 function redo() {
+  finishArtboardEdit()
   endGesture(); finishKeyboardMove()
   if (!future.value.length) return
   pushCapped(history, clone(design.value))
@@ -700,13 +725,14 @@ function restoreHistory(snapshot) {
   clearFeedback()
 }
 function replaceDesign(value, source = null, saved = true) {
+  artboardEdit = null
   endGesture(); finishKeyboardMove()
   rulerPointerCancel()
   showArray.value = false
   imageEdit.value = null; imageMenu.value = null
   sessionToken.value++ // 切换工程：作废进行中的素材插入
   design.value = normalizeDesign(value)
-  savedFingerprint.value = saved ? fingerprint(design.value) : ''
+  savedFingerprint.value = saved ? currentFingerprint.value : ''
   context.value = source
   selectedIds.value = []
   history.value = []; future.value = []
@@ -900,6 +926,7 @@ async function loadIndividualProject(project) {
 }
 async function save(copy = false, apply = false) {
   if (busy.value) return
+  finishArtboardEdit()
   if (copy && editingIndividual.value) { fail('单人底图直接保存即可，不需要另存副本。'); return }
   endGesture(); finishKeyboardMove(); clearFeedback()
   if (apply && dimensionMismatch.value) { fail('工程尺寸与模板不一致，请先点击“采用模板尺寸”。'); return }
@@ -907,7 +934,7 @@ async function save(copy = false, apply = false) {
   try {
     const submitted = normalizeDesign(clone(design.value))
     if (copy) { delete submitted.id; submitted.revision = 0; submitted.name = `${submitted.name} 副本` }
-    const contentBeforeCopy = fingerprint(design.value)
+    const contentBeforeCopy = currentFingerprint.value
     const ownerSource = context.value?.origin === 'print' ? context.value : projects.value.find(project => project.id === design.value.id)?.recordOwner
     const owner = ownerSource ? {datasetId:ownerSource.datasetId,templateId:ownerSource.templateId,rowId:ownerSource.rowId} : undefined
     if (owner && !submitted.id) {
@@ -924,7 +951,7 @@ async function save(copy = false, apply = false) {
     }
     const saved = await window.printpress.saveDesign(submitted, owner)
     // Edits made while the write is in flight are retained and remain dirty.
-    if (fingerprint(design.value) === contentBeforeCopy) { design.value = normalizeDesign(saved); sessionToken.value++ }
+    if (currentFingerprint.value === contentBeforeCopy) { design.value = normalizeDesign(saved); sessionToken.value++ }
     else {
       design.value.id = saved.id
       design.value.revision = saved.revision
@@ -1033,11 +1060,11 @@ function persistDraft() {
     else localStorage.removeItem(DRAFT_KEY)
   } catch (err) { fail(`本地恢复草稿无法写入，请及时保存工程：${toUserMessage(err)}`) }
 }
-watch([design, savedFingerprint], () => {
+watch([design, currentFingerprint, savedFingerprint], () => {
   designerNav.dirty = dirty.value
   clearTimeout(draftTimer)
   draftTimer = setTimeout(persistDraft, 250)
-}, { deep: true })
+})
 
 function selectLayer(layer, event = {}, memberOnly = false) {
   const toggle = !!(event.shiftKey || event.ctrlKey || event.metaKey)
@@ -1511,8 +1538,26 @@ function projectNameKey(event) {
     event.target.blur()
   }
 }
-function setArtboard(key, value) {
-  commit((doc) => { doc.artboard[key] = key === 'background' ? value : Number(value) })
+let artboardEdit = null
+function finishArtboardEdit() {
+  const edit = artboardEdit
+  artboardEdit = null
+  if (!edit || edit.doc !== design.value || edit.before.artboard[edit.key] === edit.doc.artboard[edit.key]) return
+  pushCapped(history, edit.before)
+  future.value = []
+}
+function resizeArtboard(key, value) {
+  if (context.value || !Number.isFinite(value) || value < 1 || value > LIMITS.artboard) return
+  if (design.value.artboard[key] === value) return
+  if (artboardEdit?.doc !== design.value || artboardEdit.key !== key) {
+    finishArtboardEdit()
+    endGesture()
+    finishKeyboardMove()
+    colorDraft.value = null
+    artboardEdit = { key, doc: design.value, before: clone(design.value) }
+  }
+  // 底图各层以毫米定位。合法尺寸可直接预览，无需重建所有图层或清除其他操作的提示。
+  design.value.artboard[key] = value
 }
 function setPaint(scope, key, value) {
   commit((doc) => {
@@ -2017,6 +2062,7 @@ const editingText = computed(() => (editingTextId.value
   : null))
 // 编辑中的图层先隐去画布上的文字，否则会和编辑框里的字叠成双影
 const surfaceDesign = computed(() => {
+  if (movingLayers.value) return movingLayers.value.before
   const id = editingTextId.value
   if (!id) return design.value
   return { ...design.value, layers: design.value.layers.map((layer) => (layer.id === id ? { ...layer, text: '' } : layer)) }
@@ -2137,6 +2183,7 @@ function endToolsResize() {
 }
 function pointerDown(event, layer, corner = null) {
   if (event.button !== 0 || pending.value) return
+  finishArtboardEdit()
   event.preventDefault(); event.stopPropagation()
   /*
    * 双击文字图层 → 直接改字。
@@ -2167,14 +2214,19 @@ function pointerDown(event, layer, corner = null) {
   if (layer.locked || !editable.value.some(item => item.id === layer.id)) return
   finishKeyboardMove(); endGesture()
   // corner：被拖的角点手柄（se/sw/ne/nw；直线只拖右端点也记 'se'）。null = 移动。
-  gesture = { before: clone(design.value), type: corner ? 'resize' : 'move', corner: layer.type === 'line' ? 'se' : corner, startX: event.clientX, startY: event.clientY, layerId: layer.id, ids: new Set(editable.value.map((item) => item.id)), ratio: keepRatio.value && layer.type === 'image' }
+  const before = clone(design.value)
+  const targets = new Map(editable.value.map(item => [item.id, item]))
+  const originals = before.layers.filter(item => targets.has(item.id))
+  gesture = { before, targets, originals, type: corner ? 'resize' : 'move',
+    corner: layer.type === 'line' ? 'se' : corner, startX: event.clientX, startY: event.clientY,
+    original: originals.find(item => item.id === layer.id), ratio: keepRatio.value && layer.type === 'image' }
   window.addEventListener('pointermove', pointerMove)
   window.addEventListener('pointerup', endGesture, { once: true })
   window.addEventListener('pointercancel', cancelGesture, { once: true })
 }
-function snapDelta(originals, dx, dy) {
-  const moving = union(originals)
-  const others = design.value.layers.filter(layer => layer.visible && !gesture.ids.has(layer.id)).map(bounds)
+function snapDelta(dx, dy) {
+  const moving = gesture.moving ??= union(gesture.originals)
+  const others = gesture.others ??= gesture.before.layers.filter(layer => layer.visible && !gesture.targets.has(layer.id)).map(bounds)
   /*
    * 四类目标按各自开关汇总（纯逻辑在 src/lib/designer-aids.cjs）：
    * 画布边缘与中线 / 参考线 / 布局网格主格线 / 其他图层的边缘与中心。
@@ -2201,19 +2253,20 @@ function gapStyle(gap) {
 }
 function pointerMove(event) {
   if (!gesture) return
+  gesture.moved = true
   let dx = (event.clientX - gesture.startX) / pxPerMm.value
   let dy = (event.clientY - gesture.startY) / pxPerMm.value
-  const originals = gesture.before.layers.filter((layer) => gesture.ids.has(layer.id))
   if (gesture.type === 'move') {
-    if (snap.value && !event.altKey) ({ dx, dy } = snapDelta(originals, dx, dy))
+    movingLayers.value = gesture
+    if (snap.value && !event.altKey) ({ dx, dy } = snapDelta(dx, dy))
     else guides.value = { x: null, y: null }
-    for (const original of originals) {
-      const layer = design.value.layers.find((item) => item.id === original.id)
+    for (const original of gesture.originals) {
+      const layer = gesture.targets.get(original.id)
       layer.x = round(original.x + dx); layer.y = round(original.y + dy)
     }
   } else {
-    const original = gesture.before.layers.find((layer) => layer.id === gesture.layerId)
-    const layer = design.value.layers.find((item) => item.id === original.id)
+    const original = gesture.original
+    const layer = gesture.targets.get(original.id)
     const angle = original.rotation * Math.PI / 180, cos = Math.cos(angle), sin = Math.sin(angle)
     /*
      * 四角拉伸手柄：拖哪角、**对角固定**。
@@ -2244,22 +2297,23 @@ function pointerMove(event) {
   }
 }
 function cleanGesture() {
+  movingLayers.value = null
   window.removeEventListener('pointermove', pointerMove)
   window.removeEventListener('pointerup', endGesture)
   window.removeEventListener('pointercancel', cancelGesture)
   guides.value = { x: null, y: null }
 }
 function endGesture() {
-  if (gesture) {
+  if (gesture?.moved) {
     const before = gesture.before
-    gesture = null
     try { design.value = normalizeDesign(design.value); record(before) }
     catch (err) { design.value = before; fail(err) }
   }
+  gesture = null
   cleanGesture()
 }
 function cancelGesture() {
-  if (gesture) design.value = gesture.before
+  if (gesture?.moved) design.value = gesture.before
   gesture = null
   cleanGesture()
 }
@@ -2344,6 +2398,7 @@ function activate() {
   })
 }
 function deactivate() {
+  finishArtboardEdit()
   showArray.value = false
   if (layoutPanel.value) layoutPanel.value.open = false
   stopTextColorPick()
@@ -2416,7 +2471,7 @@ onMounted(async () => {
   refreshAdopted()
   if (designerNav.request) consumeRequest(designerNav.request)
 })
-watch([() => portraitTarget.value?.id, photoProcessingRevision, photoProcessingSample], refreshVariablePhotoSample)
+watch([() => portraitTarget.value?.id, () => portraitTarget.value?.photoMatchColumn, hasVariableLayers, photoProcessingRevision, photoProcessingSample], refreshVariablePhotoSample)
 onActivated(() => { activate(); refreshVariablePhotoSample(); nextTick(updateNavigator) })
 onDeactivated(deactivate)
 onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerDrag(); clearTimeout(draftTimer); clearTimeout(messageTimer); for (const face of fontFaces) document.fonts.delete(face) })
@@ -2424,6 +2479,7 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
 
 <template>
   <section class="designer-view">
+    <component :is="'style'" v-if="movePreviewCss">{{ movePreviewCss }}</component>
     <div v-if="portraitPicker" class="portrait-mask" @click.self="portraitPicker = false">
       <section class="portrait-picker" role="dialog" aria-modal="true" aria-label="添加变量图">
         <h3>添加变量图</h3><p>变量图跟随数据页唯一启用的“配图”列。出片时按每行的值匹配同名照片，缺图留白。</p>
@@ -2491,8 +2547,7 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
         <button v-if="context" data-testid="design-apply" class="primary" :disabled="busy || dimensionMismatch" @click="save(false, true)">{{ context.origin === 'print' ? '保存并应用到此人' : '保存并应用到模板' }}</button>
       </template>
     </PageHeader>
-    <div v-if="error" class="notice error" role="alert">{{ error }}<button @click="error = ''">关闭</button></div>
-    <div v-else-if="message" class="notice success" role="status">{{ message }}</div>
+    <CanvasNotice :error="error" :message="message" @close="clearFeedback" />
     <!--
       导出完成条：刻意排在通用提示条**之后**——`.notice.success` 的选择器要优先命中
       通用提示（既有验收就是这么取文案的），抢在前面会把那些断言指错元素。
@@ -2555,7 +2610,8 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
         </div>
         <p v-if="!design.layers.length" class="muted">添加图片、文字或形状开始制作。</p>
         <p v-if="design.layers.length" class="muted layer-order-hint">拖动图层调整上下顺序；拖动组名移动整组，组内成员可在组内排序。</p>
-        <div class="layer-list" @dragover.prevent="scrollLayerList" @dragleave="leaveLayerList" @drop.prevent="endLayerDrag">
+        <div class="layer-list" v-memo="[groupRows, selectedIds, draggableIds, adoptedIds, busy, modalOpen, layerDrag, layerDrop]"
+          @dragover.prevent="scrollLayerList" @dragleave="leaveLayerList" @drop.prevent="endLayerDrag">
           <template v-for="row in groupRows" :key="`${row.kind}-${row.id}`">
             <div v-if="row.kind === 'group'" :data-group-id="row.id" class="layer-row group-row" :class="[{ selected: groupChosen(row.group), 'layer-dragging': layerDrag && row.group.layerIds.every(id => layerDrag.ids.includes(id)) }, layerDropClass(row)]" :draggable="canDragLayerRow(row)" @pointerdown="layerDragFromControl = !!$event.target.closest('button')" @dragstart.stop="startLayerDrag($event, row)" @dragend.stop="endLayerDrag" @dragover.prevent.stop="previewLayerDrop($event, row); scrollLayerList({ currentTarget: $event.currentTarget.closest('.layer-list'), clientY: $event.clientY })" @drop.prevent.stop="dropLayerRow($event, row)" @click="selectGroup(row.group, $event)">
               <button class="icon-button" data-testid="design-group-visible" :aria-label="groupHas(row.group, 'visible') ? '隐藏分组' : '显示分组'" :title="groupHas(row.group, 'visible') ? '隐藏分组' : '显示分组'" @click.stop="toggleGroup(row.group, 'visible')"><AppIcon :name="groupHas(row.group, 'visible') ? 'eye' : 'eye-off'" :size="16" /></button>
@@ -2676,12 +2732,13 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
           <span class="toolbar-spacer"></span>
           <button data-testid="design-focus-canvas" :title="focusCanvas ? '退出专注画布（F 或 Esc）' : '专注画布（F）'" @click="focusCanvas = !focusCanvas">{{ focusCanvas ? '退出专注' : '专注画布' }}</button>
           <button title="缩小" @click="zoom = Math.max(0.25, round(zoom - 0.25))">−</button>
+          <input class="board-zoom" type="range" min="25" max="300" :value="Math.round(zoom * 100)" aria-label="底图画布缩放" @input="zoom = $event.target.valueAsNumber / 100">
           <button title="恢复预览大小" @click="zoom = 1">{{ Math.round(zoom * 100) }}%</button>
           <button title="放大" @click="zoom = Math.min(3, round(zoom + 0.25))">＋</button>
         </div>
         <div ref="canvasScroll" class="canvas-scroll" :style="{ '--bleed-space': bleedPx + 'px' }" :class="{ 'drop-active': dropActive }" @scroll.passive="updateNavigator" @pointerdown.self="selectedIds = []" @dragenter.prevent="onDragEnter" @dragover.prevent="onDragOver" @dragleave.prevent="onDragLeave" @drop.prevent="onDrop">
           <div ref="stage" data-testid="design-stage" class="design-stage" :class="{ 'pixel-picking': pickingTextColor }" :style="{ width: `${canvasWidth}px`, height: `${canvasHeight}px` }" @pointerdown.self="selectedIds = []">
-            <DesignSurface :design="surfaceDesign" :width="canvasWidth" :height="canvasHeight" :photos="variablePhotoUrls" :show-editor-only="true" @error="fail" />
+            <DesignSurface :design="surfaceDesign" :width="canvasWidth" :height="canvasHeight" :photos="variablePhotoUrls" :show-editor-only="true" check-assets @error="fail" />
             <PrintGuideOverlay v-if="printArea" :inset="printArea" :scale="pxPerMm" />
             <div v-if="context?.origin === 'print'" class="record-field-overlay" data-testid="design-record-fields" aria-hidden="true"><div v-for="(field, index) in context.previewFields || []" :key="index" class="record-field" :style="recordFieldStyle(field)"><TemplateFieldText :field="field" :text="String(context.previewRecord?.[field.column || field.key] ?? '')" /></div></div>
             <!-- 布局网格：只是画布上的辅助层，不进工程、不进 renderDesign（见 I-45） -->
@@ -2705,7 +2762,10 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
                 @blur="finishTextEdit"
               ></textarea>
             </div>
-            <div v-for="layer in canvasHitLayers" :key="layer.id" :data-canvas-layer-id="layer.id" class="layer-hit" :class="{ chosen: selectedIds.includes(layer.id), locked: layer.locked, 'line-hit': layer.type === 'line' }" :style="hitStyle(layer)" @pointerdown="pointerDown($event, layer)" @contextmenu="openImageMenu($event, layer)">
+            <div v-for="layer in canvasHitLayers" :key="layer.id" :data-canvas-layer-id="layer.id" class="layer-hit"
+              v-memo="[layer, layer.x, layer.y, layer.w, layer.h, layer.rotation, layer.locked, pxPerMm, selectedIds, singleBlocked]"
+              :class="{ chosen: selectedIds.includes(layer.id), locked: layer.locked, 'line-hit': layer.type === 'line' }"
+              :style="hitStyle(layer)" @pointerdown="pointerDown($event, layer)" @contextmenu="openImageMenu($event, layer)">
               <template v-if="single?.id === layer.id && editable.some(item => item.id === layer.id)">
                 <button v-if="layer.type === 'line'" class="resize-handle line-resize-handle" :aria-label="'调整直线长度'" :title="'拖动线段末端调整长度'" @pointerdown.stop="pointerDown($event, layer, 'se')"></button>
                 <template v-else>
@@ -2748,7 +2808,7 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
           <div class="canvas-horizontal-track" :style="{ width: `${horizontalTrackWidth}px` }"></div>
         </div>
         <div v-if="navigator.needed" class="canvas-navigator" data-testid="design-navigator" :style="{ width: `${navigator.width}px`, height: `${navigator.height}px` }" title="拖动定位画布" @pointerdown="navigatorPointerDown" @pointermove="navigatorPointerMove">
-          <DesignSurface :design="surfaceDesign" :width="navigator.width" :height="navigator.height" :photos="variablePhotoUrls" :show-editor-only="true" @error="fail" />
+          <DesignSurface :design="surfaceDesign" :width="navigator.width" :height="navigator.height" :photos="variablePhotoUrls" :show-editor-only="true" />
           <div class="navigator-viewport" :style="{ left: `${navigator.left}px`, top: `${navigator.top}px`, width: `${navigator.boxWidth}px`, height: `${navigator.boxHeight}px` }"></div>
         </div>
         <div class="canvas-status">
@@ -2762,8 +2822,10 @@ onBeforeUnmount(() => { deactivate(); canvasObserver?.disconnect(); detachRulerD
         <details class="board-settings" data-testid="designer-board-settings" :open="!selected.length">
         <summary><span><AppIcon name="layout" :size="16" /> 画布设置</span></summary>
         <div class="property-grid">
-          <label>宽度 mm<input type="number" min="1" step="0.1" :value="design.artboard.w" :disabled="!!context" @change="setArtboard('w', $event.target.value)"></label>
-          <label>高度 mm<input type="number" min="1" step="0.1" :value="design.artboard.h" :disabled="!!context" @change="setArtboard('h', $event.target.value)"></label>
+          <label>宽度 mm<DimensionInput :min="1" :max="LIMITS.artboard" :step="0.1" :value="design.artboard.w" :disabled="!!context"
+            @resize="resizeArtboard('w', $event)" @finish="finishArtboardEdit" @invalid="fail('画布宽度超出有效范围（1–2000）')" /></label>
+          <label>高度 mm<DimensionInput :min="1" :max="LIMITS.artboard" :step="0.1" :value="design.artboard.h" :disabled="!!context"
+            @resize="resizeArtboard('h', $event)" @finish="finishArtboardEdit" @invalid="fail('画布高度超出有效范围（1–2000）')" /></label>
         </div>
         <label class="color-field" @click="openColorPicker"><span>画布背景</span><span class="color-control"><input type="color" :value="design.artboard.background === 'transparent' ? '#ffffff' : design.artboard.background" aria-label="选择画布背景颜色" @input="colorInput('background', $event.target.value, 'artboard')" @change="colorChange('background', $event.target.value, 'artboard')"><code class="color-value">{{ formatColor(design.artboard.background) }}</code><span class="color-open" aria-hidden="true">⌄</span></span></label>
         <label class="inline"><input data-testid="design-board-gradient" type="checkbox" :checked="!!design.artboard.backgroundPaint" @change="setPaint('artboard', 'enabled', $event.target.checked)"> 使用线性渐变</label>
@@ -3212,7 +3274,7 @@ button.on { border-color: var(--cinnabar); color: var(--accent-ink); background:
   .designer-page-header.with-apply .project-state { display: none; }
   .designer-page-header.with-apply :deep(.page-header__actions > button:not(.primary) .app-icon) { display: none; }
 }
-.notice { padding: 10px 12px; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 6px; display: flex; align-items: center; gap: 12px; font-size: 12px; }
+.notice:not(.canvas-feedback) { padding: 10px 12px; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 6px; display: flex; align-items: center; gap: 12px; font-size: 12px; overflow-wrap: anywhere; }
 .notice button { margin-left: auto; flex-shrink: 0; }
 .notice.error { background: var(--danger-soft); color: var(--danger); border-color: var(--danger); }
 .notice.success { background: var(--ok-soft); color: var(--ok); }
@@ -3318,6 +3380,7 @@ h3 span { font-weight: 400; font-size: 10px; color: var(--stone); } h4 { font-si
 .canvas-column:not(.inspector-open) { --inspector-reserve: 0px; }
 .canvas-toolbar { display: flex; align-items: center; gap: 7px; overflow-x: auto; scrollbar-width: thin; background: var(--paper-card); border: 1px solid var(--line); padding: 8px; border-radius: 8px 8px 0 0; }
 .canvas-toolbar > button, .canvas-toolbar > label { flex: 0 0 auto; white-space: nowrap; }
+.canvas-toolbar .board-zoom { width: 88px; flex: 0 0 88px; padding: 0; accent-color: var(--cinnabar); }
 .canvas-toolbar::-webkit-scrollbar { height: 6px; }
 .canvas-toolbar::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 6px; }
 .order-button { display: inline-flex; align-items: center; justify-content: center; gap: 3px; }

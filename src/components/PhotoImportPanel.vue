@@ -1,14 +1,14 @@
 <script setup>
 import { draftAssetIds } from '../lib/asset-drafts.js'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { toUserMessage } from '../../electron/user-error.cjs'
 import ConfirmDialog from './ConfirmDialog.vue'
 import { photoProcessingChanged } from '../lib/photo-processing.js'
 
-const props = defineProps({ datasetId: { type: String, required: true }, columns: { type: Array, required: true }, matchColumn: { type: String, default: '' }, embedded: Boolean })
+const props = defineProps({ datasetId: { type: String, required: true }, dataset: Object, columns: { type: Array, required: true }, matchColumn: { type: String, default: '' }, embedded: Boolean })
 const emit = defineEmits(['close', 'edit-cell', 'report', 'changed'])
 const column = computed(() => props.matchColumn || '')
-const result = ref(null)
+const result = shallowRef(null)
 const busy = ref(false)
 const loading = ref(false)
 const error = ref('')
@@ -30,7 +30,7 @@ const page = ref(Number.isInteger(savedState.page) && savedState.page >= 0 ? sav
 const lastIssueRow = ref(Number.isInteger(savedState.lastIssueRow) ? savedState.lastIssueRow : -1)
 const identifierKey = ref(props.columns.some(item => item.key === savedState.identifierKey)
   ? savedState.identifierKey : (props.columns.find(item => item.key !== column.value)?.key || column.value))
-const dsDetail = ref(null)
+const dsDetail = shallowRef(null)
 let searchTimer = null
 function saveTableState() {
   try { sessionStorage.setItem(stateKey, JSON.stringify({ filter: filter.value, search: search.value, page: page.value, lastIssueRow: lastIssueRow.value, identifierKey: identifierKey.value })) }
@@ -113,7 +113,7 @@ async function refresh() {
     const [report, tasks, detail] = await Promise.all([
       window.printpress.photoReport({ datasetId: props.datasetId, column: column.value }),
       window.printpress.photoImportTasks(props.datasetId),
-      window.printpress.getDataset(props.datasetId),
+      props.dataset || window.printpress.getDataset(props.datasetId),
     ])
     if (alive && token === generation) { result.value = report; taskHistory.value = tasks; dsDetail.value = detail; const names = new Set(report.files.map(file => file.name)); selectedPhotos.value = new Set([...selectedPhotos.value].filter(name => names.has(name))); emit('report', report) }
   } catch (err) {

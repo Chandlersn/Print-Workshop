@@ -290,6 +290,13 @@ async function main() {
   assert.deepEqual(fs.readFileSync(manifestPath),before)
   await backup.verifyRestored(offline)
   assert.deepEqual(fs.readFileSync(path.join(offline.path,path.relative(dataDir,archive))),png)
+  const previous = await backup.backup({ ...opts, version:'1.0.0' })
+  for (const source of [independent.path, previous.path]) {
+    const restored = await backup.restore({ ...opts, source, version:'1.0.1' })
+    await backup.verifyRestored(restored)
+    assert.deepEqual(fs.readFileSync(path.join(restored.path, path.relative(dataDir, archive))), png)
+  }
+  await assert.rejects(backup.restore({ ...opts, source:previous.path, version:'0.9.0' }), /版本不匹配/)
   console.log('PASS 归档照片跨块校验、人员范围、原件损坏、旧备份缺件隔离、独立快照恢复')
 }
 main().catch(err => { console.error(err); process.exitCode = 1 }).finally(() => rmDeep(tmp))

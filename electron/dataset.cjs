@@ -10,15 +10,48 @@
  *   可打印过滤——长文本仅给 suggestSkip 提示，打印与否由用户决定
  */
 const path = require('path')
+const fs = require('node:fs')
 const crypto = require('crypto')
 const codePreviews = require('./code-preview-cache.cjs')
-const { loadJson, saveJson } = require('./store.cjs')
+const { loadJson, saveJson, resolveInsideDataDir } = require('./store.cjs')
 const { buildColumns, isReservedKey } = require('./keys.cjs')
 const { importGrid } = require('./importer/index.cjs')
 const { assertDimensions } = require('./importer/limits.cjs')
 const { listSheets, readWorkbookGrids, detectHeaderRow, sliceFromHeader } = require('./importer/excel.cjs')
 
 const STORE_NAME = 'datasets'
+let snapshot = null
+
+// 列表、模板、预览和打印反复读取同一份名单。只复用当前文件的只读快照。
+// 写入仍走原来的独立副本和原子落盘，失败的编辑也不会污染读者。
+function fileVersion() {
+  try {
+    const stat = fs.statSync(resolveInsideDataDir(STORE_NAME + '.json'), { bigint: true })
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
+  } catch { return null } // 文件缺失或不可读时交回 store 的恢复与报错逻辑
+}
+
+function freezeData(value) {
+  if (!value || typeof value !== 'object' || Object.isFrozen(value)) return
+  Object.freeze(value)
+  if (Array.isArray(value)) {
+    for (const item of value) freezeData(item)
+  } else {
+    for (const key of Object.keys(value)) freezeData(value[key])
+  }
+}
+
+function readAll() {
+  const version = fileVersion()
+  if (version && version === snapshot?.version) return snapshot.list
+  snapshot = null
+  const list = loadAll()
+  if (version && version === fileVersion()) {
+    freezeData(list)
+    snapshot = { version, list }
+  }
+  return list
+}
 
 function loadAll() {
   const list = loadJson(STORE_NAME, { expect: 'array' }) || []
@@ -28,8 +61,16 @@ function loadAll() {
   return list
 }
 
-function persistAll(list) {
+function persistAll(list, { retainSnapshot = false } = {}) {
+  snapshot = null
   saveJson(STORE_NAME, list)
+  if (retainSnapshot) {
+    const version = fileVersion()
+    if (version) {
+      freezeData(list)
+      snapshot = { version, list }
+    }
+  }
 }
 
 function newId(prefix) {
@@ -310,16 +351,16 @@ function summary(ds) {
 }
 
 function listDatasets() {
-  return loadAll().map(summary)
+  return readAll().map(summary)
 }
 
 // 批量匹配模板时只读一次名单库，不把人员记录传给模板清单。
 function templateSources() {
-  return new Map(loadAll().map(({ id, name, columns }) => [id, { id, name, columns }]))
+  return new Map(readAll().map(({ id, name, columns }) => [id, { id, name, columns }]))
 }
 
 function findDs(id) {
-  const ds = loadAll().find((d) => d.id === id)
+  const ds = readAll().find((d) => d.id === id)
   // 文案面向用户：不暴露内部 id，直接给现象与出路
   if (!ds) throw new Error('所选数据集已不存在（可能已被删除），请刷新后重新选择')
   return ds
@@ -398,15 +439,19 @@ function assertRowIndex(ds, rowIndex) {
 
 /** 修改单元格：值一律存为字符串（与导入路径一致），编辑后重算该列统计并落盘 */
 function updateCell(id, rowIndex, key, value) {
-  const list = loadAll()
-  const ds = list.find((d) => d.id === id)
-  if (!ds) throw new Error(`所选数据集已不存在（可能已被删除），请刷新后重新选择`)
+  // 编辑一格只复制所在行和列统计。保留的快照需要等完整名单原子写入成功后才能发布。
+  const list = readAll().slice()
+  const index = list.findIndex(d => d.id === id)
+  if (index < 0) throw new Error('所选数据集已不存在（可能已被删除），请刷新后重新选择')
+  const source = list[index]
+  const ds = { ...source, rows: source.rows.slice(), columns: source.columns.map(c => c.key === String(key) ? { ...c } : c) }
   const i = assertRowIndex(ds, rowIndex)
   const col = ds.columns.find((c) => c.key === String(key))
   if (!col) throw new Error(`列不存在: ${key}`)
-  ds.rows[i][col.key] = String(value ?? '')
+  ds.rows[i] = { ...ds.rows[i], [col.key]: String(value ?? '') }
   recomputeColumnStats(ds, col.key)
-  persistAll(list)
+  list[index] = ds
+  persistAll(list, { retainSnapshot: true })
   return {
     ok: true,
     rowIndex: i,
@@ -571,9 +616,9 @@ function setColumnPrint(id, key, on) {
  * 建议跳过（suggestSkip）只作 UI 提示，绝不硬过滤——出口把关在打印前校验。
  * printOn 缺省视为 false：字段默认不参与打印，须用户在数据页列头显式激活。
  */
-function fieldCatalog(id) {
+function fieldCatalog(id, includeSample = false) {
   const ds = findDs(id)
-  return ds.columns.map((col) => ({
+  const fields = ds.columns.map((col) => ({
     key: col.key,
     alias: col.alias,
     type: col.type,
@@ -583,6 +628,9 @@ function fieldCatalog(id) {
     suggestSkip: col.type === 'boolean' || col.avgLen > 200 || col.filled === 0,
     printOn: col.printOn === true,
   }))
+  if (!includeSample) return fields
+  const index = ds.rows.findIndex(row => Object.values(row).some(value => String(value ?? '').trim()))
+  return { fields, sample: index < 0 ? null : { row: ds.rows[index], index, id: ds.recordIds[index] } }
 }
 
 /**

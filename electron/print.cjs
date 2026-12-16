@@ -129,11 +129,21 @@ async function photoPreflight(datasetId, templateId, rows) {
   const indexes = scope.rowIndexes || ds.rows.map((_, index) => index)
   const recordDesigns = require('./record-designs.cjs').forRows(ds, tpl, indexes)
   const photoLayersOf = doc => (doc?.layers || []).filter(layer => layer.variable && layer.visible && !layer.editorOnly)
-  const photoLayers = [...photoLayersOf(design), ...[...recordDesigns.values()].flatMap(item => photoLayersOf(item.design))]
-  const photoIndexes = indexes.filter(index => photoLayersOf(recordDesigns.get(ds.recordIds[index])?.design || design).length > 0)
+  const sharedLayers = photoLayersOf(design)
+  const individualLayers = new Map()
+  const photoIndexes = []
+  let photoLayerCount = 0, photoFrameCount = 0
+  for (const index of indexes) {
+    const individual = recordDesigns.get(ds.recordIds[index])
+    const layers = individual?.design ? photoLayersOf(individual.design) : sharedLayers
+    if (individual?.design) individualLayers.set(index, layers)
+    if (layers.length) photoIndexes.push(index)
+    photoLayerCount = Math.max(photoLayerCount, layers.length)
+    photoFrameCount += layers.length
+  }
   const spec = renderEngine.pageSpec(tpl.pageSize)
   const layout = renderEngine.resolveLayout(tpl.layout, spec)
-  const photo = photoLayers.length
+  const photo = sharedLayers.length || photoIndexes.length
     ? await require('./photo-library.cjs').preflightRows(ds, photoIndexes)
     : { column: null, enabled: false, total: indexes.length,
       counts: { matched: 0, empty: 0, missing: 0, ambiguous: 0, invalid: 0, broken: 0 },
@@ -160,7 +170,7 @@ async function photoPreflight(datasetId, templateId, rows) {
     const id = processed(item.assetId, ds.recordIds[item.rowIndex])
     if (!geometry.has(id)) geometry.set(id, require('./designs.cjs').assetGeometry(id))
     const size = geometry.get(id)
-    const actualLayers = photoLayersOf(recordDesigns.get(ds.recordIds[item.rowIndex])?.design || design)
+    const actualLayers = individualLayers.get(item.rowIndex) || sharedLayers
     const individual = recordDesigns.get(ds.recordIds[item.rowIndex])
     const styles = individual ? require('./record-designs.cjs').filteredPhotoStyles(individual.entry, preflightStyles.get(ds.rows[item.rowIndex])) : preflightStyles.get(ds.rows[item.rowIndex])
     if (actualLayers.some(layer => { const frame = styles?.[layer.id]?.size || layer; return Math.min(size.width / frame.w, size.height / frame.h) * 25.4 < 150 })) reasons.push('输出不足 150 dpi，建议检查清晰度')
@@ -170,7 +180,7 @@ async function photoPreflight(datasetId, templateId, rows) {
     selectionFingerprint, templateRevision, bindingRevision: photo.bindingRevision, overrideRevision, fingerprint,
     paper: paperLayout(spec, layout),
     recordCount: indexes.length, pageCount: Math.ceil(indexes.length / (layout.enabled ? layout.perPage : 1)),
-    photoLayerCount: indexes.reduce((max, index) => Math.max(max, photoLayersOf(recordDesigns.get(ds.recordIds[index])?.design || design).length), 0), photoFrameCount: indexes.reduce((sum, index) => sum + photoLayersOf(recordDesigns.get(ds.recordIds[index])?.design || design).length, 0),
+    photoLayerCount, photoFrameCount,
     itemSize: layout.enabled ? { w: layout.itemW, h: layout.itemH } : { w: spec.w, h: spec.h },
     blankPhotoRows: photo.enabled ? photo.results.filter(item => item.status === 'empty').map(item => item.rowIndex) : photoIndexes,
     photoEnabled: photo.enabled, photoColumn: photo.column, counts: photo.counts, issues, warnings,

@@ -158,12 +158,23 @@ function ensureThumbnail(entry, options, force = false) {
  *
  * @returns {string|null} `<pool>/<hash>.<ext>` 相对路径；原件不在则 null
  */
-function originalRelative(assetId) {
+function originalRelative(assetId, directories) {
   let hash
   try { hash = hashOf(assetId) } catch { return null }
   for (const pool of designs.ASSET_POOLS) {
+    if (directories && !directories.has(pool)) {
+      try {
+        const names = fs.readdirSync(assetStorage.poolDir(pool))
+        directories.set(pool, new Set(process.platform === 'win32' ? names.map(name => name.toLowerCase()) : names))
+      } catch (err) {
+        // 缺失的目录直接跳过。无枚举权限时仍逐个探测已知路径。
+        directories.set(pool, err.code === 'ENOENT' ? new Set() : null)
+      }
+    }
+    const names = directories?.get(pool)
     for (const ext of ['png', 'jpg']) {
       const relative = `${pool}/${hash}.${ext}`
+      if (names && !names.has(`${hash}.${ext}`)) continue
       try { if (fs.existsSync(assetStorage.resolveAssetPath(relative))) return relative } catch { /* 越界或不存在 */ }
     }
   }
@@ -218,8 +229,9 @@ function listLibrary(opts = {}) {
   // 分流必须在分页**之前**：否则 total 会把死条目算进去，末页还会出现「空一格」。
   const alive = []
   const missing = []
+  const directories = matched.length > LIMITS.pageSize ? new Map() : null
   for (const entry of matched) {
-    if (originalRelative(entry.assetId)) alive.push(entry)
+    if (originalRelative(entry.assetId, directories)) alive.push(entry)
     else missing.push({ assetId: entry.assetId, displayName: entry.displayName })
   }
 
@@ -241,6 +253,21 @@ function libraryIds(ids) {
   const wanted = new Set(ids.map(assetIdOf))
   return index().filter(entry => wanted.has(entry.assetId) && effectiveSource(entry) !== 'ephemeral')
     .map(entry => entry.assetId)
+}
+
+// 匹配报告只读缩略图路径。即使同一张原图对应很多文件名，也只扫描一次索引。
+function thumbnailFiles(assetIds) {
+  const wanted = new Set(assetIds)
+  const thumbnails = new Map()
+  if (!wanted.size) return thumbnails
+  for (const entry of index()) {
+    const id = entry?.assetId
+    if (!wanted.has(id) || !ASSET_ID.test(id) || effectiveSource(entry) === 'ephemeral') continue
+    thumbnails.set(id, entry.thumbFile)
+    wanted.delete(id)
+    if (!wanted.size) break
+  }
+  return thumbnails
 }
 
 function getEntry(assetId) {
@@ -501,6 +528,7 @@ function discardIfEphemeral(assetId, options = {}) {
 }
 
 module.exports = {
+  thumbnailFiles,
   listLibrary, libraryIds, getEntry, effectiveSource, snapshotImportEntry, restoreImportEntry, listTags, upsert, adopt, updateMetadata, archive, restore, rebuildThumbnail,
   referencedAssetIds, findOrphanOriginals, purgeOrphanOriginals, removeImportAssetIfUnreferenced, discardIfEphemeral, originalsDir, releasePhotoEntries,
   resourceUsage, scanOrphans,

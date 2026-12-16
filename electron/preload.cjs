@@ -119,7 +119,7 @@ contextBridge.exposeInMainWorld('printpress', {
   deleteRow: (datasetId, rowIndex) => invoke('dataset:deleteRow', { datasetId, rowIndex }),
   setColumnPrint: (datasetId, key, printOn) =>
     invoke('dataset:setColumnPrint', { datasetId, key, printOn }),
-  fieldCatalog: (id) => invoke('catalog:fields', id),
+  fieldCatalog: (id, includeSample) => includeSample === true ? invoke('catalog:fields', id, true) : invoke('catalog:fields', id),
 
   importPhotoFolder: (payload) => invoke('photo:importDialog', payload),
   commitPhotoFolder: (token, taskId) => invoke('photo:commitSelection', { token, taskId }),

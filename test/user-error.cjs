@@ -100,6 +100,12 @@ check('超长文案要截断——一句话超过 200 字就不是给人看的�
   assert.ok(out.endsWith('…'), '截断了就该有省略号')
 })
 
+check('长空白、标点和文件名不影响中文提示及后续错误的整理', () => {
+  assert.equal(toUserMessage('导入失败' + ' '.repeat(10000) + '内容有误' + '-'.repeat(10000)), '导入失败 内容有误')
+  assert.equal(toUserMessage('图片不可用：' + 'a-'.repeat(5000) + 'file not found'), '图片不可用')
+  assert.equal(toUserMessage('读取失败：file not found'), '读取失败')
+})
+
 check('剥壳函数自身幂等、可单独调用（守卫别只测外层）', () => {
   const once = stripWrapper("Error invoking remote method 'x': Error: 内容")
   assert.equal(once, '内容')

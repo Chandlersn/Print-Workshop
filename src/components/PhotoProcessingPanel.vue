@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import DesignImageEditor from './DesignImageEditor.vue'
 import PhotoSubjectLasso from './PhotoSubjectLasso.vue'
@@ -7,10 +7,10 @@ import { normalizeRecipe } from '../../electron/photo-processing-pixels.cjs'
 import { photoProcessingChanged, photoProcessingDrafts, photoProcessingSample } from '../lib/photo-processing.js'
 import { toUserMessage } from '../../electron/user-error.cjs'
 
-const props = defineProps({ datasetId: { type: String, required: true }, rowId: { type: String, default: '' }, refreshKey: { type: Number, default: 0 }, expanded: Boolean })
+const props = defineProps({ datasetId: { type: String, required: true }, dataset: Object, report: Object, rowId: { type: String, default: '' }, expanded: Boolean })
 const emit = defineEmits(['preview', 'applied', 'navigate'])
 const opened = ref(props.expanded), loading = ref(false), previewing = ref(false), applying = ref(false), canceling = ref(false)
-const error = ref(''), notice = ref(''), samples = ref([]), sampleId = ref(''), state = ref(null), modelReady = ref(false), qualityReady = ref(false)
+const error = ref(''), notice = ref(''), samples = shallowRef([]), sampleId = ref(''), state = ref(null), modelReady = ref(false), qualityReady = ref(false)
 const previewModel = ref('quality'), batchModel = ref('fast')
 const recipe = ref(normalizeRecipe()), previewAsset = ref(null), progress = ref(null)
 const photoColumn = ref('')
@@ -52,8 +52,9 @@ async function refresh() {
   const token = ++generation
   loading.value = true; error.value = ''
   try {
-    const [detail, processing] = await Promise.all([window.printpress.getDataset(props.datasetId), window.printpress.getPhotoProcessing(query())])
-    const report = detail.photoMatchColumn ? await window.printpress.photoReport({ datasetId: props.datasetId, column: detail.photoMatchColumn }) : { results: [], files: [] }
+    const [detail, processing] = await Promise.all([props.dataset || window.printpress.getDataset(props.datasetId), window.printpress.getPhotoProcessing(query())])
+    if (!alive || token !== generation) return
+    const report = props.report || (detail.photoMatchColumn ? await window.printpress.photoReport({ datasetId: props.datasetId, column: detail.photoMatchColumn }) : { results: [], files: [] })
     if (!alive || token !== generation) return
     if (photoColumn.value !== detail.photoMatchColumn && photoProcessingSample.value?.datasetId === props.datasetId) photoProcessingSample.value = null
     photoColumn.value = detail.photoMatchColumn || ''
@@ -81,7 +82,7 @@ async function refresh() {
   } catch (err) { if (alive && token === generation) error.value = toUserMessage(err) }
   finally { if (alive && token === generation) loading.value = false }
 }
-watch(() => [props.datasetId, props.rowId, props.refreshKey], refresh, { immediate: true })
+watch(() => [props.datasetId, props.rowId, props.report], refresh, { immediate: true })
 function useSampleSize() {
   if (!selected.value) return
   const factor = Math.min(1, 3200 / Math.max(selected.value.width, selected.value.height))

@@ -470,7 +470,8 @@ function renderDesign(input, options = {}) {
   const geometryOnly = options.geometryOnly === true
   const assetUrl = options.assetUrl || (asset => `pp://media/${asset.path}`)
   const family = options.fontFamily || (name => name)
-  const css = [`.${prefix}-root{position:relative;box-sizing:border-box;overflow:hidden;width:${doc.artboard.w}mm;height:${doc.artboard.h}mm;background:${doc.artboard.background};isolation:isolate}`, `.${prefix}-layer{position:absolute;box-sizing:border-box;margin:0;padding:0;transform-origin:center center}`, `.${prefix}-image{position:absolute;background-size:100% 100%;background-repeat:no-repeat}`]
+  const boardSize = options.fluidArtboard === true ? 'width:100%;height:100%' : `width:${doc.artboard.w}mm;height:${doc.artboard.h}mm`
+  const css = [`.${prefix}-root{position:relative;box-sizing:border-box;overflow:hidden;${boardSize};background:${doc.artboard.background};isolation:isolate}`, `.${prefix}-layer{position:absolute;box-sizing:border-box;margin:0;padding:0;transform-origin:center center}`, `.${prefix}-image{position:absolute;background-size:100% 100%;background-repeat:no-repeat}`]
   const scope = `pp_effect_${++renderScope}`
   let effectIndex = 0
   const nextEffectId = () => `${scope}_${effectIndex++}`

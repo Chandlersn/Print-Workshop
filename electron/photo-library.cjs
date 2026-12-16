@@ -167,8 +167,7 @@ function rollbackTask(task) {
   })
 }
 
-function requireColumn(datasetId, column) {
-  const ds = dataset.getDataset(datasetId)
+function requireColumn(datasetId, column, ds = dataset.getDataset(datasetId)) {
   if (!ds.columns.some(c => c.key === column)) throw new Error('照片绑定列不存在，请重新选择数据集和列')
   return ds
 }
@@ -661,26 +660,36 @@ function recoverPendingImports() {
   return { recovered, rolledBack, failed }
 }
 
-async function report({ datasetId, column, rows } = {}) {
+async function report({ datasetId, column, rows, rowsOnly = false } = {}) {
   const ds = dataset.getDataset(datasetId)
   column = ds.photoMatchColumn || column
-  requireColumn(datasetId, column)
+  requireColumn(datasetId, column, ds)
   const binding = bindings().slice().reverse().find(item => item.datasetId === datasetId)
+  const originals = binding?.files || []
+  // 样张和单人编辑只需选中行。先按完整文件名索引判定重名，再校验实际要用的原件。
+  const selected = rowsOnly && Array.isArray(rows)
+    ? matchPhotos(ds.rows, column, ds.photoMatchColumn ? originals : [], rows) : null
+  const wanted = selected && new Set(selected.results.filter(r => r.status === 'matched').map(r => r.assetId))
+  let thumbnails
+  if (!selected) {
+    try { thumbnails = library.thumbnailFiles(originals.filter(file => !file.error).map(file => file.assetId)) }
+    catch { /* 缩略图索引缺失时仍可检查原图。 */ }
+  }
   const verified = new Map()
   const files = []
-  for (const file of binding?.files || []) {
-    if (file.error) { files.push(file); continue }
+  for (const file of originals) {
+    if (file.error || (wanted && !wanted.has(file.assetId))) { files.push(file); continue }
     if (!verified.has(file.assetId)) {
       try { verified.set(file.assetId, designs.assetInfo(file.assetId)) }
       catch (err) { verified.set(file.assetId, err.message) }
       await new Promise(resolve => setImmediate(resolve))
     }
     const info = verified.get(file.assetId)
-    let thumbFile
-    try { thumbFile = library.getEntry(file.assetId).thumbFile } catch { /* optional cache */ }
+    const thumbFile = thumbnails?.get(file.assetId)
     files.push(typeof info === 'string' ? { ...file, error: info } : { ...file, width: info.width, height: info.height, thumbFile })
   }
-  const matched = matchPhotos(ds.rows, column, ds.photoMatchColumn ? files : [], rows)
+  const matched = selected && ![...verified.values()].some(info => typeof info === 'string')
+    ? selected : matchPhotos(ds.rows, column, ds.photoMatchColumn ? files : [], rows)
   const processedPhoto = require('./photo-processing.cjs').resolver(ds)
   const processingDetails = require('./photo-processing.cjs').details(ds)
   for (const row of matched.results) if (row.status === 'matched') {
@@ -692,8 +701,8 @@ async function report({ datasetId, column, rows } = {}) {
   return {
     ...matched, datasetId: ds.id,
     imported: Boolean(binding), folderName: binding?.folderName || '', importedAt: binding?.importedAt || null,
-    files: files.map(({ name, assetId, width, height, thumbFile, error }) => ({ name, assetId, width, height, thumbFile, ...(error ? { error } : {}) })),
-    ignored: binding?.ignored || [],
+    files: selected ? [] : files.map(({ name, assetId, width, height, thumbFile, error }) => ({ name, assetId, width, height, thumbFile, ...(error ? { error } : {}) })),
+    ignored: selected ? [] : binding?.ignored || [],
   }
 }
 
@@ -710,16 +719,24 @@ async function preflightRows(ds, rowIndexes) {
   const binding = bindings().slice().reverse().find(item => item.datasetId === ds.id) || null
   const result = matchPhotos(ds.rows, column, binding?.files || [], selected)
   const verified = new Map()
+  function verify(id) {
+    if (!verified.has(id)) {
+      try { designs.assetInfo(id); verified.set(id, null) }
+      catch (err) { verified.set(id, err.message) }
+    }
+    return verified.get(id)
+  }
   const processedPhoto = require('./photo-processing.cjs').resolver(ds)
   for (const item of result.results) {
     if (item.status !== 'matched') continue
-    const verificationKey = `${item.assetId}:${ds.recordIds[item.rowIndex]}`
-    if (!verified.has(verificationKey)) {
-      try { designs.assetInfo(item.assetId); designs.assetInfo(processedPhoto(item.assetId, ds.recordIds[item.rowIndex])); verified.set(verificationKey, null) }
-      catch (err) { verified.set(verificationKey, err.message) }
-      await new Promise(resolve => setImmediate(resolve))
+    // 单人处理结果按行解析，原图和处理图仅在本次预检内按素材去重。
+    const count = verified.size
+    let error = verify(item.assetId)
+    if (!error) {
+      try { error = verify(processedPhoto(item.assetId, ds.recordIds[item.rowIndex])) }
+      catch (err) { error = err.message }
     }
-    const error = verified.get(verificationKey)
+    if (verified.size !== count) await new Promise(resolve => setImmediate(resolve))
     if (error) {
       item.status = 'broken'
       item.reason = error

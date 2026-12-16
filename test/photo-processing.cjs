@@ -139,6 +139,13 @@ console.log('ok - 人物大小和眼睛高度按同一目标对齐，无人脸�
   const individualRows = photos.prepareRows(ds.id, ['photo'], currentDs.rows)
   assert.equal(individualRows.byRecord.get(currentDs.rows[0]).photo, single.asset.id)
   assert.notEqual(individualRows.byRecord.get(currentDs.rows[1]).photo, single.asset.id, '共用同一原图的其他记录不能被单张编辑影响')
+  const assetInfo = designs.assetInfo, checked = []
+  try {
+    designs.assetInfo = id => { checked.push(id); return assetInfo(id) }
+    assert.equal((await photos.preflightRows(currentDs, [0, 1])).counts.matched, 2)
+    assert.deepEqual(new Set(checked), new Set([a.id, single.asset.id, result.state.items[a.id]]), '预检覆盖原件、此人的修图和共用样板')
+    assert.equal(checked.length, new Set(checked).size, '一次预检不重复校验相同素材')
+  } finally { designs.assetInfo = assetInfo }
   assert.ok(require('../electron/asset-library.cjs').referencedAssetIds().has(single.asset.id))
   assert.ok((await processing.review({ datasetId: ds.id })).rows[0].individual)
   let protectedCalls = 0

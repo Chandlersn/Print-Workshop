@@ -1,6 +1,6 @@
 {
   "name": "printpress",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "批印坊 PrintPress - 本地离线通用批量打印工具",
   "type": "module",
   "main": "electron/main.cjs",
@@ -33,6 +33,8 @@
     "test:workflow-e2e": "node test/helpers/electron-runner.cjs test/workflow-e2e.cjs",
     "test:print-images-e2e": "node test/helpers/electron-runner.cjs test/print-images-e2e.cjs",
     "bench:preflight": "node test/bench-preflight.cjs",
+    "bench:interactions": "node test/bench-interactions.cjs",
+    "test:interaction-e2e": "npm run build && node test/helpers/electron-runner.cjs test/interaction-e2e.cjs && node test/helpers/electron-runner.cjs test/template-resize-e2e.cjs",
     "bench:storage": "node test/bench-storage.cjs",
     "dist": "node scripts/check-pack-root.cjs && node scripts/ensure-portrait-model.cjs && npm run build && electron-builder --win --x64 --publish never",
     "pack:check": "node scripts/check-pack-root.cjs",
