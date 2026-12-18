@@ -63,7 +63,9 @@ async function run() {
   saveJson('asset-library', Array.from({ length:256 }, (_, i) => ({
     assetId:'asset_' + i.toString(16).padStart(64, '0'), displayName:'缺失图片' + i, roles:['design'],
   })))
-  saveJson('datasets', [{ id:'ds_resize', name:'预览', columns, rows:[row], recordIds:['row_a'] }])
+  // 每一格都要有真实记录，避免只测到末页的单格开销。
+  const records = Array.from({ length:401 }, (_, i) => ({ ...row, name:'测试名单' + (i + 1) }))
+  saveJson('datasets', [{ id:'ds_resize', name:'预览', columns, rows:records, recordIds:records.map((_, i) => 'row_' + i) }])
   saveJson('templates', [{ id:'tpl_resize', name:'多联', datasetId:'ds_resize', origin:'user',
     pageSize:{ id:'custom', w:290, h:290 }, layout:{ mode:'grid', itemW:15, itemH:15 }, fields }])
   require('../electron/ipc.cjs').registerIpc()
@@ -124,6 +126,7 @@ async function run() {
     const offset = field => field.getBoundingClientRect().left - field.closest('.canvas-cell').getBoundingClientRect().left
     const original = offset(firstField)
     const lastField = one('.canvas-cell:last-child .field-box')
+    if (firstField.textContent.trim() !== '测试名单1' || lastField.textContent.trim() !== '测试名单361') throw Error('wrong grid records')
     firstField.dispatchEvent(new PointerEvent('pointerdown', { bubbles:true, button:0, clientX:120, clientY:60 }))
     await Promise.resolve()
     let previous = original
@@ -172,6 +175,13 @@ async function run() {
   const fit = require('../electron/field-fit.cjs').fitField(fields[1], row.title, 20, 15)
   assert.ok(Math.abs(metrics.fontPx - fit.size * 96 / 72) < 0.01, 'grid must use print font fit')
   assert.ok(metrics.notice)
+  // 第 2 页横跨后端第 400 行的读取边界，返回时也要重新读取开头的记录。
+  await evaluate("document.querySelector('[data-testid=grid-next]').click()")
+  await wait("document.querySelectorAll('.canvas-cell').length===101")
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.canvas-cell .grid-field-0')].map(el=>el.textContent.trim())"),
+    Array.from({length:101}, (_,i)=>'测试名单'+(301+i)))
+  await evaluate("document.querySelector('[data-testid=grid-prev]').click()")
+  await wait("document.querySelectorAll('.canvas-cell').length===300 && document.querySelector('.grid-field-0').textContent.trim()==='测试名单1'")
   await evaluate("document.querySelector('[data-testid=save-template]').click()")
   await wait("document.querySelector('.notice.success')?.textContent.includes('模板已保存')")
   const saved = require('../electron/templates.cjs').getTemplate('tpl_resize')

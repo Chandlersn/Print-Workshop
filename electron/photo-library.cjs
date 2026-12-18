@@ -660,7 +660,7 @@ function recoverPendingImports() {
   return { recovered, rolledBack, failed }
 }
 
-async function report({ datasetId, column, rows, rowsOnly = false } = {}) {
+async function report({ datasetId, column, rows, rowsOnly = false, templateId } = {}) {
   const ds = dataset.getDataset(datasetId)
   column = ds.photoMatchColumn || column
   requireColumn(datasetId, column, ds)
@@ -692,8 +692,12 @@ async function report({ datasetId, column, rows, rowsOnly = false } = {}) {
     ? selected : matchPhotos(ds.rows, column, ds.photoMatchColumn ? files : [], rows)
   const processedPhoto = require('./photo-processing.cjs').resolver(ds)
   const processingDetails = require('./photo-processing.cjs').details(ds)
+  const overrides = selected && templateId
+    ? require('./photo-overrides.cjs').forRecords(ds, templateId, ds.rows, null, matched)
+    : null
   for (const row of matched.results) if (row.status === 'matched') {
     row.rowId = ds.recordIds[row.rowIndex]
+    if (overrides) row.photoStyles = overrides.get(ds.rows[row.rowIndex]) || {}
     row.processing = processingDetails(row.assetId, row.rowId)
     try { row.processedAssetId = processedPhoto(row.assetId, row.rowId) }
     catch (error) { row.processingError = error.message }
@@ -803,8 +807,8 @@ async function exportIssues({ datasetId, column, rows, identifierKey, savePath }
  * （原件 / 降采样派生件），URL 由渲染层按档位决定（见 output-dpi.cjs 与 render-engine）。
  * 存 URL 会让「降采样」变成一个必须在数据层就定死的选择。
  */
-function prepareRows(datasetId, columns, records, rowIndexes = null, { estimateOnly = false, knownGeometry, templateId, needsPhoto } = {}) {
-  const ds = dataset.getDataset(datasetId)
+function prepareRows(datasetId, columns, records, rowIndexes = null, { estimateOnly = false, knownGeometry, templateId, needsPhoto, identityOnly = false, sourceDataset } = {}) {
+  const ds = sourceDataset || dataset.getDataset(datasetId)
   const all = bindings()
   const byRecord = new Map(records.map(row => [row, Object.fromEntries(columns.map(key => [key, null]))]))
   const assets = new Set()
@@ -834,7 +838,7 @@ function prepareRows(datasetId, columns, records, rowIndexes = null, { estimateO
       let renderAssetId
       try { renderAssetId = processedPhoto(item.assetId, ds.recordIds[rowIndexes?.[item.rowIndex] ?? item.rowIndex]) }
       catch (err) { if (estimateOnly) { unresolved++; continue }; throw err }
-      if (!assets.has(renderAssetId)) {
+      if (!identityOnly && !assets.has(renderAssetId)) {
         try {
           const a = estimateOnly
             ? knownGeometry?.get(renderAssetId) || designs.assetGeometry(renderAssetId)

@@ -93,6 +93,14 @@ run(async () => {
   await preview('乙')
   assert.ok(await evaluate("document.querySelector('.range-bar').textContent.includes('已选 1 / 2')"), '其他名单不会覆盖部分打印范围')
   assert.ok(await evaluate("document.querySelector('.scope-retained')?.textContent.includes('另一份名单')"), '同名名单也标明保留了之前的选行')
+  for (const label of ['直接打印', '导出 PDF']) {
+    await textButton('.toolbar-actions button', label)
+    await wait("document.querySelector('.cd-msg')?.textContent.includes('已选 1 / 2')")
+    assert.ok(await evaluate("document.querySelector('.cd-msg').textContent.includes('乙')"))
+    await click('.cd-actions button')
+    await wait("!document.querySelector('.cd-msg')")
+    assert.equal(print.listJobs().length, 0, '取消时没有任何输出')
+  }
   await tab('模板')
   await wait("!!document.querySelector('[data-testid=save-preview]:enabled')")
   await action('save-preview')

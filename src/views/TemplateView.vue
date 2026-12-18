@@ -1,6 +1,8 @@
 <script setup>
 import { draftAssetIds, registerAssetDraft } from '../lib/asset-drafts.js'
 import { useEditorFonts } from '../lib/editor-fonts.js'
+import { useTemplateRecords } from '../lib/template-records.js'
+import { useGridFields } from '../lib/grid-fields.js'
 /**
  * 模板工坊：模板列表 + 画布编辑器。
  * - 底图上传：真实像素尺寸 → 纸张建议；比例差 >2% 变形预警
@@ -216,12 +218,6 @@ const activeIsBuiltin = computed(() => Boolean(activeTpl.value && (
   || templates.value.some((template) => template.id === activeTpl.value.id && template.origin === 'builtin')
 )))
 const activeDatasetId = ref('')
-const catalog = shallowRef([])
-const sample = shallowRef(null)
-const sampleRow = computed(() => sample.value?.row ?? null)
-const samplePhotos = ref({})
-const samplePhotoStyles = ref({})
-let photoReadToken = 0
 let viewActive = true
 const selectedIdx = ref(-1)
 const fieldPaletteCollapsed = ref(false)
@@ -231,34 +227,20 @@ const dragState = ref(null)
 const canvasEl = ref(null)
 const designs = shallowRef([])
 const activeDesign = shallowRef(null)
-watch([activeDatasetId, sample, activeDesign, () => activeTpl.value?.id, photoProcessingRevision], async ([datasetId, example, design, templateId]) => {
-  const token = ++photoReadToken
-  if (!viewActive) return
-  samplePhotos.value = {}
-  samplePhotoStyles.value = {}
-  if (!datasetId || !example || !design) return
-  const layers = design.layers.filter(l => l.variable && l.visible && !l.editorOnly)
-  const columns = [...new Set(layers.map(l => l.bindColumn))]
-  const entries = await Promise.all(columns.map(async column => {
-    try {
-      const report = await window.printpress.photoReport({ datasetId, column, rows: [example.index], rowsOnly: true })
-      const row = report.results[0]
-      if (row?.processingError) { if (token === photoReadToken) errorMsg.value = row.processingError; return [column, ''] }
-      return [column, row?.status === 'matched' ? `pp://media/${row.processedAssetId || row.assetId}` : '']
-    } catch { return [column, ''] }
-  }))
-  if (token !== photoReadToken) return
-  samplePhotos.value = Object.fromEntries(entries)
-  if (templateId && example.id) {
-    const styles = await Promise.all(layers.map(async layer => {
-      try {
-        const value = await window.printpress.getPhotoOverride({ datasetId, templateId, rowId: example.id, layerId: layer.id })
-        return [layer.id, value.state === 'active' ? { fit: value.fit, focal: value.focal } : null]
-      } catch { return [layer.id, null] }
-    }))
-    if (token === photoReadToken) samplePhotoStyles.value = Object.fromEntries(styles)
-  }
+const gridCount = computed(() => gridInfo.value?.ok ? gridInfo.value.perPage : 0)
+const {
+  catalog, sample, loadCatalog, records:gridRecords, buffer:gridBuffer, photos:recordPhotos,
+  page:gridPage, pages:gridPages, start:gridStart, total:gridTotal, pending:readingRows, failed:readFailed,
+} = useTemplateRecords({
+  datasetId:activeDatasetId, template:activeTpl, capacity:gridCount, design:activeDesign,
+  photoRevision:photoProcessingRevision, onError:error => { errorMsg.value = extractError(error) },
 })
+const sampleRow = computed(() => gridCount.value
+  ? gridRecords.value[activeCellIdx.value]?.row ?? null
+  : sample.value?.row ?? null)
+const samplePhotos = computed(() => recordPhotos.value.get(sample.value?.id)?.urls)
+const samplePhotoStyles = computed(() => recordPhotos.value.get(sample.value?.id)?.styles)
+watch([gridStart, gridCount], () => { activeCellIdx.value = 0 })
 const selectedDesignId = ref('')
 const templateKey = ref('')
 // 保存选择以最后一次落盘的工程为准。下拉框只是候选，同一工程升级版本仍可直接保存。
@@ -481,9 +463,8 @@ const gridStyle = computed(() => ({
   height: activeTpl.value.pageSize.h + 'mm',
   transform: 'scale(' + pagePxPerMm.value / CSS_PX_PER_MM + ')',
   gridTemplateColumns: 'repeat(' + gridInfo.value.cols + ', ' + itemSpec.value.w + 'mm)',
-  gridAutoRows: itemSpec.value.h + 'mm',
+  gridTemplateRows: 'repeat(' + gridInfo.value.rows + ', ' + itemSpec.value.h + 'mm)',
 }))
-const gridCount = computed(() => gridInfo.value?.ok ? gridInfo.value.perPage : 0)
 const gridDesignWidth = computed(() => (activeDesign.value?.artboard.w || 0) * CSS_PX_PER_MM)
 const printArea = computed(() => activeTpl.value && printInsets(outputItemSpec.value))
 const bleedPx = computed(() => (printArea.value?.bleed || 0) * pagePxPerMm.value)
@@ -496,7 +477,7 @@ const guideFrames = computed(() => {
 })
 const unsafeFields = ref([])
 const unsafeLayers = computed(() => designSizeWarning.value ? [] : unsafeLayerNames(activeDesign.value, printArea.value, activeTpl.value?.overprint))
-// 读样张中排版后的实际文字框，兼容自动缩字、竖排及右对齐。多联只检查一格。
+// 读当前编辑格的实际文字框，兼容自动缩字、竖排及右对齐。
 watch([printArea, canvasEl, () => printArea.value && activeTpl.value?.fields, () => !isGrid.value && pagePxPerMm.value, sampleRow, outputItemSpec], () => {
   const frame = printArea.value && refFrameEl()
   if (!frame) { if (unsafeFields.value.length) unsafeFields.value = []; return }
@@ -807,6 +788,18 @@ async function openTemplate(id) {
     msg.value = ''
     const template = await window.printpress.getTemplate(id)
     if (!viewActive || token !== templateReadToken) return
+    // 只在打开内置原件时尝试当前表格。先核对所有字段，原件及示例绑定保留在磁盘上。
+    const roster = datasets.value.find(d => d.id === displayedDatasetId.value)
+    if (template.origin === 'builtin' && roster?.rowCount && roster.source?.type !== 'demo' && roster.id !== template.datasetId) {
+      const match = await window.printpress.matchDataset(template.id, roster.id)
+      if (!viewActive || token !== templateReadToken || roster.id !== displayedDatasetId.value) return
+      if (match.ok) {
+        template.datasetId = roster.id
+        flash(`正在套用「${roster.name}」，保存后生成常用副本`)
+      } else {
+        flash(`「${roster.name}」有字段未匹配，仍显示内置模板原名单`)
+      }
+    }
     useSavedTemplate(template)
     ensureLayout() // 旧模板没有 layout 字段：补默认单页，避免下游读到 undefined
     selectedIdx.value = -1
@@ -832,23 +825,6 @@ async function openTemplate(id) {
     }
   } catch (err) {
     if (token === templateReadToken) errorMsg.value = extractError(err)
-  }
-}
-
-let catalogReadToken = 0
-async function loadCatalog(dsId) {
-  const token = ++catalogReadToken
-  catalog.value = []
-  sample.value = null
-  if (!dsId) return
-  try {
-    const result = await window.printpress.fieldCatalog(dsId, true)
-    if (token !== catalogReadToken || dsId !== activeDatasetId.value) return
-    catalog.value = result.fields
-    // 模板只保留一条排版示例，照片和文字共用同一条记录。逐人预览在打印中心。
-    sample.value = result.sample
-  } catch (err) {
-    if (token === catalogReadToken && dsId === activeDatasetId.value) errorMsg.value = extractError(err)
   }
 }
 
@@ -1186,7 +1162,7 @@ function fieldStyle(f) {
     textAlign: f.align === 'center' || f.align === 'right' ? f.align : 'left',
     width: side || (Number(f.boxWidth) > 0 ? `${f.boxWidth}%` : undefined),
     height: side || (Number(f.boxHeight) > 0 ? `${f.boxHeight}%` : undefined),
-    opacity: matchesCondition(f.when, sampleRow.value) ? undefined : .2,
+    opacity: isGrid.value || matchesCondition(f.when, sampleRow.value) ? undefined : .2,
   }
 }
 
@@ -1252,27 +1228,32 @@ function fieldMissing(f) {
   return Boolean(col) && !catalogKeys.value.has(col)
 }
 
-// 一页最多 400 格。每个字段只改一条样式规则，拖动时不逐格重建节点和事件。
-const gridFieldCss = computed(() => activeTpl.value.fields.map((field, idx) => {
-  const fit = sampleFit(field)
-  const font = fit ? `font-size:${ptToPx(fit.size)}px;letter-spacing:${fit.spacing ? ptToPx(fit.spacing) + 'px' : 'normal'}` : ''
-  return `.canvas-grid .grid-field-${idx}{left:${Number(field.x)}%;top:${Number(field.y)}%;${font}}`
-}))
-const gridText = computed(previous => {
-  const lines = activeTpl.value.fields.map(field => sampleFit(field)?.lines.join('\n') ?? fieldText(field))
-  return previous?.length === lines.length && lines.every((line, i) => line === previous[i]) ? previous : lines
-})
+// 只有版式和位置共享。字段值、显示条件和适配字号按格计算。
 const gridFields = computed(() => activeTpl.value.fields.map((field, idx) => {
-  const stale = fieldMissing(field)
   const selected = selectedIdx.value === idx
+  const stale = fieldMissing(field)
   return {
-    field, style:fieldStyle(field), text:gridText.value[idx],
+    field, style:fieldStyle(field), stale, fit:field.kind !== 'qr' && usesFit(field),
     plain:field.kind !== 'qr' && fieldDirection(field) === 'horizontal',
-    classes:{ [`grid-field-${idx}`]:true, selected, stale, nodata:!stale && fieldEmpty(field), inmulti:multiSel.value.size > 1 && multiSel.value.has(idx) },
+    classes:{ [`grid-field-${idx}`]:true, selected, stale, inmulti:multiSel.value.size > 1 && multiSel.value.has(idx) },
     resize:selected && multiSel.value.size <= 1,
   }
 }))
-
+// 无名单时留一个占位样张，真实名单最后一页永远不填充空卡。
+const gridPool = computed(() => gridTotal.value || readingRows.value || readFailed.value ? gridBuffer.value : [null])
+const { cells:gridCellsWithData, css:gridFieldCss } = useGridFields(gridPool, gridFields, outputItemSpec, ptToPx)
+const gridSamples = computed(() => gridCellsWithData.value.slice(0, gridTotal.value ? gridRecords.value.length : 1))
+// 整页都为空或不符合条件时，仍可从字段面板选中原字段，避免再次添加一份。
+const hiddenGridFields = computed(() => {
+  if (!gridCount.value || !gridRecords.value.length) return []
+  return gridFields.value.flatMap(({ field }, index) => gridSamples.value.every(cell => cell.values[index].hidden)
+    ? [{ index, label:field.label || field.column || field.key }] : [])
+})
+function editHiddenField(index) {
+  clearSelection()
+  selectedIdx.value = index
+  multiSel.value = new Set([index])
+}
 function onFieldPointerDown(e, idx) {
   bgSelected.value = false // 摸到字段即取消底图选中态（两者互斥）
   // Ctrl/Shift 点击：切换多选成员；普通点击：单选
@@ -1675,7 +1656,7 @@ onActivated(() => {
       if (!fresh || !viewActive) return
       // KeepAlive 保留排版草稿，数据页改过的打印字段和样例仍需重新读取。
       return Promise.all([
-        activeDatasetId.value ? loadCatalog(activeDatasetId.value) : Promise.resolve(),
+        activeDatasetId.value ? loadCatalog(activeDatasetId.value, true) : Promise.resolve(),
         activeTpl.value?.backgroundDesign ? loadActiveDesign() : Promise.resolve(),
       ])
     }).catch((err) => { errorMsg.value = extractError(err) })
@@ -1684,8 +1665,6 @@ onActivated(() => {
 onDeactivated(() => {
   viewActive = false
   templateReadToken++
-  photoReadToken++
-  catalogReadToken++
   clearSelection()
   unbindTemplateEvents()
 })
@@ -1844,6 +1823,7 @@ defineExpose({ newTemplate })
           </template>
           <!-- 版式：单页 = 一记录一页；多联 = 一页排多个成品（画布切换为单个成品） -->
           <CustomSelect
+            class="layout-picker"
             :model-value="layoutMode"
             :options="layoutOptions"
             width="96px"
@@ -1982,9 +1962,19 @@ defineExpose({ newTemplate })
         <!-- 多联版式摘要：明确告诉用户「现在设计的是单个成品、每页能排几个」 -->
         <p v-if="gridInfo" class="warn-line" :class="{ 'warn-strong': !gridInfo.ok }">
           <template v-if="gridInfo.ok">
-            多联版式：{{ activeTpl.pageSize.w }}×{{ activeTpl.pageSize.h }}mm 纸排
-            <b>{{ gridInfo.cols }} 列 × {{ gridInfo.rows }} 行 = 每页 {{ gridInfo.perPage }} 个</b>
-            {{ itemSpec.w }}×{{ itemSpec.h }}mm 成品；字段按单个成品排版，画布上每一格同步生效
+            多联版式 · {{ itemSpec.w }}×{{ itemSpec.h }}mm · <b>{{ gridInfo.cols }} 列 × {{ gridInfo.rows }} 行 = 每页 {{ gridInfo.perPage }} 个</b>
+            <span v-if="readingRows"> · 正在读取名单…</span>
+            <span v-else-if="readFailed" class="grid-pager">读取失败 <button type="button" @click="loadCatalog(activeDatasetId, true)">重试</button></span>
+            <template v-else-if="gridTotal">
+              · 一格一人 · 第 {{ gridStart + 1 }}–{{ gridStart + gridRecords.length }} 条，共 {{ gridTotal }} 条
+              <span v-if="gridPages > 1" class="grid-pager">
+                <button type="button" data-testid="grid-prev" :disabled="!gridPage" @click="gridPage--">上一页</button>
+                <span data-testid="grid-page">{{ gridPage + 1 }} / {{ gridPages }}</span>
+                <button type="button" data-testid="grid-next" :disabled="gridPage + 1 >= gridPages" @click="gridPage++">下一页</button>
+              </span>
+              · 调整任一格，同步整份名单
+            </template>
+            <template v-else> · 关联名单后按顺序一格一人</template>
           </template>
           <template v-else-if="gridInfo.invalid">
             成品尺寸未填写，已按单页出片——请填写成品宽高
@@ -2069,6 +2059,10 @@ defineExpose({ newTemplate })
                 <span v-if="!fieldOptions.length" class="palette-empty">
                   没有已启用的字段——去数据页表格列头点「印」开启
                 </span>
+                <button v-for="entry in hiddenGridFields" :key="'hidden-' + entry.index" type="button"
+                  class="palette-toggle hidden-grid-field" @click="editHiddenField(entry.index)">
+                  本页未显示 · 编辑 {{ entry.label }}（字段 {{ entry.index + 1 }}）
+                </button>
               </template>
             </div>
 
@@ -2108,7 +2102,7 @@ defineExpose({ newTemplate })
                   </select>
                 </label>
                 <ColumnCondition v-model="selectedField.when" label="显示条件" :columns="catalog" @edit="pushUndo" />
-                <p v-if="selectedField.when && sampleRow" class="prop-meta" data-testid="field-rule-result">{{ matchesCondition(selectedField.when, sampleRow) ? '示例满足条件，会输出' : '示例不输出，淡显供编辑' }}</p>
+                <p v-if="selectedField.when && sampleRow" class="prop-meta" data-testid="field-rule-result">{{ matchesCondition(selectedField.when, sampleRow) ? '示例满足条件，会输出' : isGrid ? '此格不满足条件，已隐藏' : '示例不输出，淡显供编辑' }}</p>
                 <template v-if="selectedField.kind === 'qr'">
                   <label class="prop-row"><span class="prop-label">边长 mm</span><input type="number" class="prop-input" min="8" max="200" step="1" v-model.number="selectedField.qrSize" data-testid="field-qr-size" @focus="pushUndo"></label>
                   <label class="prop-row"><span class="prop-label">内容前缀</span><input class="prop-input" placeholder="可选，如网址" v-model="selectedField.qrPrefix" data-testid="field-qr-prefix" @focus="pushUndo"></label>
@@ -2319,22 +2313,24 @@ defineExpose({ newTemplate })
                 </p>
               </template>
 
-              <!-- 多联：一页 M 列 × N 行格子，每格铺一张成品底图 + 同一套字段 -->
+              <!-- 多联按名单顺序填格，末页的空位仍占轨道，不铺底图。 -->
               <template v-else-if="isGrid">
                 <div v-if="gridCount" class="canvas-grid" :style="gridStyle">
                   <component :is="'style'" v-for="(css, idx) in gridFieldCss" :key="idx">{{ css }}</component>
-                  <div class="grid-items" v-memo="[gridCount, gridFields, cutMarks, activeDesign, samplePhotos, samplePhotoStyles, bgUrl, bgSelected]">
-                    <div v-for="n in gridCount" :key="n" class="canvas-cell" :class="{ cut: cutMarks }"
-                      v-memo="[gridFields, cutMarks, activeDesign, samplePhotos, samplePhotoStyles, bgUrl, bgSelected]">
+                  <div class="grid-items" v-memo="[gridSamples, gridFields, cutMarks, activeDesign, recordPhotos, bgUrl, bgSelected]">
+                    <div v-for="(cell, n) in gridSamples" :key="n" class="canvas-cell" :class="{ cut: cutMarks }"
+                      v-memo="[cell, gridFields, cutMarks, activeDesign, recordPhotos, bgUrl, bgSelected]"
+                      :data-record-index="cell.record?.index">
                       <div v-if="activeDesign" class="canvas-design" :class="{ selected: bgSelected }" @click="selectBackground">
-                        <DesignSurface :design="activeDesign" :width="gridDesignWidth" :photos="samplePhotos" :photo-styles="samplePhotoStyles" />
+                        <DesignSurface :design="activeDesign" :width="gridDesignWidth" :photos="recordPhotos.get(cell.record?.id)?.urls" :photo-styles="recordPhotos.get(cell.record?.id)?.styles" />
                       </div>
                       <img v-if="bgUrl" :src="bgUrl" class="canvas-bg" :class="{ selected: bgSelected }"
                         alt="" draggable="false" @click="selectBackground" @error="onBgError" />
-                      <div v-for="(item, idx) in gridFields" :key="idx" class="field-box" :class="item.classes"
+                      <div v-for="(item, idx) in gridFields" :key="idx" class="field-box"
+                        :class="[item.classes, cell.values[idx].classes]" v-show="!cell.values[idx].hidden"
                         :style="item.style" @pointerdown.prevent="onFieldPointerDown($event, idx)">
-                        <template v-if="item.plain">{{ item.text }}</template>
-                        <TemplateFieldText v-else :field="item.field" :text="item.text" />
+                        <template v-if="item.plain">{{ cell.values[idx].text }}</template>
+                        <TemplateFieldText v-else :field="item.field" :text="cell.values[idx].text" />
                         <span v-if="item.resize" class="field-resize" title="拖动调整大小和字号" @pointerdown.stop.prevent="startFieldResize($event, idx)"></span>
                       </div>
                     </div>
@@ -2875,13 +2871,15 @@ defineExpose({ newTemplate })
   transform-origin: top left;
 }
 .grid-items { display: contents; }
+.grid-pager { display: inline-flex; gap: 6px; align-items: center; margin-left: 8px; font-variant-numeric: tabular-nums; }
+.grid-pager button { font: inherit; color: var(--accent-ink); background: var(--paper); padding: 2px 7px; border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+.grid-pager button:disabled { opacity: .45; cursor: default; }
 /* 每格独立形成字段的百分比定位参照系。 */
 .canvas-cell {
   position: relative;
   overflow: hidden;
   /* 格子尺寸由网格轨道决定，格内重排不影响相邻格子。 */
   contain: strict;
-  content-visibility: auto;
 }
 
 .canvas-cell.cut {
@@ -3067,6 +3065,7 @@ defineExpose({ newTemplate })
   justify-content: space-between;
   gap: 8px;
 }
+.hidden-grid-field { grid-column: 1 / -1; overflow-wrap: anywhere; }
 
 .palette-label {
   font-size: 12px;

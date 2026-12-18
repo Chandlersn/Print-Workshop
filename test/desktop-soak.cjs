@@ -20,8 +20,19 @@ const dir = path.join(root, '.workbuddy-ai', 'tmp', 'desktop-soak')
 fs.mkdirSync(dir, { recursive:true })
 const file = path.join(dir, Date.now() + '.json')
 const restMs = seconds >= 3600 ? 30000 : 0
-const report = { rows, photos:count, width, height, seconds, restMs, cycles:0, status:'preparing', samples:[] }
-function record() { fs.writeFileSync(file, JSON.stringify(report, null, 2)) }
+const historyCount = process.argv.includes('--history') ? 80 : 0
+const report = { version:require('../package.json').version, pid:process.pid, historyCount,
+  rows, photos:count, width, height, seconds, restMs, cycles:0, status:'preparing', samples:[] }
+function record() {
+  report.updatedAt = new Date().toISOString()
+  require('../electron/atomic-write.cjs').writeFileAtomic(file, JSON.stringify(report, null, 2))
+}
+process.once('exit', () => {
+  if (['preparing','running'].includes(report.status)) {
+    report.status = 'interrupted'
+    record()
+  }
+})
 
 async function prepare() {
   const datasetId = 'ds_soak', folder = path.join(tmp, 'source')
@@ -51,10 +62,19 @@ async function prepare() {
   const card = designs.saveDesign({ name:'照片模板', artboard:{ w:90, h:60 }, layers:[
     { id:'portrait', type:'image', variable:true, bindColumn:'photo', x:2, y:2, w:30, h:40, fit:'contain' },
   ] })
-  require('../electron/templates.cjs').saveTemplate({ name:'参会证', datasetId, pageSize:{ id:'custom', w:90, h:60 },
+  const tpl = require('../electron/templates.cjs').saveTemplate({ name:'参会证', datasetId, pageSize:{ id:'custom', w:90, h:60 },
     fields:[{ column:'name', x:55, y:30, fontSize:12 }], backgroundDesign:{ id:card.id, revision:card.revision } })
   designs.saveDesign({ name:'复杂工程', artboard:{ w:297, h:210 },
     layers:Array.from({ length:200 }, (_, i) => ({ id:'rect' + i, type:'rect', x:i%20*12, y:Math.floor(i/20)*12, w:10, h:8, fill:'#117755' })) })
+  if (historyCount) {
+    const selection = Array.from({length:3000}, (_,i) => i * 2)
+    const selectionIds = selection.map(i => 'p_' + i)
+    saveJson('print-jobs', Array.from({length:historyCount}, (_,i) => ({
+      id:'job_soak_' + i, datasetId, templateId:tpl.id, templateName:tpl.name, datasetName:'连续运行名单',
+      recordCount:selection.length, totalRows:rows, mode:'pdf', status:'ok', partial:true,
+      selection, selectionIds, createdAt:new Date().toISOString(),
+    })))
+  }
   console.log('imported', count, 'distinct images with thumbnails in', report.importMs, 'ms')
 }
 
@@ -65,6 +85,17 @@ async function cycle() {
   const firstPageMs = Math.round(performance.now() - t)
   await wait("document.querySelector('.range-count')?.textContent.includes('10000 人') && document.querySelector('[data-testid=print-output-dpi]')?.textContent.includes('500 张')", 45000)
   const previewMs = Math.round(performance.now() - t)
+  let historyMs
+  if (historyCount) {
+    const startHistory = performance.now()
+    await click('.history-trigger')
+    await wait("document.querySelectorAll('.history-modal tbody tr').length === 50")
+    await textButton('.history-modal .list-pager button', '下一页')
+    await wait("document.querySelectorAll('.history-modal tbody tr').length === 30")
+    await textButton('.history-head button', '关闭')
+    await wait("!document.querySelector('.history-modal')")
+    historyMs = Math.round(performance.now() - startHistory)
+  }
   await tab('数据')
   await wait("!!document.querySelector('td.cell')")
   const start = performance.now()
@@ -96,7 +127,7 @@ async function cycle() {
   const boardMs = await zoom('.board-zoom', '.design-stage')
   await tab('数据')
   await wait("!!document.querySelector('td.cell')")
-  return { firstPageMs, previewMs, photoMs, zoomMs, boardMs, cycleMs:Math.round(performance.now() - t) }
+  return { firstPageMs, previewMs, historyMs, photoMs, zoomMs, boardMs, cycleMs:Math.round(performance.now() - t) }
 }
 
 function zoom(slider, target) {
@@ -148,7 +179,7 @@ async function main() {
     if (restMs) await delay(Math.min(restMs, seconds * 1000 - elapsed))
   } while (true)
   devtools.detach()
-  assert.equal(require('../electron/print.cjs').listJobs().length, 0)
+  assert.equal(require('../electron/print.cjs').listJobs().length, historyCount)
   report.status = 'completed'
   report.finishedAt = new Date().toISOString()
   record()

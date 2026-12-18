@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import WorkflowDialog from './WorkflowDialog.vue'
 import { trashNav } from '../lib/asset-trash.js'
 import { formatBytes } from '../lib/format-bytes.cjs'
@@ -15,6 +15,24 @@ const eligible = computed(() => items.value.filter(item => item.expired))
 const recommended = computed(() => items.value.filter(item => item.recommended))
 const filtered = computed(() => mode.value === 'recommended' ? recommended.value : mode.value === 'expired' ? eligible.value : items.value)
 const visible = computed(() => filtered.value.slice(page.value * perPage, (page.value + 1) * perPage))
+const entries = ref(null), cancelButton = ref(null)
+const selection = ref(new Map())
+const locked = computed(() => busy.value || !!confirm.value)
+const canErase = item => !item.invalid && !item.protected
+const selectable = computed(() => filtered.value.filter(canErase))
+const pageItems = computed(() => visible.value.filter(canErase))
+const selected = computed(() => selectable.value.filter(item => selection.value.has(item.id) && selection.value.get(item.id) === item.fingerprint))
+const selectedBytes = computed(() => selected.value.reduce((sum,item) => sum + item.bytes, 0))
+const pageCount = computed(() => pageItems.value.filter(item => selection.value.has(item.id)).length)
+const displayName = item => item.name || item.hash.slice(0, 10)
+function choose(rows, checked) {
+  if (locked.value) return
+  for (const item of rows) {
+    if (!canErase(item)) continue
+    if (checked) selection.value.set(item.id, item.fingerprint)
+    else selection.value.delete(item.id)
+  }
+}
 const snoozed = computed(() => report.value?.snoozeUntil > Date.now())
 const date = time => new Date(time).toLocaleDateString('zh-CN')
 let timer, generation = 0, lastCheck = 0, disposed = false
@@ -43,6 +61,7 @@ async function refresh() {
   const result = await api.trashReminder({ details: true })
   report.value = result
   if (!filtered.value.length) mode.value = 'all'
+  selection.value = new Map(selected.value.map(item => [item.id, item.fingerprint]))
   page.value = Math.max(0, Math.min(page.value, Math.ceil(filtered.value.length / perPage) - 1))
 }
 async function open(suggested = false) {
@@ -51,6 +70,7 @@ async function open(suggested = false) {
   clearTimeout(timer)
   mode.value = suggested ? 'recommended' : 'all'
   page.value = 0
+  selection.value.clear()
   problem.value = notice.value = ''
   confirm.value = null
   busy.value = true
@@ -62,6 +82,7 @@ async function open(suggested = false) {
 function close() {
   if (busy.value) return
   dialog.value.close()
+  selection.value.clear()
   if (report.value) {
     const { items: _, ...summary } = report.value
     report.value = summary
@@ -77,14 +98,18 @@ async function act(action, id) {
       await api.restoreOriginal({ id })
       notice.value = '原件已恢复到原素材目录。'
     } else if (action === 'erase') {
-      const { ids, group } = confirm.value
-      const count = await api.eraseAssets({ ids: [...ids], expiredOnly: group !== 'single', recommendedOnly: group === 'recommended' })
+      const { ids, fingerprints, group } = confirm.value
+      const count = await api.eraseAssets({ ids: [...ids], fingerprints:[...fingerprints],
+        expiredOnly: group === 'expired' || group === 'recommended', recommendedOnly: group === 'recommended' })
       notice.value = '已永久删除 ' + count + ' 份回收站副本。'
     } else {
       await api.configureTrashReminder(action)
     }
     if (notice.value) trashNav.change = { action, message: notice.value }
-  } catch (err) { problem.value = toUserMessage(err) }
+  } catch (err) {
+    problem.value = toUserMessage(err)
+    if (action === 'erase') trashNav.change = { action, message:problem.value }
+  }
   finally {
     confirm.value = null
     try { await refresh() }
@@ -92,13 +117,18 @@ async function act(action, id) {
     busy.value = false
   }
 }
-function ask(items, group) {
-  confirm.value = { ids: items.map(item => item.id), group,
-    label: items.length === 1 ? (items[0].name || items[0].hash.slice(0, 10)) : items.length + ' 份副本',
-    bytes: items.reduce((sum, item) => sum + item.bytes, 0) }
+function ask(rows, group) {
+  if (locked.value || !rows.length || rows.some(item => !canErase(item))) return
+  confirm.value = { ids: rows.map(item => item.id), fingerprints:rows.map(item => item.fingerprint), group,
+    label: rows.length === 1 ? displayName(rows[0]) : rows.length + ' 份副本',
+    names:rows.length > 1 ? rows.slice(0,3).map(displayName).join('、') + (rows.length > 3 ? ' 等' : '') : '',
+    recent:rows.filter(item => !item.expired).length,
+    bytes: rows.reduce((sum, item) => sum + item.bytes, 0) }
+  nextTick(() => cancelButton.value?.focus())
 }
 watch(() => trashNav.request, () => open())
-watch(mode, () => { page.value = 0 })
+watch(mode, () => { page.value = 0; selection.value.clear() }, { flush:'sync' })
+watch([page, mode], () => { if (entries.value) entries.value.scrollTop = 0 })
 onMounted(() => {
   timer = setTimeout(check, 1200)
   window.addEventListener('focus', onFocus)
@@ -140,39 +170,54 @@ onBeforeUnmount(() => {
           <option value="recommended">建议清理 · {{ recommended.length }}</option>
           <option value="expired">已满 30 天 · {{ eligible.length }}</option>
         </select>
-        <button v-if="mode === 'expired' && eligible.length" class="btn btn-mini danger" :disabled="busy || !!confirm" @click="ask(eligible, 'expired')">清除满 30 天的副本</button>
-        <button v-else-if="recommended.length" class="btn btn-mini danger" :disabled="busy || !!confirm" @click="ask(recommended, 'recommended')">仅清除建议项 · {{ formatBytes(report.bytes) }}</button>
+        <button v-if="mode === 'expired' && selectable.length" class="btn btn-mini danger" :disabled="locked || !!selected.length" @click="ask(selectable, 'expired')">清除满 30 天的副本</button>
+        <button v-else-if="recommended.length" class="btn btn-mini danger" :disabled="locked || !!selected.length" @click="ask(recommended, 'recommended')">仅清除建议项 · {{ formatBytes(report.bytes) }}</button>
+      </div>
+      <div v-if="selectable.length" class="row batch">
+        <label><input type="checkbox" data-testid="trash-select-page" :checked="pageCount > 0 && pageCount === pageItems.length"
+          :indeterminate.prop="pageCount > 0 && pageCount < pageItems.length" :disabled="locked || !pageItems.length"
+          @change="choose(pageItems, $event.target.checked)">{{ filtered.length > perPage ? '全选本页' : '全选' }}</label>
+        <button v-if="filtered.length > perPage && selected.length < selectable.length" class="btn btn-mini" data-testid="trash-select-all"
+          :disabled="locked" @click="choose(selectable, true)">选中全部 {{ selectable.length }} 份</button>
+        <span role="status">已选 {{ selected.length }} 份 · {{ formatBytes(selectedBytes) }}</span>
+        <button v-if="selected.length" class="btn btn-mini" data-testid="trash-clear" :disabled="locked" @click="selection.clear()">取消选择</button>
+        <button class="btn btn-mini danger" data-testid="trash-delete-selected" :disabled="locked || !selected.length"
+          @click="ask(selected, mode)">删除所选</button>
       </div>
       <section v-if="confirm" class="confirm" role="alert">
         <b>永久删除 {{ confirm.label }}（{{ formatBytes(confirm.bytes) }}）？</b>
-        <p>{{ confirm.group === 'expired' ? '包含可能仍在建议保留期内的副本。' : '' }}删除后无法找回。</p>
+        <p v-if="confirm.names">{{ confirm.names }}</p>
+        <p><template v-if="confirm.recent">其中 {{ confirm.recent }} 份移入未满 30 天。</template>{{ confirm.group === 'expired' ? '包含可能仍在建议保留期内的副本。' : '' }}删除后无法找回。</p>
         <div class="row">
-          <button class="btn btn-mini" :disabled="busy" @click="confirm = null">取消</button>
+          <button ref="cancelButton" class="btn btn-mini" :disabled="busy" @click="confirm = null">取消</button>
           <button class="btn btn-mini danger" :disabled="busy" @click="act('erase')">确认永久删除</button>
         </div>
       </section>
-      <div class="entries">
+      <div ref="entries" class="entries">
         <p v-if="!filtered.length">当前没有符合条件的副本。</p>
-        <article v-for="item in visible" :key="item.id">
+        <article v-for="item in visible" :key="item.id" :class="{ picked:selection.has(item.id) }">
           <span v-if="item.invalid">记录异常，已保留 {{ item.id.slice(0, 8) }}</span>
           <template v-else>
+            <input type="checkbox" data-testid="trash-select" :aria-label="'选择 ' + displayName(item)"
+              :checked="selection.has(item.id)" :disabled="locked || item.protected" @change="choose([item], $event.target.checked)">
             <div>
-              <strong>{{ item.name || item.hash.slice(0, 10) }}</strong> · {{ formatBytes(item.bytes) }}
+              <strong>{{ displayName(item) }}</strong> · {{ formatBytes(item.bytes) }}
               <p>{{ item.hash.slice(0, 10) }}… · {{ date(item.at) }} 移入<span v-if="item.lastUsedAt"> · {{ date(item.lastUsedAt) }} 最近使用</span></p>
-              <p v-if="!report.unavailable">
+              <p v-if="item.protected">仍有素材依赖这份原件，请先恢复。</p>
+              <p v-else-if="!report.unavailable">
                 <b v-if="item.recommended">建议清理</b><span v-else>建议保留至 {{ date(item.dueAt) }}</span>
                 · {{ item.basis === 'asset' ? '素材复用' : item.basis === 'workspace' ? '整体使用' : '默认' }}{{ item.interval ? '间隔约 ' + item.interval + ' 天' : ' 30 天' }}
               </p>
             </div>
             <button class="btn btn-mini" :disabled="busy || !!confirm" @click="act('restore', item.id)">恢复</button>
-            <button class="btn btn-mini danger" :disabled="busy || !!confirm" @click="ask([item], 'single')">永久删除</button>
+            <button class="btn btn-mini danger" :disabled="locked || item.protected || !!selected.length" @click="ask([item], 'single')">永久删除</button>
           </template>
         </article>
       </div>
       <div v-if="filtered.length > perPage" class="row">
-        <button class="btn btn-mini" :disabled="!page || !!confirm" @click="page--">上一页</button>
+        <button class="btn btn-mini" data-testid="trash-prev" :disabled="!page || locked" @click="page--">上一页</button>
         {{ page + 1 }} / {{ Math.ceil(filtered.length / perPage) }}
-        <button class="btn btn-mini" :disabled="(page+1)*perPage >= filtered.length || !!confirm" @click="page++">下一页</button>
+        <button class="btn btn-mini" data-testid="trash-next" :disabled="(page+1)*perPage >= filtered.length || locked" @click="page++">下一页</button>
       </div>
     </template>
   </WorkflowDialog>
@@ -185,6 +230,10 @@ p { margin:5px 0 0; font-size:12px }
 .preferences,.confirm { padding:12px 14px; margin-top:14px; background:var(--paper); border-radius:10px }
 label { font-weight:600; display:flex; align-items:center; gap:6px; cursor:pointer }
 .toolbar { margin:14px 0 6px }
+.batch { flex-wrap:wrap; justify-content:flex-start; font-size:12px; padding:8px; background:var(--paper); border-radius:8px }
+.batch span { margin-right:auto; color:var(--ink-2); font-variant-numeric:tabular-nums }
+input[type=checkbox] { width:16px; height:16px; flex:none; accent-color:var(--cinnabar); cursor:pointer }
+.picked { background:var(--cinnabar-soft) }
 .entries { max-height:42vh; overflow:auto }
 article { border-top:1px solid var(--line); padding:12px 0 }
 article>div { flex:1; overflow-wrap:anywhere }

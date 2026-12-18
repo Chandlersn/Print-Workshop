@@ -119,7 +119,7 @@ contextBridge.exposeInMainWorld('printpress', {
   deleteRow: (datasetId, rowIndex) => invoke('dataset:deleteRow', { datasetId, rowIndex }),
   setColumnPrint: (datasetId, key, printOn) =>
     invoke('dataset:setColumnPrint', { datasetId, key, printOn }),
-  fieldCatalog: (id, includeSample) => includeSample === true ? invoke('catalog:fields', id, true) : invoke('catalog:fields', id),
+  fieldCatalog: (id, includeSample, start) => includeSample === true ? invoke('catalog:fields', id, true, start) : invoke('catalog:fields', id),
 
   importPhotoFolder: (payload) => invoke('photo:importDialog', payload),
   commitPhotoFolder: (token, taskId) => invoke('photo:commitSelection', { token, taskId }),
@@ -240,7 +240,8 @@ contextBridge.exposeInMainWorld('printpress', {
   },
 
   // 打印历史
-  listJobs: () => invoke('job:list'),
+  listJobs: (options) => invoke('job:list', options),
   openSnapshot: (jobId) => invoke('job:openSnapshot', jobId),
   deleteJob: (jobId) => invoke('job:delete', jobId),
+  deleteJobs: (ids) => invoke('job:deleteBatch', { ids }),
 })

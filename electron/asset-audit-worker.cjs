@@ -85,14 +85,4 @@ async function audit(fullCheck = true) {
   return { completedAt: new Date().toISOString(), fullCheck, complete: issues.length === 0, ...stats, assets, groups: duplicates, theoreticalBytes: duplicates.reduce((sum, item) => sum + item.theoreticalBytes, 0), issues, missingReferences, noKnownReferences, printJobCount: referenceResult.printJobCount }
 }
 if (parentPort && workerData?.audit) audit(workerData.fullCheck).then(report => send({ phase: 'completed', report })).catch(() => send({ phase: 'failed', reason: '扫描失败，请重新尝试' }))
-if (parentPort && workerData?.operation) {
-  const { operation, options } = workerData
-  try {
-    const library = require('./asset-library.cjs')
-    if (operation === 'trashReminder') send({ value: require('./asset-reminder.cjs').report(options) })
-    else if (operation === 'usage') send({ value: library.resourceUsage(options) })
-    else if (operation === 'orphans') send({ value: library.scanOrphans(options) })
-    else if (operation === 'verify') send({ value: require('./asset-cleanup.cjs').verify(options.hashes, options.fingerprints) })
-  } catch (error) { send({ error: error.message }) }
-}
 module.exports = { audit }

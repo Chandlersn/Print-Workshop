@@ -10,24 +10,20 @@
  * - 无论范围大小，每一次出片都留痕（createJob 记录 scope）；
  * - 但数据集级「已打」状态只由全量出片回写——判定依据 scope.partial，回写动作在 ipc 层。
  */
-const path = require('path')
-const fs = require('fs')
 const crypto = require('crypto')
-const { loadJson, saveJson, resolveInsideDataDir } = require('./store.cjs')
+const history = require('./print-history.cjs')
+const { rowDigest } = history
+const { historyScope, reprintCandidates } = require('./reprint.cjs')
 const { toUserMessage } = require('./user-error.cjs')
 const dataset = require('./dataset.cjs')
 const templates = require('./templates.cjs')
 const renderEngine = require('./render-engine.cjs')
+const reprintContent = require('./reprint-content.cjs')
 const { paperLayout, groupRows } = require('./output-plan.cjs')
 const { estimatePdfBytes, planDerivatives, OUTPUT_DPI_VALUES } = require('./output-dpi.cjs')
 const { isPlaceholder } = require('./placeholder.cjs')
-const { normalizeFormat, normalizeQuality } = require('./export-formats.cjs')
 const { fitField, usesFit } = require('./field-fit.cjs')
 const { fieldDirection, graphemes } = require('./field-text.cjs')
-
-const DATA_DIR = process.env.PRINTPRESS_DATA_DIR
-const ARCHIVE_ROOT = path.join(DATA_DIR, 'archive')
-const JOBS_STORE = 'print-jobs'
 
 function isEmpty(v) {
   return v === null || v === undefined || String(v).trim() === ''
@@ -208,19 +204,13 @@ async function photoPreflight(datasetId, templateId, rows, { previewEstimates = 
 function prepareRecordDesigns(template, ds, indexes, rows, photos, variants, base, options) {
   if (!variants.size) return base
   const outputs = new Map(), byRecord = new Map(), css = [base.css || ''], fonts = new Set(base.fontFamilies || [])
-  const photoOverrides = new Map()
-  for (const entry of loadJson('photo-overrides', { expect:'array' }) || []) {
-    if (entry.datasetId !== ds.id || entry.templateId !== template.id) continue
-    if (!photoOverrides.has(entry.rowId)) photoOverrides.set(entry.rowId, [])
-    photoOverrides.get(entry.rowId).push(entry)
-  }
   for (let i = 0; i < rows.length; i++) {
     const item = variants.get(ds.recordIds[indexes[i]])
     if (!item) continue
     const ref = item.entry.designRef, key = `${ref.id}:${ref.revision}`
     if (!outputs.has(key)) {
       const row = rows[i], values = photos.byRecord.get(row) || {}, ids = [...new Set(Object.values(values).filter(id => typeof id === 'string'))]
-      const styles = require('./record-designs.cjs').filteredPhotoStyles(item.entry, photos.overrides?.get(row), photoOverrides.get(item.entry.rowId) || [])
+      const styles = photos.overrides?.get(row)
       const ownPhotos = { byRecord:new Map([[row, values]]), assets:ids, geometry:photos.geometry, overrides:new Map([[row, styles]]) }
       const variant = renderEngine.prepareTemplateDesign({ ...template, background:null, backgroundDesign:ref }, ownPhotos, { ...options, classPrefix:`${options.classPrefix || 'print'}-individual-${outputs.size}` })
       outputs.set(key, variant); css.push(variant.css || '')
@@ -472,14 +462,11 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
   const side = mirror ? 'back' : back ? 'front' : null
   const renderedIndexes = scope.rowIndexes || list.map((_, index) => index)
   const pageCount = layout.enabled ? Math.ceil(list.length / layout.perPage) : list.length
-  const doc = renderEngine.resolveTemplateDesign(tpl)
-  const variants = require('./record-designs.cjs').forRows(ds, tpl, renderedIndexes)
-  const photoColumns = [...new Set([doc, ...[...variants.values()].map(item => item.design)].flatMap(design => (design?.layers || []).filter(layer => layer.variable && layer.visible && !layer.editorOnly).map(layer => layer.bindColumn)))]
-  const needsPhoto = new Set(renderedIndexes.filter(index => (variants.get(ds.recordIds[index])?.design || doc)?.layers.some(layer => layer.variable && layer.visible && !layer.editorOnly)))
+  const inputs = reprintContent.inputs(ds, tpl, list, renderedIndexes)
+  const { doc, variants, photoColumns, needsPhoto, photos } = inputs
   if (tpl.overprint && requirePrintableFields && !needsPhoto.size && !tpl.fields?.some(field => field.column || field.key)) {
     throw new Error('套打没有可输出的内容，请添加名单字段或变量照片，或在模板中取消预印纸套打')
   }
-  const photos = require('./photo-library.cjs').prepareRows(ds.id, photoColumns, list, scope.rowIndexes, { templateId: tpl.id, needsPhoto })
   const classPrefix = mirror ? 'print-back' : undefined
   const designOptions = { outputDpi, encodeDerivatives, classPrefix }
   const baseDesign = renderEngine.prepareTemplateDesign(tpl, photos, designOptions)
@@ -540,7 +527,9 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
   const assets = () => [...new Set([tpl.background, ...photos.assets,
     ...[doc, ...[...variants.values()].map(item => item.design)].flatMap(d => Object.keys(d?.assets || {})),
     ...(back?.usedAssets || [])])]
+  const content = (forImages || forBatches) && reprintContent.fingerprints(ds, tpl, renderedIndexes, inputs)
   if (mirror) return {
+    content,
     archive: renderEngine.prepareHtmlRenderer(tpl, { withToolbar: true, preparedDesign: archiveDesign, printOffset, side, mirror })(list),
     render: (start, end) => baseRenderer(list.slice(start, end)),
     photoAssets: photos.assets, usedAssets: assets(), templateName: tpl.name }
@@ -584,7 +573,8 @@ function buildBatchHtml(datasetId, templateId, rows, { range, previewPage, outpu
     page: { id: spec.id, name: spec.name, w: spec.w, h: spec.h },
     scope: scopeInfo(scope.selection, ds.rows.length),
     selection: scope.selection,
-    historyRows: (forImages || forBatches) ? renderedIndexes.map(i => [ds.recordIds[i], rowDigest(ds.rows[i])]) : undefined,
+    historyRows: content ? renderedIndexes.map((i, n) => [ds.recordIds[i], rowDigest(ds.rows[i]), content[n],
+      ...(back ? [back.content[n]] : [])]) : undefined,
     selectionIds: scope.selection === null ? null : scope.selection.map(index => ds.recordIds[index]),
   }
 }
@@ -618,278 +608,21 @@ function sanitizeFilename(name) {
   return safe.slice(0, 80).replace(/[\ud800-\udbff]$/, '').replace(/[. ]+$/, '') || '未命名'
 }
 
-function archiveDirectoryForJob(job) {
-  if (!job || !job.snapshot) return null
-  const parts = typeof job.snapshot === 'string' ? job.snapshot.split('/') : []
-  if (!/^job_[a-zA-Z0-9_-]+$/.test(String(job.id))
-      || parts.length !== 4 || parts[0] !== 'archive'
-      || !/^\d{4}-(0[1-9]|1[0-2])$/.test(parts[1])
-      || parts[2] !== job.id || parts[3] !== 'snapshot.html') {
-    throw new Error('归档路径异常，保留归档文件')
-  }
-  const dir = resolveInsideDataDir(parts.slice(0, 3).join('/'))
-  for (let i = 1; i <= 3; i++) {
-    const part = resolveInsideDataDir(parts.slice(0, i).join('/'))
-    let stat
-    try { stat = fs.lstatSync(part) } catch (err) { if (err.code === 'ENOENT') continue; throw err }
-    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('归档目录异常，保留归档文件')
-  }
-  return dir
-}
-
-function removeArchiveDirectory(job) {
-  const dir = archiveDirectoryForJob(job)
-  if (!dir || !fs.existsSync(dir)) return false
-  fs.rmSync(dir, { recursive: true, force: true })
-  if (fs.existsSync(dir)) throw new Error('归档目录仍存在')
-  try { fs.rmdirSync(path.dirname(dir)) } catch { /* keep a non-empty month directory */ }
-  return true
-}
-
-/**
- * 留痕：快照 HTML 写入 archive/年-月/<jobId>/snapshot.html，
- * 任务元数据原子写入 print-jobs 存储。
- * 范围字段：partial 标记部分出片（供 UI 标注「部分 N/总」并与全量区分），
- * selection 仅在部分出片时落盘（全量为 null，避免冗余）。
- */
-function createJob({ templateId, templateName, datasetId, datasetName, mode, bundle, duplex, groupBy, trial, printOffset, recordCount, totalRows, partial, selection, selectionIds, historyRows, usedAssets, snapshotHtml, photoAssets = [], status, detail, imageNameFields, outputDpi, imageFormat, imageQuality, completedCount }) {
-  const imageKind = mode === 'images' ? normalizeFormat(imageFormat) : null
-  const quality = imageKind ? normalizeQuality(imageQuality, imageKind) : null
-  const now = new Date()
-  const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-  const jobId = `job_${now.getTime().toString(36)}${crypto.randomBytes(3).toString('hex')}`
-  // 取消态（点了打印又取消）不落盘快照：无意义且占空间，仅留历史痕迹（状态标「取消」）。
-  // 仅 ok / failed 这类「真正出片过」的历史才产出可回看的归档快照。
-  const isCanceled = status === 'canceled'
-  const snapshotRel = isCanceled ? null : `archive/${month}/${jobId}/snapshot.html`
-
-  const isPartial = Boolean(partial)
-  const job = {
-    id: jobId,
-    createdAt: now.toISOString(),
-    templateId: templateId || '', // 供一键重打定位
-    templateName: templateName || '',
-    datasetId: datasetId || '',
-    datasetName: datasetName || '',
-    mode: mode || 'pdf', // 'pdf' | 'print' | 'images'
-    ...(mode === 'pdf' && bundle ? { bundle } : {}),
-    ...(duplex && { duplex }),
-    ...(groupBy && { groupBy }),
-    ...(mode === 'print' && trial === true ? { trial: true } : {}),
-    ...(mode === 'print' && printOffset ? { printOffset: { x: printOffset.x, y: printOffset.y } } : {}),
-    recordCount: recordCount || 0,
-    totalRows: Number(totalRows) || recordCount || 0,
-    partial: isPartial,
-    selection: isPartial && Array.isArray(selection) ? selection : null,
-    selectionIds: isPartial && Array.isArray(selectionIds) ? selectionIds : (isCanceled && historyRows ? historyRows.map(([id]) => id) : null),
-    ...(snapshotRel && historyRows ? { scopeDigest: rowDigest(historyRows) } : {}),
-    status: status || 'ok', // 'ok' | 'failed' | 'canceled'
-    detail: detail || '',
-    snapshot: snapshotRel,
-    ...(mode === 'images' ? {
-      imageNameFields: Array.isArray(imageNameFields) ? imageNameFields.slice(0, 2) : [],
-      outputDpi: Number(outputDpi) || 300,
-      imageFormat: imageKind,
-      imageQuality: quality,
-      completedCount: Number(completedCount) || 0,
-    } : {}),
-  }
-  const prev = loadJson(JOBS_STORE, { expect: 'array' }) || []
-  // 保留最近约 200 条，边界上的联合任务整组保留。历史无上限会让索引膨胀（实测 60 条
-  // 带 5000 行 selection 即 3.4MB），而 listJobs 每次都要全量解析，久了会卡主进程。
-  // 达到留存上限时，在新索引与恢复备份同步后清理已淘汰任务的归档目录。
-  const all = [job, ...prev]
-  let limit = 200
-  const boundary = all[limit - 1]?.bundle?.id
-  while (boundary && all[limit]?.bundle?.id === boundary) limit++
-  const next = all.slice(0, limit)
-  const evicted = all.slice(limit)
-  // 先读通索引，再独占创建本次目录。写照片、快照或索引失败时只回收本次创建的文件。
-  const jobDir = archiveDirectoryForJob(job)
-  let owned = false
-  try {
-    if (jobDir) {
-      fs.mkdirSync(path.dirname(jobDir), { recursive: true })
-      fs.mkdirSync(jobDir)
-      owned = true
-      if (job.scopeDigest) fs.writeFileSync(path.join(jobDir, 'scope.json'), JSON.stringify(historyRows), { flag: 'wx' })
-      // Photo copies already carry their hashes. Record the remaining design
-      // assets outside the history index, without retaining another bitmap.
-      if (job.status === 'ok' && Array.isArray(usedAssets)) {
-        const photos = new Set(photoAssets)
-        const ids = [...new Set(usedAssets.filter(id => typeof id === 'string' && /^asset_[a-f0-9]{64}$/.test(id) && !photos.has(id)))]
-        if (ids.length) {
-          job.assetsDigest = rowDigest(ids)
-          fs.writeFileSync(path.join(jobDir, 'assets.json'), JSON.stringify(ids), { flag: 'wx' })
-        }
-      }
-      const snapshot = require('./photo-output.cjs').archivePhotos(jobDir, snapshotHtml || '', photoAssets)
-      fs.writeFileSync(path.join(jobDir, 'snapshot.html'), snapshot, { flag: 'wx' })
-    }
-    saveJson(JOBS_STORE, next)
-  } catch (err) {
-    if (owned) {
-      try { removeArchiveDirectory(job) } catch (cleanupError) { console.warn('[print] 未完成的归档清理失败', cleanupError) }
-    }
-    throw err
-  }
-  if (job.status === 'ok' && usedAssets) require('./asset-reminder.cjs').record(usedAssets)
-  const retentionCleanup = { evicted: evicted.length, removedArchives: 0, retainedArchives: 0, backupUpdated: null }
-  if (evicted.length) {
-    try {
-      fs.copyFileSync(path.join(DATA_DIR, `${JOBS_STORE}.json`), path.join(DATA_DIR, `${JOBS_STORE}.json.bak`))
-      retentionCleanup.backupUpdated = true
-    } catch { retentionCleanup.backupUpdated = false }
-    if (retentionCleanup.backupUpdated) {
-      for (const oldJob of evicted) {
-        if (!oldJob.snapshot) continue
-        if (next.some(item => item.id === oldJob.id || item.snapshot === oldJob.snapshot)) {
-          retentionCleanup.retainedArchives++
-          continue
-        }
-        try {
-          if (removeArchiveDirectory(oldJob)) retentionCleanup.removedArchives++
-        } catch {
-          retentionCleanup.retainedArchives++
-        }
-      }
-    } else retentionCleanup.retainedArchives = evicted.filter(item => item.snapshot).length
-  }
-  return { ...job, retentionCleanup }
-}
-
-function rowDigest(value) {
-  return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')
-}
-
-// Keep per-row hashes out of the history index. Never infer identities from positions.
-function readHistoryRows(job) {
-  if (!job?.scopeDigest || !job.snapshot) throw new Error('缺少人员范围存档，请手动选择打印行')
-  const file = path.join(archiveDirectoryForJob(job), 'scope.json')
-  if (!fs.lstatSync(file).isFile()) throw new Error('历史范围文件异常')
-  const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
-  if (!Array.isArray(saved) || saved.length !== job.recordCount || rowDigest(saved) !== job.scopeDigest ||
-      saved.some(row => !Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' ||
-        !row[0] || typeof row[1] !== 'string' || !/^[a-f0-9]{64}$/.test(row[1])) ||
-      new Map(saved).size !== saved.length) throw new Error('历史人员范围校验失败')
-  return saved
-}
-
-function historyScope(id, changesOnly) {
-  const job = listJobs().find(item => item.id === id)
-  const saved = readHistoryRows(job)
-  if (!changesOnly) return saved.map(([key]) => key)
-  const ds = dataset.getDataset(job.datasetId)
-  const previous = new Map(saved)
-  return ds.recordIds.filter((key, i) => previous.has(key) ? previous.get(key) !== rowDigest(ds.rows[i]) : !job.partial)
-}
-
-// 从新到旧按人员合并部分任务，避免一次补打覆盖先前整批的记录。
-function reprintCandidates({ datasetId, templateId, mode }) {
-  const ds = dataset.getDataset(datasetId)
-  if (templates.getTemplate(templateId).datasetId !== ds.id) throw Error('模板关联的名单已变化')
-  if (!['print', 'pdf', 'images', 'all'].includes(mode)) throw Error('请选择需要核对的出片方式')
-  const current = new Set(ds.recordIds), previous = new Map()
-  let checked = 0, skipped = 0
-  for (const job of listJobs()) {
-    if (job.datasetId !== ds.id || job.trial || (mode !== 'all' && mode !== job.mode) ||
-        (job.templateId !== templateId && job.duplex?.backTemplateId !== templateId)) continue
-    if (job.status !== 'ok' && !(job.mode === 'images' && job.completedCount > 0)) continue
-    let saved
-    try {
-      // 取消的逐张导出保留了人员 ID 和已完成数，没有可比较的行摘要。
-      saved = job.status === 'canceled' ? job.selectionIds.map(id => [id, null]) : readHistoryRows(job)
-      if (job.status !== 'ok') saved = saved.slice(0, job.completedCount)
-    } catch { skipped++; continue }
-    for (const [id, digest] of saved) {
-      if (current.has(id) && !previous.has(id)) previous.set(id, digest)
-    }
-    checked++
-    if (previous.size === current.size) break
-  }
-  const missing = [], changed = [], uncertain = []
-  ds.recordIds.forEach((id, i) => {
-    if (!previous.has(id)) missing.push(id)
-    else if (!previous.get(id)) uncertain.push(id)
-    else if (previous.get(id) !== rowDigest(ds.rows[i])) changed.push(id)
-  })
-  return { missing, changed, uncertain, checked, skipped }
-}
-
-function listJobs() {
-  return loadJson(JOBS_STORE, { expect: 'array' }) || []
-}
-
-/**
- * 留痕记录里的快照相对路径 → 绝对路径（不存在即抛错）。
- * 路径必须过守卫：snapshot 来自可被手工编辑的 JSON，`../` 会读到数据目录外的文件，
- * 且该路径会直接交给 BrowserWindow 渲染。
- */
-function resolveSnapshot(jobId) {
-  const job = listJobs().find((j) => j.id === String(jobId))
-  if (!job) throw new Error(`打印记录已不存在（可能已被删除）`)
-  if (!job.snapshot) throw new Error('该记录没有归档快照（取消的打印不落盘）')
-  const abs = path.join(archiveDirectoryForJob(job), 'snapshot.html')
-  const stat = fs.lstatSync(abs, { throwIfNoEntry: false })
-  if (!stat) throw new Error('归档快照文件已丢失（可能被手动清理），无法查看')
-  if (!stat.isFile()) throw new Error('归档快照文件异常，无法查看')
-  return abs
-}
-
-/**
- * 删除打印任务：元数据移除 + 归档目录清理。
- * 归档目录（archive/<月>/<jobId>/）含 snapshot.html，变量图快照另含 photos/ 原件，
- * 只允许清理该任务自己拥有的目录；清理失败保留记录，允许用户重试。
- * 不删除外部 PDF、共享素材或名单的累计打印状态。
- */
-function deleteJob(jobId) {
-  const jobs = listJobs()
-  // 遍历全部匹配项而非 find 首条：id 意外重复时（外部改过 JSON），
-  // 只清首条目录会让另一条变成无元数据的孤儿快照，永久占盘
-  const matched = jobs.filter((j) => j.id === String(jobId))
-  if (!matched.length) throw new Error(`打印记录已不存在（可能已被删除）`)
-  // 所有路径先验证，再开始删除；被篡改的 snapshot 不得指向其他任务/素材目录。
-  const dirs = new Set()
-  for (const job of matched) {
-    // 取消态没有归档快照（snapshot 为 null），仅删元数据即可
-    if (!job.snapshot) continue
-    dirs.add(archiveDirectoryForJob(job))
-  }
-  for (const jobDir of dirs) {
-    try {
-      fs.rmSync(jobDir, { recursive: true, force: true })
-      if (fs.existsSync(jobDir)) throw new Error('目录仍存在')
-    } catch (err) {
-      // 这句会显示在打印历史的操作反馈上，所以 err.message（可能含路径/errno）不能直接拼（I-48）
-      throw new Error(`归档清理失败，打印记录已保留，可重试：${toUserMessage(err, '文件可能被其他程序占用')}`)
-    }
-    // 空月份目录没有归档内容，只在确实为空时移除。
-    try { fs.rmdirSync(path.dirname(jobDir)) } catch { /* 其他任务或文件仍在，保留 */ }
-  }
-  saveJson(JOBS_STORE, jobs.filter((j) => j.id !== String(jobId)))
-  // saveJson 默认保留上一版；删除后让恢复副本同步，防止损坏恢复时复活已删记录。
-  let backupUpdated = true
-  try {
-    fs.copyFileSync(path.join(DATA_DIR, `${JOBS_STORE}.json`), path.join(DATA_DIR, `${JOBS_STORE}.json.bak`))
-  } catch { backupUpdated = false }
-  return { ok: true, archiveRemoved: true, backupUpdated }
-}
-
 module.exports = {
   validateBatch,
   photoPreflight,
   assertPhotoPreflight,
   buildBatchHtml,
   warmBatchBakes,
-  createJob,
-  listJobs,
-  deleteJob,
-  historyScope, reprintCandidates, readHistoryRows, archiveDirectoryForJob, resolveSnapshot,
+  // 为已有调用保留原入口。新代码可直接依赖历史或补打模块。
+  createJob:history.createJob, listJobs:history.listJobs, deleteJob:history.deleteJob,
+  historyScope, reprintCandidates, readHistoryRows:history.readHistoryRows,
+  archiveDirectoryForJob:history.archiveDirectoryForJob, resolveSnapshot:history.resolveSnapshot,
   sanitizeFilename,
   normalizeSelection,
   resolveScope,
   scopeInfo,
   shouldMarkPrinted,
   planBatches,
-  ARCHIVE_ROOT,
+  ARCHIVE_ROOT:history.ARCHIVE_ROOT,
 }

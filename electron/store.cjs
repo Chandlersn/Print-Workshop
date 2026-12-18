@@ -6,6 +6,7 @@
 const path = require('path')
 const fs = require('fs')
 const { writeFileAtomic } = require('./atomic-write.cjs')
+const readOnly = require('node:worker_threads').workerData?.readOnly === true
 
 const DATA_DIR = process.env.PRINTPRESS_DATA_DIR
 
@@ -88,6 +89,9 @@ function loadJson(name, { expect = null } = {}) {
 
 /** 损坏兜底：留存 .corrupt-<ts> → 试 .bak → 都不行才抛错（宁可报错也不静默清空用户数据） */
 function recoverCorrupt(name, fp, why, expect) {
+  if (readOnly) {
+    throw Object.assign(Error('数据文件需要由主进程复核'), { maintenance:{ type:'recover', name, expect } })
+  }
   const ts = new Date().toISOString().replace(/[:.]/g, '-')
   const corruptPath = `${fp}.corrupt-${ts}`
   try {
@@ -123,6 +127,7 @@ function recoverCorrupt(name, fp, why, expect) {
  * 残留的 .tmp 会一直堆着（实测过 EPERM 抖动）。
  */
 function saveJson(name, value) {
+  if (readOnly) throw Error('后台核对不可修改数据文件')
   const fp = filePath(name)
   assertNoUnrecoveredFile(name, fp)
   // 目录可能不存在（首次写入/测试环境），自足建目录不依赖调用方
@@ -143,4 +148,4 @@ function saveJson(name, value) {
   return { ok: true, path: fp }
 }
 
-module.exports = { loadJson, saveJson, resolveInsideDataDir }
+module.exports = { loadJson, saveJson, resolveInsideDataDir, readOnly }

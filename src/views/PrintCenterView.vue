@@ -25,12 +25,13 @@ defineOptions({ name:'PrintCenterView' })
 
 const datasets = shallowRef([])
 const templates = shallowRef([])
-const jobs = shallowRef([])
+import { usePrintHistory } from '../lib/print-history.js'
 import PreflightDialog from '../components/PreflightDialog.vue'
 import PrintCalibration from '../components/PrintCalibration.vue'
 import TemplateBundle from '../components/TemplateBundle.vue'
 import ProductionTools from '../components/ProductionTools.vue'
 import { hasOutput, jointRosters } from '../lib/review-output.js'
+import { describeOutput, summarizeOutputs } from '../../electron/output-status.cjs'
 
 const props = defineProps({ pendingDraft: Object, draftResult: Object, previewDemo: Boolean, previewRequest: Object })
 const emit = defineEmits(['edit-template', 'result-read', 'demo-read', 'preview-read'])
@@ -42,15 +43,18 @@ const bundleTools = ref(null)
 const bundleRosters = computed(() => jointRosters(templates.value))
 let pendingBundleId = ''
 const productionTools = ref(null)
+const showOutputTools = ref(false)
+const hasOutputTools = computed(() => ready.value && dsDetail.value?.id === selDs.value && boundTpl.value?.datasetId === selDs.value)
 const reviewOpen = ref(false)
 function previewReview(position) {
   reviewOpen.value = false
   previewPage.value = Math.floor(position / (previewInfo.value?.layout?.perPage || 1))
 }
 const historyOpen = ref(false)
-const selectedJobIds = ref(new Set())
-const historyDeleting = ref(false)
-const allHistorySelected = computed(() => jobs.value.length > 0 && selectedJobIds.value.size === jobs.value.length)
+const comparingJob = ref('')
+let historyRead = 0
+const { jobs, refreshJobs, historyLoading, selectedJobIds, allHistorySelected, historyDeleting,
+  pendingDelete, toggleHistoryJob, toggleAllHistory, deleteJob, deleteSelectedJobs, confirmDelete } = usePrintHistory(say, fmtTime)
 const selDs = ref('')
 const selTpl = ref('')
 const previewHtml = ref('')
@@ -250,32 +254,12 @@ function applyCalibration(offset) {
   else syncPreviewOffset(false)
 }
 
-// 当前数据集的打印统计（从历史留痕聚合）：对照工作簿，遗漏一眼可辨
+const outputHistory = computed(() => summarizeOutputs(jobs.value))
 const dsPrintStats = computed(() => {
-  if (!selDs.value) return null
-  const ds = datasets.value.find((d) => d.id === selDs.value)
+  const ds = datasets.value.find(d => d.id === selDs.value)
   if (!ds) return null
-  const seen = new Set()
-  const mine = []
-  for (const j of jobs.value) {
-    if (j.datasetId !== selDs.value || j.status !== 'ok' || j.trial) continue
-    if (!j.bundle) { mine.push(j); continue }
-    if (seen.has(j.bundle.id)) continue
-    seen.add(j.bundle.id)
-    mine.push({ createdAt: j.createdAt, partial: j.bundle.covered < j.totalRows, recordCount: j.bundle.copies })
-  }
-  // 主口径只算全量出片（与数据页侧栏「已打」徽标一致）；补打单独统计，不混进主数字
-  const full = mine.filter((j) => !j.partial)
-  const part = mine.filter((j) => j.partial)
-  return {
-    name: ds.name,
-    rowCount: ds.rowCount,
-    times: full.length,
-    pages: full.reduce((s, j) => s + (j.recordCount || 0), 0),
-    partialTimes: part.length,
-    partialRows: part.reduce((s, j) => s + (j.recordCount || 0), 0),
-    last: mine[0]?.createdAt || '',
-  }
+  const history = outputHistory.value.get(ds.id)
+  return { name:ds.name, rowCount:ds.rowCount, ...history, ...describeOutput(ds, history) }
 })
 /** 模板绑定的数据集已被删除：打印链路走不通，须显式告知出路 */
 const boundDsMissing = computed(() =>
@@ -307,6 +291,35 @@ const dsRowCount = computed(() => dsDetail.value?.rows.length ?? 0)
 const partialScope = computed(() => selRows.value && selRows.value.length !== dsRowCount.value)
 const scopeLabel = computed(() =>
   (selRows.value ? `已选 ${selRows.value.length} / ${dsRowCount.value} 行` : `全部 ${dsRowCount.value} 行`))
+
+// 不打断预览。真正输出前只核对一次保留下来的跨名单选行。
+const retainedScope = computed(() => !!selRowsMeta.value && !!currentRoster.value && currentRoster.value.id !== selDs.value)
+const pendingOutput = shallowRef(null)
+function checkRetainedOutput(action, proceed, params) {
+  if (!retainedScope.value) return false
+  if (pendingOutput.value || !dsDetail.value || dsDetail.value.id !== selDs.value) return true
+  const target = dsDetail.value
+  const ids = selRowsMeta.value
+  const source = currentRoster.value
+  const template = selTpl.value
+  const names = selRows.value.slice(0, 3).map(i => rowPreview(target.rows[i] || {}).slice(0, 45)).join('、')
+  const label = { print:'打印', trial:'试打', pdf:'导出 PDF', images:'导出图片' }[action]
+  const note = params?.templateParts ? '联合 PDF 将按刚才核对的模板及人员范围导出。'
+    : `模板「${boundTpl.value?.name}」，${scopeLabel.value}。${names ? '\n选中记录示例：' + names : ''}`
+  pendingOutput.value = {
+    label, message:`数据页当前是「${source.name}」（${source.rowCount} 行）。\n本次${label}使用另一份名单「${target.name}」（${target.rows.length} 行）。\n${note}`,
+    confirm() {
+      pendingOutput.value = null
+      if (!printActive || ids !== selRowsMeta.value || template !== selTpl.value || target !== dsDetail.value ||
+          source.id !== currentRoster.value?.id || scopeNeedsReview.value) {
+        say('名单或打印范围已变化，请重新核对。', true)
+        return
+      }
+      proceed()
+    },
+  }
+  return true
+}
 
 /**
  * 搜索命中行（匹配任一列的值，大小写不敏感）。
@@ -535,12 +548,6 @@ function say(msg, persistent = false) {
   toastTimer = persistent ? null : setTimeout(dismissToast, 6000)
 }
 
-watch(jobs, items => {
-  if (!selectedJobIds.value.size) return
-  const valid = new Set(items.map(job => job.id))
-  for (const id of selectedJobIds.value) if (!valid.has(id)) selectedJobIds.value.delete(id)
-})
-
 function selectRosterPreview(template) {
   pendingPreview.value = null
   const sameDataset = selDs.value === template.datasetId
@@ -610,11 +617,13 @@ function startRosterPreview({ datasetId, templateId }) {
 
 async function refreshAll(request = null) {
   const token = activation
-  // 三份清单彼此独立。等名单和模板都返回再切换选择，避免模板提前显示而找不到名单。
+  // 历史可能需要解析大型旧索引。预览仅等待名单和模板。
+  refreshJobs().catch(err => {
+    if (token === activation) say('打印历史读取失败。' + toUserMessage(err), true)
+  })
   const lists = [
     [datasets, '数据集清单', () => window.printpress.listDatasets()],
     [templates, '模板清单', () => window.printpress.listTemplates()],
-    [jobs, '打印历史', () => window.printpress.listJobs()],
   ]
   const results = await Promise.allSettled(lists.map(async ([,, load]) => load()))
   if (token !== activation) return
@@ -1130,12 +1139,13 @@ watch([selDs, selTpl, selRows], () => {
 watch(outputDpi, () => rebuildPreview())
 watch(previewPage, () => { photoEditSeq++; photoEdit.value = null; photoDrag = null; photoInteraction.value = false; rebuildPreview() })
 
-async function exportIndividualImages() {
+async function exportIndividualImages(confirmed = false) {
   if (!ready.value || busy.value || mismatched.value || scopeNeedsReview.value) return
   if (!imageNameField1.value || !imageNameField2.value || imageNameField1.value === imageNameField2.value) {
     say('请选择两个不同的数据字段作为图片名称')
     return
   }
+  if (confirmed !== true && checkRetainedOutput('images', () => exportIndividualImages(true))) return
   busy.value = true
   outputRecordWarning.value = ''
   try {
@@ -1166,14 +1176,15 @@ async function exportIndividualImages() {
     busy.value = false
   }
   try {
-    jobs.value = await window.printpress.listJobs()
+    await refreshJobs()
     datasets.value = await window.printpress.listDatasets()
   } catch (err) { console.warn('[打印中心] 刷新图片导出记录失败', err) }
 }
 
 /** 校验 → 有空值先弹窗（可中断可放行），字段缺失不可放行；无问题直接执行 */
-async function runAction(action) {
+async function runAction(action, confirmed = false) {
   if (!ready.value || busy.value || mismatched.value || scopeNeedsReview.value) return
+  if (!confirmed && checkRetainedOutput(action, () => runAction(action, true))) return
   busy.value = true
   try {
     const photo = await actionPhotoPreflight(action)
@@ -1311,8 +1322,9 @@ async function createOutputTemplate(kind, mode) {
   finally { busy.value = false }
 }
 
-async function outputProduction(action, fingerprint, params) {
+async function outputProduction(action, fingerprint, params, confirmed = false) {
   if (busy.value || !ready.value || scopeNeedsReview.value || photoEditDirty.value) return
+  if (!confirmed && checkRetainedOutput(action, () => outputProduction(action, fingerprint, params, true), params)) return
   busy.value = true
   try { await execute(action, fingerprint, params) }
   finally { busy.value = false }
@@ -1341,7 +1353,7 @@ async function execute(action, preflightFingerprint, params) {
       if (action === 'trial') payload.trial = true
       const r = await window.printpress.printSend(payload)
       outputRecordWarning.value = r.recordWarning || ''
-      if (r.ok) say(`${action === 'trial' ? '已提交试打 1 页，未标记整批已打印' : payload.duplex ? '双面任务已发送打印机' : '已发送打印机'}${outputResultText(r.output)}`, true)
+      if (r.ok) say(`${action === 'trial' ? '已提交试打 1 页，不计入整批出片' : payload.duplex ? '已提交双面打印任务' : '已提交打印任务'}${outputResultText(r.output)}`, true)
       // Chromium 的 print 回调给的是英文（'Print job canceled' / 'Invalid printer settings'），
       // 不能直接贴给用户；给一个贴合场景的兜底（I-48）
       else if (r.canceled) say('已取消打印')
@@ -1357,7 +1369,7 @@ async function execute(action, preflightFingerprint, params) {
   // 就会变成未处理的 rejection，顶掉上面刚报给用户的执行结果——
   // 用户看到「没反应」，而实际纸已经打了或导出已经完成了。
   try {
-    jobs.value = await window.printpress.listJobs()
+    await refreshJobs()
     datasets.value = await window.printpress.listDatasets()
   } catch (err) {
     console.warn('[打印中心] 刷新清单失败', err)
@@ -1372,50 +1384,9 @@ async function openSnapshot(jobId) {
   }
 }
 
-// ---- 打印历史管理：删除（应用内确认弹窗） ----
-const pendingDelete = ref(null)
-function toggleHistoryJob(id, event) {
-  if (event.target.checked) selectedJobIds.value.add(id)
-  else selectedJobIds.value.delete(id)
-}
-function toggleAllHistory(event) { selectedJobIds.value = new Set(event.target.checked ? jobs.value.map(job => job.id) : []) }
-function requestDeleteJobs(targets) {
-  if (!targets.length || historyDeleting.value) return
-  const count = targets.length
-  const message = count === 1
-    ? '\u5220\u9664\u6253\u5370\u4efb\u52a1\u300c' + targets[0].templateName + ' × ' + targets[0].recordCount + ' \u4efd\uff08' + fmtTime(targets[0].createdAt) + '\uff09\u300d\uff1f\n\u5f52\u6863\u5feb\u7167\u53ca\u5f52\u6863\u7167\u7247\u526f\u672c\u5c06\u4e00\u5e76\u5220\u9664\uff0c\u4e14\u65e0\u6cd5\u6062\u590d\u3002\u5df2\u5bfc\u51fa\u7684 PDF/PNG\u3001\u7167\u7247\u5e93\u539f\u4ef6\u548c\u540d\u5355\u6253\u5370\u72b6\u6001\u4f1a\u4fdd\u7559\u3002'
-    : '\u786e\u5b9a\u5220\u9664\u9009\u4e2d\u7684 ' + count + ' \u6761\u6253\u5370\u5386\u53f2\u8bb0\u5f55\u5417\uff1f\n\u6bcf\u6761\u8bb0\u5f55\u7684\u5f52\u6863\u5feb\u7167\u53ca\u5f52\u6863\u7167\u7247\u526f\u672c\u5c06\u4e00\u5e76\u5220\u9664\uff0c\u4e14\u65e0\u6cd5\u6062\u590d\u3002\u5df2\u5bfc\u51fa\u7684 PDF/PNG\u3001\u7167\u7247\u5e93\u539f\u4ef6\u548c\u540d\u5355\u6253\u5370\u72b6\u6001\u4f1a\u4fdd\u7559\u3002'
-  pendingDelete.value = { jobs: targets, message }
-}
-function deleteJob(job) { requestDeleteJobs([job]) }
-function deleteSelectedJobs() { requestDeleteJobs(jobs.value.filter(job => selectedJobIds.value.has(job.id))) }
-async function confirmDelete() {
-  const request = pendingDelete.value
-  if (!request || historyDeleting.value) return
-  pendingDelete.value = null; historyDeleting.value = true
-  let deleted = 0, archiveWarnings = 0, backupWarnings = 0
-  const failures = []
-  try {
-    for (const job of request.jobs) {
-      try {
-        const result = await window.printpress.deleteJob(job.id)
-        deleted++
-        if (result.archiveRemoved === false) archiveWarnings++
-        if (result.backupUpdated === false) backupWarnings++
-      } catch (err) { failures.push(toUserMessage(err)) }
-    }
-    jobs.value = await window.printpress.listJobs()
-    if (failures.length) say('\u5df2\u5220\u9664 ' + deleted + ' \u6761\uff0c\u5931\u8d25 ' + failures.length + ' \u6761\uff1a' + failures[0])
-    else if (archiveWarnings) say('\u5df2\u5220\u9664 ' + deleted + ' \u6761\u8bb0\u5f55\uff0c\u4f46\u6709 ' + archiveWarnings + ' \u4e2a\u5f52\u6863\u76ee\u5f55\u672a\u6e05\u7406\u5b8c\u6210\u3002')
-    else if (backupWarnings) say('\u5df2\u5220\u9664 ' + deleted + ' \u6761\u8bb0\u5f55\uff0c\u5386\u53f2\u6062\u590d\u526f\u672c\u66f4\u65b0\u5931\u8d25\u3002')
-    else say('\u5df2\u5220\u9664 ' + deleted + ' \u6761\u6253\u5370\u5386\u53f2\u8bb0\u5f55\u53ca\u5bf9\u5e94\u5f52\u6863\u4ef6\u3002')
-  } catch (err) { say('\u5237\u65b0\u5386\u53f2\u8bb0\u5f55\u5931\u8d25\uff1a' + toUserMessage(err)) }
-  finally { historyDeleting.value = false }
-}
-
 const pending = ref([])
 watch(historyOpen, async open => {
-  if (!open) return
+  if (!open) { historyRead++; comparingJob.value = ''; return }
   try { pending.value = await window.printpress.pendingImages() }
   catch (err) { say(toUserMessage(err)) }
 })
@@ -1436,7 +1407,7 @@ async function resumeImages(item) {
     cancelRequested.value = false
     busy.value = false
     try {
-      jobs.value = await window.printpress.listJobs()
+      await refreshJobs()
       datasets.value = await window.printpress.listDatasets()
     } catch (err) { console.warn('[打印中心] 刷新续出记录失败', err) }
   }
@@ -1452,14 +1423,15 @@ function selectChanged(ids, smart = false) {
   const changes = resolveReprintScope({ partial: true, selectionIds: ids }, dsDetail.value?.recordIds)
   if (!ids?.length || changes.reason) {
     say(!ids?.length ? '没有新增或修改的记录' : changes.reason)
-    return
+    return false
   }
   setScope(changes.rows)
   say('已选中 ' + changes.rows.length + (smart ? ' 名补打人员' : ' 条新增或修改的记录') + '，请预览后出片')
+  return true
 }
 
 async function reprint(job, changesOnly = false) {
-  if (busy.value || photoEditBusy.value) return
+  if (busy.value || photoEditBusy.value || comparingJob.value || historyDeleting.value) return
   if (photoEditDirty.value) { say('请先保存或撤销当前照片调整'); return }
   if (!templates.value.some((t) => t.id === job.templateId)) {
     say('原模板已删除，无法重打')
@@ -1475,11 +1447,18 @@ async function reprint(job, changesOnly = false) {
     say('原模板已换绑到其他名单，无法安全补打这条历史记录')
     return
   }
-  let selectionIds = job.selectionIds
-  if (job.scopeDigest) {
-    try { selectionIds = await window.printpress.historyScope({ id: job.id, changesOnly }) }
-    catch (err) { say(toUserMessage(err)); return }
-    if (changesOnly && !selectionIds.length) { say('名单没有新增或修改的记录'); return }
+  let selectionIds
+  if (job.scopeDigest || job.hasSelectionIds) {
+    const seq = ++historyRead
+    comparingJob.value = job.id
+    try { selectionIds = await window.printpress.historyScope({ id: job.id, changesOnly, allowLegacy:true }) }
+    catch (err) { if (seq === historyRead) say(toUserMessage(err)); return }
+    finally { if (seq === historyRead) comparingJob.value = '' }
+    if (seq !== historyRead || !historyOpen.value || !printActive || busy.value || !jobs.value.some(item => item.id === job.id)) return
+    if (changesOnly && !selectionIds.length) {
+      say(job.contentVersion ? '没有新增人员或内容变更' : '名单没有变更，旧版照片和版式请手动核对')
+      return
+    }
   }
   historyOpen.value = false
   selTpl.value = job.templateId
@@ -1489,7 +1468,14 @@ async function reprint(job, changesOnly = false) {
   if (selTpl.value !== job.templateId || selDs.value !== datasetId) return
   if (dsDetail.value?.id !== datasetId) { say('无法读取原名单，请重新选择'); return }
   // Resolve against the exact same record IDs that setScope will capture.
-  if (changesOnly) { selectChanged(selectionIds); return }
+  if (changesOnly) {
+    if (!selectChanged(selectionIds)) return
+    if (job.duplex || job.groupBy) {
+      await nextTick()
+      productionTools.value?.open(job.duplex ? 'duplex' : 'groups', job)
+    }
+    return
+  }
   const resolved = resolveReprintScope({ ...job, selectionIds }, dsDetail.value.recordIds)
   if (resolved.reason) {
     setScope(null)
@@ -1593,6 +1579,7 @@ onDeactivated(() => {
     if (!photoIssuesOpen.value) photoPreflight.value = null
   }
   pendingPreview.value = null
+  pendingOutput.value = null
   pendingDetail = null
   window.removeEventListener('pointerdown', onBlankPointerDown, true)
   window.removeEventListener('keydown', onPreviewPageKey)
@@ -1603,7 +1590,10 @@ onDeactivated(() => {
 </script>
 
 <template>
-  <section class="page" :inert="openingPreview || !!pendingPreview">
+  <section class="page" :inert="openingPreview || !!pendingPreview || !!pendingOutput">
+    <ConfirmDialog v-if="pendingOutput" title="确认使用另一份名单？" :danger="false"
+      :message="pendingOutput.message" :confirm-text="'继续' + pendingOutput.label"
+      @confirm="pendingOutput.confirm()" @cancel="pendingOutput = null" />
     <ConfirmDialog v-if="pendingPreview" title="切换到整份名单？" :danger="false"
       :message="`将用「${pendingPreview.name}」预览「${pendingPreview.datasetName}」的全部人员。取消可保留原来的打印范围。`"
       confirm-text="预览全部" @confirm="selectRosterPreview(pendingPreview)" @cancel="cancelRosterPreview" />
@@ -1660,13 +1650,17 @@ onDeactivated(() => {
         :disabled="busy || refreshingRecords || photoEditBusy || photoEditDirty || photoInteraction || showValidate"
         :can-trial="!!previewInfo && !previewLoading && !mismatched && !scopeNeedsReview && pageRecordIndexes.length > 0"
         :page="previewPage + 1" @apply="applyCalibration" @compare="syncPreviewOffset" @invalid="invalidOffset = $event" @trial="runAction('trial')" />
-      <TemplateBundle v-if="ready && dsDetail?.id === selDs && boundTpl?.datasetId === selDs" ref="bundleTools"
+      <button v-if="hasOutputTools" class="btn btn-mini" data-testid="more-output" :aria-expanded="showOutputTools"
+        title="联合 PDF、双面打印、分组 PDF" @click="showOutputTools = !showOutputTools">
+        {{ showOutputTools ? '▾ 收起更多' : '▸ 更多出片' }}
+      </button>
+      <TemplateBundle v-if="hasOutputTools" ref="bundleTools" :show-trigger="showOutputTools"
         :key="selTpl + '/' + selDs" :dataset="dsDetail" :template-id="selTpl" :templates="templates" :rows="selRows"
         :dpi="outputDpi" :pending-draft="!!pendingDraft" @create="createOutputTemplate('bundle', $event)"
         :disabled="busy || refreshingRecords || photoEditBusy || photoEditDirty || photoInteraction || scopeNeedsReview || showValidate"
         @refresh-templates="templates = $event"
         @export="outputProduction('pdf', undefined, { templateId: $event.templateParts[0].templateId, ...$event })" />
-      <ProductionTools v-if="ready && dsDetail?.id === selDs && boundTpl?.datasetId === selDs" ref="productionTools"
+      <ProductionTools v-if="hasOutputTools" ref="productionTools" :show-extra="showOutputTools"
         :key="selTpl + '/' + selDs" :dataset="dsDetail" :template="boundTpl" :templates="templates" :rows="selRows"
         :offset="printOffset" :dpi="outputDpi" :print-disabled="invalidOffset || comparingOffset"
         :pending-draft="!!pendingDraft" @create="createOutputTemplate('duplex', $event)"
@@ -1731,8 +1725,8 @@ onDeactivated(() => {
       </span>
       <span class="scope-note">
         出片范围：{{ scopeLabel }}
-        <strong v-if="partialScope && currentRoster && currentRoster.id !== selDs" class="scope-retained"> · 已保留另一份名单的选行</strong>
-        <template v-if="partialScope">· 不改数据集「已打」状态，仅留痕</template>
+        <strong v-if="retainedScope" class="scope-retained"> · 已保留另一份名单的选行</strong>
+        <template v-if="partialScope"> · 不计入全量出片</template>
       </span>
       <span v-if="photoPreflight" class="scope-note range-count">本次 {{ photoPreflight.recordCount }} 人 · 预计 {{ photoPreflight.pageCount }} 页</span>
       <span v-if="boundTpl?.fixedOnly" class="scope-note">固定底图会为每人重复一份</span>
@@ -1762,12 +1756,9 @@ onDeactivated(() => {
         </template>
       </template>
       <template v-if="dsPrintStats">
-        <span class="det-flag" :class="dsPrintStats.times ? 'st-ok' : 'st-failed'">{{ dsPrintStats.times ? '有记录' : '无记录' }}</span>
         <span class="scope-note" data-testid="print-dataset-stats">
-          「{{ dsPrintStats.name }}」（共 {{ dsPrintStats.rowCount }} 行）：
-          <template v-if="dsPrintStats.times">已打印/导出 {{ dsPrintStats.times }} 次 · 累计 {{ dsPrintStats.pages }} 份 · 最近 {{ fmtTime(dsPrintStats.last) }}</template>
-          <template v-else>尚无全量打印或导出记录——如果这份名单本来就要出片，这里就是遗漏提醒</template>
-          <template v-if="dsPrintStats.partialTimes">（另有补打 {{ dsPrintStats.partialTimes }} 次 · {{ dsPrintStats.partialRows }} 行，不计入全量）</template>
+          「{{ dsPrintStats.name }}」 · <span :class="{ 'scope-retained':dsPrintStats.attention }">{{ dsPrintStats.text }}</span>
+          <template v-if="dsPrintStats.partialTimes"> · 部分出片 {{ dsPrintStats.partialTimes }} 次（{{ dsPrintStats.partialRows }} 行）</template>
         </span>
       </template>
       <details v-if="photoPreflight?.warnings?.length" class="photo-issues" data-testid="print-photo-quality">
@@ -1910,8 +1901,9 @@ onDeactivated(() => {
         <header class="history-head">
           <div>
             <h3 id="history-title" class="modal-title">打印历史</h3>
-            <p class="history-count">共 {{ jobs.length }} 条 已选 {{ selectedJobIds.size }} 条</p>
-            <button class="btn btn-mini job-del" data-testid="history-delete-selected" :disabled="!selectedJobIds.size || historyDeleting" @click="deleteSelectedJobs">删除所选 ({{ selectedJobIds.size }})</button>
+            <p v-if="historyLoading" class="history-count">正在读取历史…</p>
+            <p v-else class="history-count">共 {{ jobs.length }} 条 已选 {{ selectedJobIds.size }} 条</p>
+            <button class="btn btn-mini job-del" data-testid="history-delete-selected" :disabled="!selectedJobIds.size || busy || !!comparingJob || historyDeleting" @click="deleteSelectedJobs">删除所选 ({{ selectedJobIds.size }})</button>
           </div>
           <button class="btn btn-mini" @click="historyOpen = false">关闭</button>
         </header>
@@ -1923,8 +1915,8 @@ onDeactivated(() => {
             <button class="btn btn-mini" v-if="!item.invalid" :disabled="busy || photoEditBusy || photoEditDirty" @click="resumeImages(item)">校验并续出</button>
             <button class="btn btn-mini" :disabled="busy" @click="discardImages(item.id)">移除记录</button>
           </div>
-          <p class="history-count">查看快照可按原版打印。重打使用原人员与当前内容。选变更只勾选名单中修改的记录，原全量任务也包含新增人员。</p>
-          <PagedItems v-if="jobs.length" :items="jobs" v-slot="{ items }">
+          <p class="history-count">「重打」使用原人员与当前内容。「选变更」核对名单、照片和版式，全量任务也包含新增人员。标记「仅名单」的旧记录没有照片和版式摘要。</p>
+          <PagedItems v-if="jobs.length || historyLoading" :items="jobs" v-slot="{ items }">
           <table class="job-table">
             <thead>
               <tr><th class="history-select"><input type="checkbox" aria-label="Select all print history" :checked="allHistorySelected" :disabled="historyDeleting || !jobs.length" @change="toggleAllHistory($event)"></th><th>时间</th><th>模板</th><th>数据集</th><th>方式</th><th>份数</th><th>状态</th><th>操作</th></tr>
@@ -1937,19 +1929,19 @@ onDeactivated(() => {
                 <td>
                   <span v-if="j.trial" class="partial-tag" title="校准试打，不计入正式打印或补打">试打</span>
                   <template v-else>{{ j.mode === 'images' ? `导出 ${j.imageFormat === 'jpeg' ? 'JPG' : String(j.imageFormat || 'png').toUpperCase()}` : (modeLabel[j.mode] || j.mode) }}</template>
-                  <span v-if="j.partial && !j.trial" class="partial-tag" :title="`仅出片 ${j.recordCount} 行，数据集共 ${j.totalRows} 行；不影响「已打」状态`">部分 {{ j.recordCount }}/{{ j.totalRows }}</span>
+                  <span v-if="j.partial && !j.trial" class="partial-tag" title="仅计入部分出片记录">部分 {{ j.recordCount }}/{{ j.totalRows }}</span>
                   <span v-if="j.duplex || j.groupBy" class="partial-tag">{{ j.duplex ? '双面' : '分组' }}</span>
                 </td>
                 <td :title="j.mode === 'images' && j.status !== 'ok' ? `已保存 ${j.completedCount || 0} 张，计划 ${j.recordCount} 张` : ''">
                   <template v-if="j.mode === 'images' && j.status !== 'ok'">{{ j.completedCount || 0 }}/{{ j.recordCount }}</template>
                   <template v-else>{{ j.recordCount }}</template>
                 </td>
-                <td><span class="det-flag" :class="'st-' + j.status">{{ statusLabel[j.status] || j.status }}</span></td>
+                <td><span class="det-flag" :class="'st-' + j.status">{{ j.status === 'ok' && j.mode === 'print' ? '已提交' : statusLabel[j.status] || j.status }}</span></td>
                 <td class="row-actions">
                   <button v-if="j.snapshot" class="btn btn-mini" @click="openSnapshot(j.id)">查看</button>
-                  <button class="btn btn-mini" :disabled="busy" @click="reprint(j)">{{ j.trial ? '恢复试打' : '重打' }}</button>
-                  <button v-if="j.scopeDigest" class="btn btn-mini" :disabled="busy" @click="reprint(j, true)">选变更</button>
-                  <button class="btn btn-mini job-del" @click="deleteJob(j)">删除</button>
+                  <button class="btn btn-mini" :disabled="busy || !!comparingJob || historyDeleting" @click="reprint(j)">{{ j.trial ? '恢复试打' : '重打' }}</button>
+                  <button v-if="j.scopeDigest" class="btn btn-mini" :disabled="busy || !!comparingJob || historyDeleting" @click="reprint(j, true)">{{ comparingJob === j.id ? '核对中…' : j.contentVersion ? '选变更' : '选变更（仅名单）' }}</button>
+                  <button class="btn btn-mini job-del" :disabled="busy || !!comparingJob || historyDeleting" @click="deleteJob(j)">删除</button>
                 </td>
               </tr>
             </tbody>

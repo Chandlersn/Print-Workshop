@@ -83,7 +83,7 @@ function recoverOriginals() {
   for (const job of printJobs) {
     if (!missing.size) break
     if (!job.snapshot) continue
-    const dir = path.join(require('./print.cjs').archiveDirectoryForJob(job), 'photos')
+    const dir = path.join(require('./print-history.cjs').archiveDirectoryForJob(job), 'photos')
     if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue
     for (const file of fs.readdirSync(dir)) {
       const hash = /^([a-f0-9]{64})\.(?:png|jpe?g)$/.exec(file)?.[1]

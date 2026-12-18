@@ -115,5 +115,38 @@ async function main() {
   assert.equal(fs.readFileSync(path.join(active.dir, 'user.pdf'), 'utf8'), 'untouched')
   assert.equal(fs.readFileSync(output, 'utf8'), 'final')
   console.log('PASS 中断任务下一次同目录导出收尾，保留同时进行的任务、成品和未知文件')
+
+  // 同一张图被三次移入回收站，副本有相同哈希但独立 ID。
+  const jpeg=fs.readFileSync(path.join(__dirname,'fixtures/design-portrait.jpg'))
+  for (let i=0;i<3;i++) {
+    const copy=designs.importImageBuffer(jpeg,'test'+i+'.jpg','ephemeral')
+    assert.equal(mod('asset-library').purgeOrphanOriginals([copy.id.slice(6)]).removed,1)
+  }
+  const entries = trash.list(), ids = entries.map(e=>e.id), fingerprints = entries.map(e=>e.fingerprint)
+  const verified = await mod('asset-audit').inspect('verifyTrash',{ids,fingerprints})
+  const manifestPath = path.join(dataDir,'asset-trash',ids[1],'entry.json')
+  const contents = fs.readFileSync(manifestPath,'utf8')
+  fs.writeFileSync(manifestPath,contents+' ')
+  assert.throws(()=>trash.erase(ids,false,false,verified),/变化/)
+  assert.throws(()=>trash.verify(ids,fingerprints),/变化/)
+  assert.equal(trash.list().length,3,'提交前变化时整批保留')
+  const index = loadJson('asset-library')
+  saveJson('asset-library',[...index,{assetId:'asset_'+entries[1].hash,displayName:'重新引用',roles:['photo']}])
+  assert.ok(mod('asset-reminder').report({details:true}).items.find(item=>item.id===ids[1]).protected)
+  assert.throws(()=>trash.erase(ids),/保留/)
+  assert.equal(trash.list().length,3,'有受保护项时整批保留')
+  saveJson('asset-library',index)
+  const unlink = fs.unlinkSync
+  try {
+    fs.unlinkSync = filename => {
+      if (path.dirname(filename)===path.dirname(manifestPath)) throw Error('模拟文件占用')
+      return unlink(filename)
+    }
+    assert.throws(()=>trash.erase(ids),/已删除 1 \/ 3/)
+  } finally { fs.unlinkSync = unlink }
+  assert.deepEqual(trash.list().map(e=>e.id),ids.slice(1))
+  assert.equal(trash.erase([ids[1],ids[1]]),1)
+  assert.equal(trash.list()[0].id,ids[2])
+  console.log('PASS 回收站批量复核、过期选择、仍被引用、中断提示及重复 ID')
 }
 main().catch(error => { console.error(error); process.exitCode = 1 }).finally(() => rmDeep(tmp))

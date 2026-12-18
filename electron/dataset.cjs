@@ -13,7 +13,7 @@ const path = require('path')
 const fs = require('node:fs')
 const crypto = require('crypto')
 const codePreviews = require('./code-preview-cache.cjs')
-const { loadJson, saveJson, resolveInsideDataDir } = require('./store.cjs')
+const { loadJson, saveJson, resolveInsideDataDir, readOnly } = require('./store.cjs')
 const { buildColumns, isReservedKey } = require('./keys.cjs')
 const { importGrid } = require('./importer/index.cjs')
 const { assertDimensions } = require('./importer/limits.cjs')
@@ -24,12 +24,8 @@ let snapshot = null
 
 // 列表、模板、预览和打印反复读取同一份名单。只复用当前文件的只读快照。
 // 写入仍走原来的独立副本和原子落盘，失败的编辑也不会污染读者。
-function fileVersion() {
-  try {
-    const stat = fs.statSync(resolveInsideDataDir(STORE_NAME + '.json'), { bigint: true })
-    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
-  } catch { return null } // 文件缺失或不可读时交回 store 的恢复与报错逻辑
-}
+const { fileVersion: readVersion } = require('./file-version.cjs')
+const fileVersion = () => readVersion(resolveInsideDataDir(STORE_NAME + '.json'))
 
 function freezeData(value) {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return
@@ -57,6 +53,9 @@ function loadAll() {
   const list = loadJson(STORE_NAME, { expect: 'array' }) || []
   let migrated = false
   for (const ds of list) migrated = ensureRecordIds(ds) || migrated
+  if (migrated && readOnly) {
+    throw Object.assign(Error('旧名单需要由主进程补齐人员标识'), { maintenance:{ type:'roster' } })
+  }
   if (migrated) persistAll(list)
   return list
 }
@@ -616,7 +615,7 @@ function setColumnPrint(id, key, on) {
  * 建议跳过（suggestSkip）只作 UI 提示，绝不硬过滤——出口把关在打印前校验。
  * printOn 缺省视为 false：字段默认不参与打印，须用户在数据页列头显式激活。
  */
-function fieldCatalog(id, includeSample = false) {
+function fieldCatalog(id, includeSample = false, start) {
   const ds = findDs(id)
   const fields = ds.columns.map((col) => ({
     key: col.key,
@@ -630,7 +629,15 @@ function fieldCatalog(id, includeSample = false) {
   }))
   if (!includeSample) return fields
   const index = ds.rows.findIndex(row => Object.values(row).some(value => String(value ?? '').trim()))
-  return { fields, sample: index < 0 ? null : { row: ds.rows[index], index, id: ds.recordIds[index] } }
+  const example = i => ({ row:ds.rows[i], index:i, id:ds.recordIds[i] })
+  const result = { fields, sample: index < 0 ? null : example(index) }
+  if (start !== undefined) {
+    if (!Number.isSafeInteger(start) || start < 0) throw Error('排版起始行无效')
+    // 400 是多联的容量上限。保留空行和原始行号，与出片顺序一致。
+    result.total = ds.rows.length
+    result.records = ds.rows.slice(start, start + 400).map((_, i) => example(start + i))
+  }
+  return result
 }
 
 /**

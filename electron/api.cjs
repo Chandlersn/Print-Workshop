@@ -42,6 +42,8 @@ const fieldCheck = require('./field-check.cjs')
 const photoLibrary = require('./photo-library.cjs')
 const designPackage = require('./design-package.cjs')
 const printDomain = require('./print.cjs')
+const printHistory = require('./print-history.cjs')
+const { runRead } = require('./background-read.cjs')
 const { preparePagedOutput, exportGroups } = require('./production.cjs')
 const printBatch = require('./print-batch.cjs')
 const dataDirModule = require('./data-dir.cjs')
@@ -52,22 +54,10 @@ const cache = require('./cache.cjs')
 // 本模块只用到它的纯函数（统计/清理），编码路径才惰性 require electron。
 const outputDpi = require('./output-dpi.cjs')
 
-// ---------------------------------------------------------------------------
-// 分批出片任务（S1.3-b/c）：jobKey → { canceled }。
-// 取消只翻标志位——真正的停止发生在批次边界（printToPDF 进行中不可中断，
-// 这一条必须对界面诚实：见 print:progress 的阶段事件）。
-// ---------------------------------------------------------------------------
-const printTasks = new Map()
+const printTasks = require('./print-tasks.cjs')
 const assetAudit = require('./asset-audit.cjs')
 const operations = require('./operation-coordinator.cjs')
 const { preparePrintInputs } = require('./print-inputs.cjs')
-
-function registerPrintTask(jobKey) {
-  if (printTasks.has(jobKey)) throw new Error('同一出片任务正在执行，请等待完成')
-  const task = { canceled: false, cancelable: true }
-  printTasks.set(jobKey, task)
-  return task
-}
 
 function recordFailedJob(job, originalError) {
   try {
@@ -116,19 +106,6 @@ function assertFieldsFilled(scope, tpl, field1, field2) {
     required,
     row => `${String(row[field1] ?? '').trim()}_${String(row[field2] ?? '').trim()}`.replace(/^_+|_+$/g, '')
   )
-}
-
-function cancelPrintTask(jobKey) {
-  const task = printTasks.get(String(jobKey))
-  if (!task) return { ok: false, reason: '任务不存在或已结束' }
-  if (!task.cancelable) return { ok: false, reason: '最后一批已开始提交' }
-  task.canceled = true
-  return { ok: true }
-}
-
-/** jobKey 缺省生成：粒度取「一次 exportPdf/send 调用」 */
-function newJobKey() {
-  return `print_${Date.now().toString(36)}${crypto.randomBytes(3).toString('hex')}`
 }
 
 // 工程包导出在 worker 中运行；SharedArrayBuffer 让 UI 取消在同步 ZIP 循环里也能被观察到。
@@ -280,8 +257,13 @@ const OPS = {
     run: p => require('./asset-trash.cjs').restore(p.id),
   },
   'asset:erase': {
-    write: true, params: { ids: { required: true }, expiredOnly: { required: false }, recommendedOnly: { required: false } },
-    run: p => require('./asset-trash.cjs').erase(p.ids, p.expiredOnly === true, p.recommendedOnly === true),
+    write: true, params: { ids: { required: true }, fingerprints: { required:false, desc:'确认时对应的副本文件指纹' },
+      expiredOnly: { required: false }, recommendedOnly: { required: false } },
+    run: ({ ids, fingerprints, expiredOnly, recommendedOnly }) => {
+      const commit = verified => require('./asset-trash.cjs').erase(ids, expiredOnly === true, recommendedOnly === true, verified)
+      if (fingerprints === undefined && ids?.length === 1) return commit()
+      return operations.cleanOriginals(() => assetAudit.inspect('verifyTrash', { ids, fingerprints }), commit)
+    },
   },
   'print:pendingImages': {
     params: {  },
@@ -299,8 +281,11 @@ const OPS = {
   },
   'job:historyScope': {
     params: { id: { required: false }, changesOnly: { required: false }, smart: { required: false },
-      datasetId: { required: false }, templateId: { required: false }, mode: { required: false } },
-    run: p => p.smart === true ? printDomain.reprintCandidates(p) : printDomain.historyScope(p.id, p.changesOnly === true),
+      datasetId: { required: false }, templateId: { required: false }, mode: { required: false },
+      allowLegacy: { required: false } },
+    run: ({ id, smart, datasetId, templateId, mode, changesOnly, allowLegacy }) => smart === true
+      ? runRead('reprintCandidates', { datasetId, templateId, mode })
+      : runRead('historyScope', { id, changesOnly: changesOnly === true, allowLegacy: allowLegacy === true }),
   },
   'dataset:previewMerge': {
     params: { datasetId: { required: true }, filePath: { required: true }, key: { required: true }, sheet: { required: false }, headerRow: { required: false }, replaceEmpty: { required: false } },
@@ -679,7 +664,7 @@ const OPS = {
     run: p => photoLibrary.listTasks(p.datasetId),
   },
   'photo:report': {
-    params: { datasetId: { required: true, desc: '数据集 id' }, column: { required: true, desc: '照片文件名列 key' }, rows: { required: false, desc: '原始行号数组（0 基）' }, rowsOnly: { required: false, desc: '只检查指定行，省略文件清单' } },
+    params: { datasetId: { required: true, desc: '数据集 id' }, column: { required: true, desc: '照片文件名列 key' }, rows: { required: false, desc: '原始行号数组（0 基）' }, rowsOnly: { required: false, desc: '只检查指定行，省略文件清单' }, templateId:{ required:false, desc:'按模板带出所选人员的照片调整' } },
     run: p => photoLibrary.report(p),
   },
   'photo:delete': {
@@ -774,9 +759,10 @@ const OPS = {
   'print:recordDesignClear': { write:true, params: { datasetId:{required:true}, templateId:{required:true}, rowId:{required:true} }, run: p => require('./record-designs.cjs').clear(p) },
 
   'catalog:fields': {
-    params: { id: { required: true, desc: '数据集 id' }, includeSample: { required: false, desc: '同时取一行非空排版示例' } },
-    fromIpc: (id, includeSample) => includeSample === true ? { id, includeSample } : { id },
-    run: (p) => dataset.fieldCatalog(String(p.id), p.includeSample === true),
+    params: { id: { required: true, desc: '数据集 id' }, includeSample: { required: false, desc: '同时取一行非空排版示例' },
+      start:{ required:false, desc:'多联排版起始行（从 0 开始，最多返回 400 行）' } },
+    fromIpc: (id, includeSample, start) => includeSample === true ? { id, includeSample, ...(start !== undefined && { start }) } : { id },
+    run: (p) => dataset.fieldCatalog(String(p.id), p.includeSample === true, p.start),
   },
 
   // ==================== 模板 ====================
@@ -1514,14 +1500,10 @@ const OPS = {
       if (p.templateParts !== undefined) {
         if (p.duplex !== undefined || p.groupBy !== undefined) throw Error('联合、双面和分组输出请分别使用')
         if (!ctx.dialog && !(p.splitByTemplate ? String(p.outputDir || '').trim() : p.savePath)) throw guiRequired('print:exportPdf', '保存对话框')
-        const jobKey = p.jobKey ? String(p.jobKey) : newJobKey()
-        const task = registerPrintTask(jobKey)
+        const { task, onProgress, finish } = printTasks.start(p.jobKey, ctx.emit)
         try {
-          return await require('./template-bundle.cjs').exportBundle(p, ctx, task, event => {
-            if (event.phase === 'publish') task.cancelable = false
-            try { ctx.emit('print:progress', { jobKey, ...event }) } catch { /* 进度事件异常不阻断出片 */ }
-          })
-        } finally { printTasks.delete(jobKey) }
+          return await require('./template-bundle.cjs').exportBundle(p, ctx, task, onProgress)
+        } finally { finish() }
       }
       const { built, batches, checkInputs } = await preparePagedOutput(p, 'pdf')
 
@@ -1551,12 +1533,8 @@ const OPS = {
         savePath = result.filePath
       }
 
-      const jobKey = p.jobKey ? String(p.jobKey) : newJobKey()
-      const task = registerPrintTask(jobKey)
-      const onProgress = (x) => {
-        if (x.phase === 'single' || x.phase === 'publish') task.cancelable = false
-        try { ctx.emit('print:progress', { jobKey, ...x }) } catch { /* 进度事件异常不阻断出片 */ }
-      }
+      const jobBase = printHistory.outputRecord('pdf', built, p)
+      const { jobKey, task, onProgress, finish } = printTasks.start(p.jobKey, ctx.emit)
       try {
         let r
         checkInputs()
@@ -1587,19 +1565,7 @@ const OPS = {
         }
         let job
         try { job = printDomain.createJob({
-          templateId: String(p.templateId),
-          templateName: built.templateName,
-          datasetId: String(p.datasetId),
-          datasetName: built.datasetName,
-          mode: 'pdf',
-          duplex: built.duplex, groupBy: p.groupBy,
-          recordCount: built.recordCount,
-          totalRows: built.scope.total,
-          partial: built.scope.partial,
-          selection: built.selection,
-          selectionIds: built.selectionIds, historyRows: built.historyRows, usedAssets: built.usedAssets,
-          snapshotHtml: built.snapshotHtml,
-          photoAssets: built.photoAssets,
+          ...jobBase,
           status: 'ok',
           detail: r.groupCount ? `分组 PDF · ${r.groupCount} 组 · ${r.pages} 页 · ${r.path}` : `${batches.length > 1
             ? `${r.bytes} bytes → ${r.path}（${r.batches} 批合并，${r.pages} 页）`
@@ -1609,25 +1575,13 @@ const OPS = {
       } catch (err) {
         // 取消与失败都留痕，但状态不同：取消 = 用户主动叫停（无半成品、无最终文件）
         recordFailedJob({
-          templateId: String(p.templateId),
-          templateName: built.templateName,
-          datasetId: String(p.datasetId),
-          datasetName: built.datasetName,
-          mode: 'pdf',
-          duplex: built.duplex, groupBy: p.groupBy,
-          recordCount: built.recordCount,
-          totalRows: built.scope.total,
-          partial: built.scope.partial,
-          selection: built.selection,
-          selectionIds: built.selectionIds, historyRows: built.historyRows, usedAssets: built.usedAssets,
-          snapshotHtml: built.snapshotHtml,
-          photoAssets: built.photoAssets,
+          ...jobBase,
           status: err && err.canceled ? 'canceled' : 'failed',
           detail: String(err.message || err),
         }, err)
         throw err
       } finally {
-        printTasks.delete(jobKey)
+        finish()
       }
     },
   },
@@ -1685,20 +1639,11 @@ const OPS = {
       const files = p.includeFiles === false ? null : []
       const whole = printDomain.buildBatchHtml(dsId, tplId, p.rows, { outputDpi: dpi, requirePrintableFields: true, forImages: true })
       const jobBase = {
-        templateId: tplId, templateName: whole.templateName,
-        datasetId: dsId, datasetName: whole.datasetName, mode: 'images',
-        recordCount: whole.recordCount, totalRows: whole.scope.total, partial: whole.scope.partial,
-        selection: whole.selection, selectionIds: whole.selectionIds, historyRows: whole.historyRows, usedAssets: whole.usedAssets,
-        snapshotHtml: whole.snapshotHtml, photoAssets: whole.photoAssets,
+        ...printHistory.outputRecord('images', whole, p),
         imageNameFields: [field1, field2], outputDpi: dpi, imageFormat: format, imageQuality: quality,
       }
-      const jobKey = p.jobKey ? String(p.jobKey) : newJobKey()
-      const task = registerPrintTask(jobKey)
-      const progress = phase => {
-        try {
-          ctx.emit('print:progress', { jobKey, phase, index: count, total: scope.rows.length })
-        } catch { /* 进度事件异常不影响已保存的成品 */ }
-      }
+      const { jobKey, task, onProgress, finish } = printTasks.start(p.jobKey, ctx.emit)
+      const progress = phase => onProgress({ phase, index:count, total:scope.rows.length })
       let imageSession, checkpoint, skipped = 0, finished = false
       try {
         checkpoint = imageResume.begin({
@@ -1739,7 +1684,7 @@ const OPS = {
           detail: `已保存 ${count}/${whole.recordCount} 张 ${formatLabel}：${String(err.message || err)}` }, err)
         throw err
       } finally {
-        printTasks.delete(jobKey)
+        finish()
         try { checkpoint?.close(finished) } catch (err) { console.warn('[print] 清理续出记录失败', err) }
         try { imageSession?.close() } catch (err) { console.warn('[print] 关闭出图窗口失败', err) }
       }
@@ -1789,12 +1734,8 @@ const OPS = {
         built.scope.partial = true
       }
       const silent = Boolean(p && p.silent)
-      const jobKey = p.jobKey ? String(p.jobKey) : newJobKey()
-      const task = registerPrintTask(jobKey)
-      const onProgress = (x) => {
-        if (x.phase === 'single' || (x.phase === 'submit-start' && x.index === x.batches)) task.cancelable = false
-        try { ctx.emit('print:progress', { jobKey, ...x }) } catch { /* 进度事件异常不阻断出片 */ }
-      }
+      const jobBase = printHistory.outputRecord('print', built, p)
+      const { jobKey, task, onProgress, finish } = printTasks.start(p.jobKey, ctx.emit)
       // 直打失败必须留痕：打印是唯一会真正消耗纸张的出口，打印机离线、驱动报错、
       // 系统卡纸全在这里抛异常。没有 failed 记录的话，用户只看到一句报错，
       // 历史里查不到「当时出了什么、出了多少」，也无从判断该不该重打。
@@ -1814,25 +1755,13 @@ const OPS = {
           })
       } catch (err) {
         recordFailedJob({
-          templateId: String(p.templateId),
-          templateName: built.templateName,
-          datasetId: String(p.datasetId),
-          datasetName: built.datasetName,
-          mode: 'print',
-          trial: p.trial, printOffset: p.printOffset, duplex: built.duplex,
-          recordCount: built.recordCount,
-          totalRows: built.scope.total,
-          partial: built.scope.partial,
-          selection: built.selection,
-          selectionIds: built.selectionIds, historyRows: built.historyRows, usedAssets: built.usedAssets,
-          snapshotHtml: built.snapshotHtml,
-          photoAssets: built.photoAssets,
+          ...jobBase,
           status: err && err.canceled ? 'canceled' : 'failed',
           detail: String(err.message || err),
         }, err)
         throw err
       } finally {
-        printTasks.delete(jobKey)
+        finish()
       }
       // 真正送达「且为全量出片」才回写（部分出片留痕但不改数据集状态）；取消不标
       let recordWarning = ''
@@ -1846,19 +1775,7 @@ const OPS = {
       }
       const status = r.ok ? 'ok' : printBatch.isPrinterCancellation(r) ? 'canceled' : 'failed'
       try { printDomain.createJob({
-        templateId: String(p.templateId),
-        templateName: built.templateName,
-        datasetId: String(p.datasetId),
-        datasetName: built.datasetName,
-        mode: 'print',
-        trial: p.trial, printOffset: p.printOffset, duplex: built.duplex,
-        recordCount: built.recordCount,
-        totalRows: built.scope.total,
-        partial: built.scope.partial,
-        selection: built.selection,
-        selectionIds: built.selectionIds, historyRows: built.historyRows, usedAssets: built.usedAssets,
-        snapshotHtml: built.snapshotHtml,
-        photoAssets: built.photoAssets,
+        ...jobBase,
         status,
         detail: r.ok
           ? `${silent ? '静默直打' : '打印对话框确认'}${r.batches > 1 ? `（${r.batches} 批）` : ''}${built.overprint ? ' · 套打' : ''}${p.printOffset ? ` · 偏移 X ${p.printOffset.x} / Y ${p.printOffset.y} mm` : ''}${describeOutput(r.output || built.output, r.bake || built.bake)}`
@@ -1875,30 +1792,32 @@ const OPS = {
    */
   'print:cancel': {
     params: { jobKey: { required: true, desc: 'PDF、逐条图片或打印任务的进度关联键' } },
-    run: (p) => cancelPrintTask(p.jobKey),
+    run: (p) => printTasks.cancel(p.jobKey),
   },
 
   // ==================== 打印历史 ====================
 
   'job:list': {
-    params: {},
-    run: () => printDomain.listJobs(),
+    params: {
+      summaryOnly: { required: false, desc: '仅返回按名单汇总的出片状态' },
+      compact: { required: false, desc: '仅返回历史列表信息，不含逐行选择' },
+    },
+    run: p => p.summaryOnly === true || p.compact === true
+      ? require('./history-lists.cjs').list(p.summaryOnly === true)
+      : printHistory.listJobs(),
   },
-
   'job:openSnapshot': {
     gui: 'dialog',
     params: { id: { required: true, desc: '留痕记录 id' } },
     fromIpc: (id) => ({ id }),
     run: async (p, ctx) => {
-      const jobId = String(p.id)
-      const abs = printDomain.resolveSnapshot(jobId)
-      const job = printDomain.listJobs().find((j) => j.id === jobId)
+      const { abs, templateName } = printHistory.snapshotInfo(p.id)
       // 应用内窗口打开（不再 shell.openPath 甩给系统浏览器）：
       // 快照为自包含 HTML（底图/字体已 base64 内联），file:// 直接渲染即可，
       // 保留在应用内的完整体验（无跨进程焦点丢失、与主窗口同一套窗口管理）。
       return ctx.dialog.openSnapshotWindow(
         abs,
-        `归档快照${job && job.templateName ? ` · ${job.templateName}` : ''}`,
+        `归档快照${templateName ? ` · ${templateName}` : ''}`,
       )
     },
   },
@@ -1907,7 +1826,12 @@ const OPS = {
     write: true,
     params: { id: { required: true, desc: '留痕记录 id' } },
     fromIpc: (id) => ({ id }),
-    run: (p) => printDomain.deleteJob(String(p.id)),
+    run: (p) => printHistory.deleteJob(String(p.id)),
+  },
+  'job:deleteBatch': {
+    write: true,
+    params: { ids: { required: true, desc: '需要删除的打印记录 id 数组' } },
+    run: p => printHistory.deleteJobs(p.ids),
   },
 }
 

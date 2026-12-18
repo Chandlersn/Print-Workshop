@@ -162,7 +162,7 @@ const ADDED_CHANNELS = [
   'app:workspaceBackup', 'app:workspaceRestore', 'app:workspaceActivate', 'app:workspaceCancel',
   'asset:trashReminder', 'asset:configureTrashReminder', 'asset:recordUse',
   'asset:trash', 'asset:restoreOriginal', 'asset:erase',
-  'print:pendingImages', 'print:discardImages', 'print:resumeImages', 'job:historyScope',
+  'print:pendingImages', 'print:discardImages', 'print:resumeImages', 'job:historyScope', 'job:deleteBatch',
   'dataset:previewMerge', 'dataset:applyMerge',
   'print:photoPreflight',
   'print:listPrinters',

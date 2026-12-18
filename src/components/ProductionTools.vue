@@ -6,6 +6,7 @@ import { groupRows, duplexAxis } from '../../electron/output-plan.cjs'
 import { toUserMessage } from '../../electron/user-error.cjs'
 
 const props = defineProps({
+  showExtra: { type:Boolean, default:true },
   dataset: Object, template: Object, templates: Array, rows: Array,
   offset: Object, disabled: Boolean, printDisabled: Boolean, dpi: [String, Number], pendingDraft: Boolean,
 })
@@ -32,8 +33,13 @@ const candidates = computed(() => {
   const data = report.value
   if (!data?.missing) return []
   const positions = new Map(props.dataset.recordIds.map((key,i) => [key,i]))
-  return [['missing','无成功记录'], ['changed','名单有变更'], ['uncertain','已保存，需核实']].map(([key,label]) => {
-    const ids = data[key]
+  return [
+    ['missing','无成功记录',data.missing],
+    ['changed','名单字段变更',data.reasons?.roster || data.changed],
+    ['photo','照片或取景变更',data.reasons?.photo || []],
+    ['layout','模板或底图变更',data.reasons?.layout || []],
+    ['uncertain','已保存，需核实',data.uncertain],
+  ].map(([key,label,ids]) => {
     const names = ids.slice(0,4).map(id => {
       const row = props.dataset.rows[positions.get(id)]
       return props.dataset.columns.slice(0,2).map(c => row?.[c.key]).filter(Boolean).join(' ') || '空行'
@@ -41,7 +47,12 @@ const candidates = computed(() => {
     return { key, label, ids, sample: names.join('、') + (ids.length > 4 ? '…' : '') }
   })
 })
-const pending = computed(() => candidates.value.slice(0,2).flatMap(item => item.ids))
+const pending = computed(() => {
+  const data = report.value
+  if (!data?.missing) return []
+  const selectedIds = new Set([...data.missing, ...data.changed])
+  return props.dataset.recordIds.filter(id => selectedIds.has(id))
+})
 function open(kind, job, createdId) {
   if (kind === 'duplex') {
     backId.value = createdId || job?.duplex?.backTemplateId || back.value?.id || ''
@@ -118,7 +129,7 @@ function select(ids) {
 
 <template>
   <div class="tools">
-    <button v-for="(name,key) in labels" :key="key" :data-testid="'open-' + key" :disabled="disabled" @click="open(key)">{{ name }}</button>
+    <button v-for="(name,key) in labels" :key="key" v-show="showExtra || key === 'smart'" :data-testid="'open-' + key" :disabled="disabled" @click="open(key)">{{ name }}</button>
     <dialog ref="modal" aria-labelledby="production-title" @cancel.prevent="close" @click.self="close">
       <section v-if="active">
         <header><h2 id="production-title">{{ labels[active] }}</h2><button @click="close" aria-label="关闭" data-testid="close-production">×</button></header>
@@ -186,7 +197,8 @@ function select(ids) {
             </footer>
           </template>
           <template v-else>
-            <p>按每个人最近一次成功记录比对名单内容，试打不计入。未比较模板、照片或实际出纸情况。</p>
+            <p>按每个人最近一次正式出片核对当前模板。多项变更会分别列出，合并选择时每人只选一次。实际出纸情况请另行核实。</p>
+            <p v-if="report.legacy" class="warn" data-testid="smart-legacy">{{ report.legacy }} 人只有旧版名单摘要，照片和版式请手动核对。</p>
             <p v-if="!report.checked || report.skipped" class="warn">{{ !report.checked ? '暂无可核对的记录。' : '有 ' + report.skipped + ' 条历史无法核对。' }}历史被删除或过期也会显示为无记录，请先核实。</p>
             <div class="list">
               <div v-for="c in candidates" :key="c.key" class="item">

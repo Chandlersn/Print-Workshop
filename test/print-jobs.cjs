@@ -22,6 +22,18 @@ const print = require('../electron/print.cjs')
 const store = require('../electron/store.cjs')
 
 function main() {
+  const { summarizeOutputs, describeOutput } = require('../electron/output-status.cjs')
+  const ds = { id:'ds', printCount:2, lastPrintMode:'pdf', lastPrintedAt:'2026-12-01' }
+  const base = { datasetId:ds.id, recordCount:3, totalRows:3, status:'ok', createdAt:'2026-12-02' }
+  const describe = jobs => describeOutput(ds, summarizeOutputs(jobs).get(ds.id))
+  ok(describe([]).label === '已导出 PDF' && describe([]).fullCount === 2, '删除历史后保留全量累计及上次出片方式')
+  ok(describe([{...base,mode:'print'}]).label === '已提交打印', '打印提交不等于已出纸')
+  ok(describe([{...base,mode:'print',trial:true},{...base,mode:'images'}]).label === '已导出图片', '试打不覆盖图片导出状态')
+  ok(describe([{...base,mode:'pdf',partial:true,recordCount:1}]).label === '部分出片', '部分出片有独立提醒')
+  ok(describe([{...base,mode:'images',status:'canceled',completedCount:1}]).label === '待核实', '中断后有文件落盘时待核实')
+  ok(describe([{...base,mode:'images',status:'failed',completedCount:0}]).label === '已导出 PDF', '无输出的失败任务不覆盖上一条记录')
+  const part = {...base,mode:'pdf',partial:true,bundle:{id:'union',covered:3,copies:6}}
+  ok(summarizeOutputs([part,part]).get(ds.id).times === 1, '同次联合出片按整份名单去重')
   console.log('== createJob / listJobs ==')
   const job = print.createJob({
     templateId: 'tpl_t1',

@@ -93,10 +93,14 @@ function report({ details = false } = {}, now = Date.now()) {
     try { history = read(HISTORY, {}) } catch { unavailable = true }
   }
   const items = assess(entries, history, now)
-  if (items.some(item => item.recommended)) {
+  const review = items.filter(item => !item.invalid && (details || item.recommended))
+  if (review.length) {
     try {
-      const keep = require('./asset-trash.cjs').protectedHashes(items.filter(item => item.recommended))
-      for (const item of items) if (keep.has(item.hash)) item.recommended = false
+      const keep = require('./asset-trash.cjs').protectedHashes(review)
+      for (const item of items) if (keep.has(item.hash)) {
+        item.recommended = false
+        item.protected = true
+      }
     } catch { unavailable = true }
   }
   if (unavailable) for (const item of items) item.recommended = false

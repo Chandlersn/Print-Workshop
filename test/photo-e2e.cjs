@@ -484,6 +484,7 @@ app.whenReady().then(async () => {
   await clickText('.nav-label', '打印中心')
   await waitFor(() => evaluate(`document.querySelector('[data-testid="print-photo-preflight"]')?.textContent.includes('缺图 1 人')`), '打印页发现缺图')
   await clickText('.photo-count', '缺图 1 人')
+  await waitFor(() => evaluate(`[...document.querySelectorAll('.photo-issue-row button')].some(el=>el.textContent.trim()==='第 2 行' && el.getClientRects().length)`), '展开缺图人员列表')
   await clickText('.photo-issue-row button', '第 2 行')
   await waitFor(() => evaluate(`document.querySelector('[data-testid="photo-repair-context"]')?.textContent.includes('第 2 行') && !!document.querySelector('.photo-panel')`), '缺图进入对应名单补图')
   fs.writeFileSync(path.join(folder, 'repair.jpg'), jpg)

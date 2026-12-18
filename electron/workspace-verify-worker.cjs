@@ -8,7 +8,7 @@ const { collectReferences } = require('./asset-audit-references.cjs')
 const { effectiveSource } = require('./asset-library.cjs')
 const { assetInfo } = require('./designs.cjs')
 const { originalAbsent } = require('./asset-maintenance.cjs')
-const { archiveDirectoryForJob, readHistoryRows } = require('./print.cjs')
+const { archiveDirectoryForJob, readHistoryRows } = require('./print-history.cjs')
 
 const files = workerData.files
 async function verifyArchive(job) {

@@ -50,12 +50,5 @@ async function cancel() {
   if (worker) { const current = worker; worker = null; state = { phase: 'canceled', report: null }; await current.terminate() }
   return status()
 }
-function inspect(operation, options) {
-  return new Promise((resolve, reject) => {
-    const task = new Worker(path.join(__dirname, 'asset-audit-worker.cjs'), { workerData: { operation, options } })
-    task.once('message', message => message.error ? reject(Error(message.error)) : resolve(message.value))
-    task.once('error', reject)
-    task.once('exit', () => reject(Error('素材检查中断，请重试')))
-  })
-}
+const { runRead: inspect } = require('./background-read.cjs')
 module.exports = { status, start, cancel, inspect }

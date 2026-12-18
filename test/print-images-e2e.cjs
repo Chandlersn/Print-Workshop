@@ -439,6 +439,9 @@ async function main() {
   try {
     dialog.showSaveDialog = async () => ({ canceled:false, filePath:jointPath })
     await evaluate(`document.querySelector('.toast button')?.click()`)
+    check(await evaluate(`!document.querySelector('[data-testid=template-bundle]').getClientRects().length && !!document.querySelector('[data-testid=open-smart]').getClientRects().length`), '高级模式默认收起，保留智能补打')
+    await press('more-output')
+    await waitFor(`document.querySelector('[data-testid=template-bundle]').getClientRects().length > 0`, '展开更多出片')
     await press('template-bundle')
     await waitFor(`${selectedTemplates}.length===3`, '打开弹窗重新读取已保存模板')
     check(await evaluate(`${selectedTemplates}[0]==='${tpl.id}' && ${selectedTemplates}.includes('${backTemplate.id}') &&
@@ -575,7 +578,7 @@ async function main() {
     await evaluate(`Array.from(document.querySelectorAll('.history-modal .row-actions button')).find(el => el.textContent==='重打').click()`)
     await waitFor(`!!document.querySelector('[data-testid="duplex-print"]:enabled')`, '双面重打恢复对照预览')
     await press('duplex-print')
-    await waitFor(`document.querySelector('.toast')?.textContent.includes('双面任务已发送')`, '发送给模拟打印机')
+    await waitFor(`document.querySelector('.toast')?.textContent.includes('已提交双面打印任务')`, '发送给模拟打印机')
     const request = trialRequests.at(-1)
     check(request.opts.duplexMode === 'shortEdge' && request.rows.join() === '0,1' &&
       (request.html.match(/class="sheet-content (front|back)"/g) || []).map(v=>v.split(' ')[1]).join() === 'front",back",front",back"',
@@ -630,7 +633,7 @@ async function main() {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path.join(output, 'ui-full')] })
     await evaluate(`document.querySelector('.toolbar-actions button').click()`)
     await waitFor(`document.querySelector('.toast')?.textContent.includes('已导出 20 张 PNG')`, 'PNG button exports all rows')
-    await waitFor(`document.querySelector('[data-testid="print-dataset-stats"]')?.textContent.includes('已打印/导出')`, 'live dataset statistics refreshed')
+    await waitFor(`document.querySelector('[data-testid="print-dataset-stats"]')?.textContent.includes('已导出图片')`, 'live image export status, distinct from submitting a print job')
     check(dataset.listDatasets().find(d => d.id === ds.id).printCount === countBeforeUi + 1, 'actual PNG button marks full dataset after success')
     await evaluate(`document.querySelector('.history-trigger').click()`)
     await waitFor(`document.querySelector('.history-modal tbody tr')?.textContent.includes('导出 PNG')`, 'live PNG history refreshed')

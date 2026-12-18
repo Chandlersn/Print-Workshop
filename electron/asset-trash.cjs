@@ -14,8 +14,8 @@ function directory(dir, create = false) {
 }
 function root() { return resolveInsideDataDir('asset-trash') }
 function regular(file) {
-  const stat = fs.lstatSync(file)
-  if (!stat.isFile() || stat.nlink !== 1) throw Error('回收站文件异常')
+  const stat = fs.lstatSync(file, { bigint:true })
+  if (!stat.isFile() || stat.nlink !== 1n) throw Error('回收站文件异常')
   return stat
 }
 function read(file) { regular(file); return fs.readFileSync(file) }
@@ -23,17 +23,21 @@ function kept(id, verify = false) {
   if (typeof id !== 'string' || !idPattern.test(id)) throw Error('原件记录无效')
   const dir = directory(path.join(directory(root()), id))
   const manifest = path.join(dir, 'entry.json')
-  const { hash, pool, ext, metaHash, at, name } = JSON.parse(read(manifest))
+  const indexStat = regular(manifest)
+  const { hash, pool, ext, metaHash, at, name } = JSON.parse(fs.readFileSync(manifest))
   if (!pools.includes(pool) || !['jpg','png'].includes(ext) || typeof hash !== 'string' ||
       !/^[a-f0-9]{64}$/.test(hash) || !Number.isFinite(at)) throw Error('回收站索引无效')
   const image = path.join(dir, 'original.' + ext), meta = path.join(dir, 'original.json')
-  const bytes = regular(image).size + regular(meta).size
+  const imageStat = regular(image), metaStat = regular(meta)
+  const bytes = Number(imageStat.size + metaStat.size)
+  const fingerprint = digest([indexStat,imageStat,metaStat].map(stat =>
+    [stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join('/')).join('|'))
   if (verify) {
     const data = read(meta), info = JSON.parse(data)
     if (digest(data) !== metaHash || digest(read(image)) !== hash || info.id !== 'asset_' + hash ||
       info.path !== pool + '/' + hash + '.' + ext) throw Error('回收站原件校验失败')
   }
-  return { dir, manifest, image, meta, metaHash, ext, entry: { id, hash, pool, name, at, bytes, expired: Date.now() - at >= 30 * 86400000 } }
+  return { dir, manifest, image, meta, metaHash, ext, entry: { id, hash, pool, name, at, bytes, fingerprint, expired: Date.now() - at >= 30 * 86400000 } }
 }
 
 // Verify copies on the data disk before allowing cleanup to unlink either source file.
@@ -110,13 +114,39 @@ function protectedHashes(entries) {
   }
   return protectedSet
 }
-function erase(ids, expiredOnly, recommendedOnly = false) {
+function targets(ids, fingerprints) {
   if (!Array.isArray(ids) || !ids.length) throw Error('未选择回收站原件')
-  const items = [...new Set(ids)].map(id => kept(id, true))
+  if (fingerprints !== undefined && (!Array.isArray(fingerprints) || fingerprints.length !== ids.length ||
+    fingerprints.some(f => typeof f !== 'string' || !/^[a-f0-9]{64}$/.test(f)))) throw Error('回收站清单已失效，请重新核对')
+  return new Map(ids.map((id, i) => [id, fingerprints?.[i]]))
+}
+// 在工作线程中读取原件并校验内容，提交时按同一份清单同步复核文件身份和最新引用。
+function verify(ids, fingerprints) {
+  const verified = new Map()
+  for (const [id, expected] of targets(ids, fingerprints)) {
+    const { entry } = kept(id, true)
+    if (expected && expected !== entry.fingerprint) throw Error('所选副本已变化，请重新核对')
+    verified.set(id, entry.fingerprint)
+  }
+  return verified
+}
+function erase(ids, expiredOnly, recommendedOnly = false, verified) {
+  const items = [...targets(ids).keys()].map(id => {
+    const item = kept(id, !verified)
+    if (verified && verified.get(id) !== item.entry.fingerprint) throw Error('所选副本已变化，请重新核对')
+    return item
+  })
   if (expiredOnly && items.some(item => !item.entry.expired)) throw Error('回收时间不足 30 天')
   if (recommendedOnly) require('./asset-reminder.cjs').checkRecommended(items.map(item => item.entry))
   if (protectedHashes(items.map(item => item.entry)).size) throw Error('仍有素材引用缺失原件，已保留回收站副本')
-  for (const item of items) remove(item)
+  let removed = 0
+  for (const item of items) {
+    try { remove(item); removed++ }
+    catch {
+      if (!fs.existsSync(item.image)) removed++
+      throw Error(`清理中断，已删除 ${removed} / ${items.length} 份原件。请核对剩余副本和异常记录。`)
+    }
+  }
   return items.length
 }
-module.exports = { stage, list, restore, erase, protectedHashes, copyBack }
+module.exports = { stage, list, restore, erase, verify, protectedHashes, copyBack }

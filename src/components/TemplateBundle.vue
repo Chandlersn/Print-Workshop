@@ -8,6 +8,7 @@ import { matchesCondition, validateCondition } from '../../electron/variable-fie
 import { toUserMessage } from '../../electron/user-error.cjs'
 
 const props = defineProps({
+  showTrigger: { type:Boolean, default:true },
   dataset: { type: Object, required: true },
   templateId: { type: String, required: true },
   templates: { type: Array, required: true },
@@ -203,7 +204,7 @@ function jump(event) {
 
 <template>
   <div class="bundle">
-    <button data-testid="template-bundle" class="trigger" title="将多个模板合并为一份 PDF，或按模板分别导出" :disabled="disabled" @click="open()">
+    <button v-show="showTrigger" data-testid="template-bundle" class="trigger" title="将多个模板合并为一份 PDF，或按模板分别导出" :disabled="disabled" @click="open()">
       <AppIcon name="copy" :size="14" />联合 PDF<span v-if="matchedCount >= 2" class="badge">{{ matchedCount }}</span>
     </button>
     <dialog ref="modal" aria-labelledby="bundle-title" @cancel.prevent="close" @click.self="close">

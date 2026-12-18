@@ -20,6 +20,39 @@ const csv = path.join(tmp, 'update.csv')
 const destination = path.join(tmp, 'copies')
 fs.mkdirSync(destination)
 
+async function reprintSnapshots() {
+  const { id }=dataset.createDemoDataset([['姓名','证号'],['同名','01'],['同名','02']],'补打测试',new Set(['姓名','证号']))
+  const ds=dataset.getDataset(id)
+  const make=(name,column)=>mod('templates').saveTemplate({datasetId:id,name,pageSize:{id:'custom',w:90,h:65},
+    fields:[{column,x:20,y:20,fontSize:14}]})
+  const a=make('正面','姓名'),b=make('背面','证号')
+  const back=print.buildBatchHtml(id,b.id,null,{forBatches:true,mirror:'x'})
+  const paired=print.buildBatchHtml(id,a.id,null,{forBatches:true,back})
+  const job=print.createJob({datasetId:id,templateId:a.id,duplex:{edge:'longEdge',backTemplateId:b.id},recordCount:2,
+    mode:'pdf',historyRows:paired.historyRows,snapshotHtml:paired.snapshotHtml})
+  const check=templateId=>api.call('job:historyScope',{smart:true,datasetId:id,templateId,mode:'pdf'})
+  const select=()=>api.call('job:historyScope',{id:job.id,changesOnly:true})
+  assert.deepEqual(await select(),[])
+  mod('templates').saveTemplate({...b,name:'只改模板名',editorGuides:[{id:'line',axis:'x',position:15}]})
+  assert.deepEqual((await check(b.id)).changed,[],'模板改名和参考线无需补打')
+  mod('templates').saveTemplate({...b,fields:[{...b.fields[0],x:35}]})
+  assert.deepEqual((await check(b.id)).reasons.layout,ds.recordIds)
+  assert.deepEqual((await check(a.id)).changed,[],'单独核对正面时不混入背面变化')
+  assert.deepEqual(await select(),ds.recordIds,'按双面历史核对会覆盖背面版式变化')
+  const old=print.createJob({datasetId:id,templateId:b.id,mode:'pdf',recordCount:2,
+    historyRows:paired.historyRows.map(row=>row.slice(0,2)),snapshotHtml:'<div>legacy</div>'})
+  assert.equal((await check(b.id)).legacy,2)
+  assert.deepEqual(print.historyScope(old.id,true),[])
+  dataset.updateCell(id,1,'姓名','改名')
+  assert.deepEqual(print.historyScope(old.id,true),[ds.recordIds[1]])
+  const scopePath=path.join(dataDir,path.dirname(job.snapshot),'scope.json')
+  const changed=JSON.parse(fs.readFileSync(scopePath,'utf8'))
+  changed[1][3][0]='1'.repeat(64)
+  fs.writeFileSync(scopePath,JSON.stringify(changed))
+  await assert.rejects(select(),/校验失败/)
+  console.log('PASS 正反面独立比对、双面历史合并、旧摘要降级、篡改拦截')
+}
+
 async function main() {
   const grid = [['编号','姓名','备注'], ['001','小青','保留'], ['002','阿兰','原值'], ['003','小新','备注']]
   const { id } = dataset.createDemoDataset(grid, '名单', new Set(['姓名','编号']))
@@ -287,7 +320,7 @@ async function main() {
   const before = fs.readFileSync(manifestPath)
   await assert.rejects(backup.restore({ ...opts, source:independent.path, version:'0.8.0' }),/版本不匹配/)
   const previous = [{ version:'0.9.0', path:independent.path }]
-  for (const version of ['1.0.0', '1.0.1', '1.0.2', '1.0.3']) {
+  for (const version of ['1.0.0', '1.0.1', '1.0.2', '1.0.3', '1.0.4', '1.0.5', '1.0.6']) {
     const saved = await backup.backup({ ...opts, version })
     for (const older of previous) {
       const restored = await backup.restore({ ...opts, source:older.path, version })
@@ -299,5 +332,6 @@ async function main() {
   }
   assert.deepEqual(fs.readFileSync(manifestPath),before)
   console.log('PASS 归档照片跨块校验、人员范围、原件损坏、旧备份缺件隔离、独立快照恢复')
+  await reprintSnapshots()
 }
 main().catch(err => { console.error(err); process.exitCode = 1 }).finally(() => rmDeep(tmp))

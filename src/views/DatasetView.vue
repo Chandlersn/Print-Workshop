@@ -14,6 +14,7 @@ import MergeDialog from '../components/MergeDialog.vue'
 import CodeGeneratorDialog from '../components/CodeGeneratorDialog.vue'
 import { toUserMessage } from '../../electron/user-error.cjs'
 import FeedbackNotice from '../components/FeedbackNotice.vue'
+import { describeOutput } from '../../electron/output-status.cjs'
 
 const emit = defineEmits(['return-to-print'])
 const datasets = ref([])
@@ -106,10 +107,12 @@ const detailSourceText = computed(() => {
   if (!kind) return `导入于 ${importedAt}`
   return importedAt ? `${kind} · 导入于 ${importedAt}` : kind
 })
-const detailLastPrintedAt = computed(() => {
-  const value = detail.value?.lastPrintedAt
-  return typeof value === 'string' && value ? value.slice(0, 10) : '未知时间'
-})
+const outputHistory = ref(new Map())
+const historyUnavailable = ref(false)
+const outputById = computed(() => new Map(datasets.value.map(ds => [
+  ds.id, describeOutput(ds, outputHistory.value.get(ds.id)),
+])))
+const detailOutput = computed(() => outputById.value.get(detail.value?.id))
 
 // 拖拽导入（dragenter/dragleave 计数防抖，子元素进出不会误熄遮罩）
 const dragDepth = ref(0)
@@ -130,8 +133,8 @@ const dsSearch = ref('')
 const printStatus = ref('all')
 const PRINT_STATUS_OPTIONS = [
   { value: 'all', label: '全部' },
-  { value: 'printed', label: '已打' },
-  { value: 'unprinted', label: '未打' },
+  { value: 'printed', label: '有全量记录' },
+  { value: 'unprinted', label: '无全量记录' },
 ]
 
 // ---- 导入会话（批次）：一次导入 = 一个管理单元，可整批切换与删除 ----
@@ -277,12 +280,12 @@ const searchedDatasets = computed(() => {
 })
 const printStatusCounts = computed(() => ({
   all: searchedDatasets.value.length,
-  printed: searchedDatasets.value.filter(d => d.printCount > 0).length,
-  unprinted: searchedDatasets.value.filter(d => !(d.printCount > 0)).length,
+  printed: searchedDatasets.value.filter(d => outputById.value.get(d.id).fullCount > 0).length,
+  unprinted: searchedDatasets.value.filter(d => !outputById.value.get(d.id).fullCount).length,
 }))
 const shownDatasets = computed(() => {
   const list = searchedDatasets.value.filter(d => printStatus.value === 'all'
-    || (printStatus.value === 'printed' ? d.printCount > 0 : !(d.printCount > 0)))
+    || (printStatus.value === 'printed') === Boolean(outputById.value.get(d.id).fullCount))
   // 置顶分三档：已配图（列头「配图」开关，照片库自动跟随，最优先）→ 已激活打印字段的
   // （组内按激活数降序）→ 其余保持导入顺序。点配图/点印时产生可见的位置变化，
   // 未触发的档位顺序不变——与模板页数据集下拉（TemplateView）同一套规则
@@ -753,6 +756,10 @@ onMounted(() => {
   // The immediate navigation watcher loads the requested dataset itself.
   // A second load here would invalidate its request before beginEdit().
   if (!cellNav.req) refreshList().catch(err => { errorMsg.value = extractError(err) })
+  // 不让历史读取阻塞表格，部分任务只作为提示，不改变累计全量次数。
+  window.printpress.listJobs({ summaryOnly:true })
+    .then(rows => { outputHistory.value = new Map(rows.map(row => [row.datasetId, row])) })
+    .catch(() => { historyUnavailable.value = true })
   // 落盘偏好的读取已在 setup 阶段发起（见 prefsReady），这里不再重复读
   unbindImportProgress = window.printpress.onImportProgress((p) => {
     importProgress.value = p
@@ -861,7 +868,7 @@ defineExpose({ startImport, importing, prepareLeave })
             </option>
           </select>
         </label>
-        <div class="ds-status-filter" role="group" aria-label="按打印状态筛选名单">
+        <div class="ds-status-filter" role="group" aria-label="按全量出片记录筛选名单" title="按整份名单的出片记录筛选，含 PDF、图片和已提交的打印任务">
           <button
             v-for="option in PRINT_STATUS_OPTIONS"
             :key="option.value"
@@ -882,13 +889,13 @@ defineExpose({ startImport, importing, prepareLeave })
           v-for="ds in shownDatasets"
           :key="ds.id"
           class="ds-item"
-          :class="{ active: ds.id === activeId, printed: ds.printCount > 0 }"
-          :title="ds.lastPrintedAt ? `最近打印：${ds.lastPrintedAt.slice(0, 10)}（共 ${ds.printCount} 次）` : ''"
+          :class="{ active: ds.id === activeId, printed: outputById.get(ds.id).fullCount > 0 }"
+          :title="outputById.get(ds.id).text"
           @click="selectDataset(ds.id)"
         >
           <span class="ds-name-row">
             <span class="ds-name">{{ ds.name }}</span>
-            <span v-if="ds.printCount > 0" class="ds-printed-flag" title="该工作簿已打印/导出过">已打 {{ ds.printCount }}</span>
+            <span v-if="outputById.get(ds.id).label" class="ds-printed-flag" :class="{ attention: outputById.get(ds.id).attention }">{{ outputById.get(ds.id).label }}</span>
             <span v-if="ds.printCols > 0" class="ds-print-flag" title="已激活的打印字段数">印 {{ ds.printCols }}</span>
             <span v-if="ds.photoMatchColumn" class="ds-photo-mark" title="已开启配图，自动置顶">图</span>
           </span>
@@ -908,8 +915,8 @@ defineExpose({ startImport, importing, prepareLeave })
             <div class="detail-sub">
               {{ detailSourceText }}
               · 共 {{ detail.rowCount }} 行
-              · <span v-if="detail.printCount > 0" class="printed-note">已打印 {{ detail.printCount }} 次，最近 {{ detailLastPrintedAt }}</span>
-              <span v-else>尚未打印</span>
+              · <span v-if="historyUnavailable">出片历史读取失败，请核对打印记录</span>
+              <span v-else-if="detailOutput" :class="{ 'printed-note':detailOutput.label, attention:detailOutput.attention }">{{ detailOutput.text }}</span>
             </div>
           </div>
           <button class="btn-danger" @click="removeActiveBatch">
@@ -1489,7 +1496,8 @@ defineExpose({ startImport, importing, prepareLeave })
 
 .ds-status-filter { display: flex; gap: 4px; }
 .ds-status-filter button {
-  flex: 1;
+  flex: 1 1 auto;
+  white-space: nowrap;
   padding: 6px 3px;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -1638,6 +1646,7 @@ defineExpose({ startImport, importing, prepareLeave })
 .detail-title { font-size: 16px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .detail-sub { font-size: 12px; color: var(--stone); margin-top: 4px; }
 .printed-note { color: var(--ok); }
+.ds-printed-flag.attention, .printed-note.attention { color: var(--warn); border-color: currentColor; }
 
 .section-title {
   font-size: 14px;

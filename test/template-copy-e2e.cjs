@@ -96,6 +96,7 @@ app.whenReady().then(async () => {
   assert.equal(require('../electron/pdf-merge.cjs').countPdfPagesFromFile(target),4)
   await evaluate("document.querySelector('.toast button')?.click()")
   await wait(`!!document.querySelector('[data-testid="template-bundle"]:enabled')`)
+  await click('more-output')
   await click('template-bundle')
   await wait(`document.querySelectorAll('[data-testid="bundle-check"]:checked').length===2`)
   await click('bundle-review')

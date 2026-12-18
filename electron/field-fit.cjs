@@ -4,6 +4,13 @@ const MM = 25.4 / 72
 const clamp = (v, min, max, fallback) => Number.isFinite(+v) ? Math.max(min, Math.min(max, +v)) : fallback
 const em = ch => /[^\x00-\xff]/u.test(ch) ? 1 : /[MW@%&]/.test(ch) ? 1 : /[il|.!' ,:;]/.test(ch) ? .34 : /[A-Z]/.test(ch) ? .75 : .61
 
+// 单行由字形宽度序列和字数决定字号。仅复用测量，姓名、考号等原文始终独立。
+function fitKey(field, value) {
+  if (field.fitMode === 'wrap') return value
+  const glyphs = graphemes(value)
+  return fieldDirection(field) === 'horizontal' ? glyphs.map(em).join(',') : glyphs.length
+}
+
 // Use the same breakpoints and sizes on the canvas, in archives and in headless output.
 // An optional browser probe measures the final lines in the selected font for inspection.
 function fitField(f, value, width, height, measure) {
@@ -65,4 +72,4 @@ function fitField(f, value, width, height, measure) {
   return layout(size, measure)
 }
 function usesFit(f) { return ['shrink', 'wrap'].includes(f.fitMode) || +f.tracking > 0 }
-module.exports = { fitField, usesFit }
+module.exports = { fitField, usesFit, fitKey }

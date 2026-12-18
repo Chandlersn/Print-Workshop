@@ -33,7 +33,8 @@ function resolveReprintScope(job, recordIds) {
   if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id)
       || (job.recordCount && ids.length !== job.recordCount)
       || new Set(ids).size !== ids.length
-      || (Array.isArray(job.selection) && job.selection.length !== ids.length)) {
+      || (Array.isArray(job.selection) && job.selection.length !== ids.length)
+      || (Number.isInteger(job.selectionLength) && job.selectionLength !== ids.length)) {
     return { rows: null, missing: 0, reason: '这条旧记录没有完整的人员身份信息，请手动重新选择补打范围。' }
   }
   if (!Array.isArray(recordIds)) return { rows: null, missing: ids.length, reason: '无法读取当前名单的人员身份，请刷新后重试。' }

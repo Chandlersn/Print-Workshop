@@ -176,6 +176,7 @@ async function main() {
       ['font:delete', ['a.ttf'], { file: 'a.ttf' }],
       ['job:openSnapshot', ['j1'], { id: 'j1' }],
       ['job:delete', ['j1'], { id: 'j1' }],
+      ['job:deleteBatch', [{ ids: ['j1', 'j2'] }], { ids: ['j1', 'j2'] }],
     ]
 
     const wrong = []
