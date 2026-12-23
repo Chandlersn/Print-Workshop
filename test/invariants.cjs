@@ -89,6 +89,9 @@ const CONTRACT = [
   { id: 'I-54', file: 'test/data-dir-lock.cjs', anchor: '== 5. 用户可见文案与接线（I-48 / I-54）==' },
   { id: 'I-55', file: 'test/photos.cjs', anchor: '任务历史溢出改归档，不再静默销毁（I-55）' },
   { id: 'I-56', file: 'test/print-integrity.cjs', anchor: 'I-56 出片期间输入变化、文件冲突、写入中断及取消' },
+  { id: 'I-57', file: 'test/field-mapping.cjs', anchor: 'FIELD_MAPPING_OK 五套内置、别名、冲突、列开关、条件、二维码及原件保护' },
+  { id: 'I-58', file: 'test/projects.cjs', anchor: '最后一份模板字段、条件校验失败和项目写入失败均未留下新模板' },
+  { id: 'I-59', file: 'test/production-workflow.cjs', anchor: '按实际成品筛选字段变更、未显示内容单列、部分范围与混合版本核对' },
 ]
 
 console.log('== 1. 文档与契约清单必须一一对应 ==')

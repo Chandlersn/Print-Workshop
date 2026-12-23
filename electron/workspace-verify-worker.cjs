@@ -45,6 +45,13 @@ async function verify() {
     includeLibrary: entry => effectiveSource(entry) !== 'ephemeral',
   })
   if (issues.length) throw Error(issues[0].area + ' · ' + issues[0].reason)
+  // 旧版备份没有项目。名单或模板删除后，允许保留原任务供恢复后重新关联。
+  if (files.has('projects.json')) {
+    try {
+      const raw = fs.readFileSync(path.join(process.env.PRINTPRESS_DATA_DIR, 'projects.json'), 'utf8')
+      require('./projects.cjs').validateProjectIndex(JSON.parse(raw))
+    } catch (error) { throw Error('项目清单无法读取或格式不完整', { cause:error }) }
+  }
   for (const { rows, recordIds } of datasets) {
     if (!Array.isArray(rows) || (recordIds !== undefined && (!Array.isArray(recordIds) ||
         recordIds.length !== rows.length || recordIds.some(id => typeof id !== 'string' || !id) ||

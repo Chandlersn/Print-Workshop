@@ -73,7 +73,49 @@ assert.ok(photoTransform(image, alignRecipe, []).issues.includes('no-face'))
 assert.ok(photoTransform(image, alignRecipe, [face, face]).issues.includes('multiple-faces'))
 console.log('ok - 人物大小和眼睛高度按同一目标对齐，无人脸与多人必须标记复核')
 
+async function verifySmartCutout() {
+  const { smartCutout, inspectMatte } = require('../electron/photo-smart-cutout.cjs')
+  const { smartModel, photoModel } = require('../electron/photo-models.cjs')
+  const steps = smartModel.steps.map(photoModel)
+  const matte = alpha => {
+    const pixels = new Uint8ClampedArray(data)
+    for (let i = 0; i < width * height; i++) pixels[i * 4 + 3] = alpha(i % width, Math.floor(i / width))
+    return { width, height, data: pixels }
+  }
+  const valid = matte(x => x >= 16 && x < 48 ? 255 : 0)
+  const tiny = matte((x, y) => x < 6 && y < 6 ? 255 : 0)
+  const soft = matte(() => 128)
+  const hole = matte((x,y) => x >= 16 && x < 48 && !(x > 15 && x < 32 && y > 11 && y < 37) ? 255 : 0)
+  const empty = Object.assign(new Error('没有检测到可用的人物'), { code: 'EMPTY_MATTE' })
+  function run(first, retry, faces = []) {
+    return smartCutout(steps, async step => {
+      const result = step === steps[0] ? first : retry
+      if (result instanceof Error) throw result
+      assert.ok(result, '正常照片不应启动第二款模型')
+      return result
+    }, null, faces)
+  }
+  assert.deepEqual(inspectMatte(tiny).issues, ['small'])
+  assert.deepEqual(inspectMatte(soft).issues, ['soft'])
+  assert.deepEqual(inspectMatte(image).issues, ['background'])
+  assert.deepEqual(inspectMatte(hole, null, [face]).issues, ['face'])
+  assert.deepEqual(inspectMatte(valid, { x: 0, y: 0, width, height }, [face]).issues, [])
+  assert.deepEqual((await run(valid)).decision, { model: 'ppmatting-v2', initial: [], remaining: [] })
+  assert.equal((await run(soft, valid)).image, valid)
+  assert.deepEqual((await run(hole, valid, [face])).decision, { model: 'ppmatting-v1', initial: ['face'], remaining: [] })
+  assert.deepEqual((await run(empty, valid)).decision, { model: 'ppmatting-v1', initial: ['empty'], remaining: [] })
+  assert.deepEqual((await run(image, valid)).decision.remaining, ['changed'])
+  assert.equal((await run(image, soft)).image, image, '重试新增风险时保留首轮')
+  assert.equal((await run(soft, empty)).image, soft, '重试无人物时保留可用原结果')
+  assert.deepEqual((await run(image, image)).decision, { model: 'ppmatting-v2', initial: ['background'], remaining: ['background'] })
+  await assert.rejects(run(empty, empty), /没有检测到/)
+  await assert.rejects(run(tiny, new Error('模型校验失败')), /校验失败/)
+  await assert.rejects(run(new Error('原图解码失败'), valid), /解码失败/)
+  console.log('ok - 智能抠图跳过正常照片、重试选择、面积变化提示和失败保护')
+}
+
 ;(async () => {
+  await verifySmartCutout()
   const store = require('../electron/store.cjs'), designs = require('../electron/designs.cjs'), processing = require('../electron/photo-processing.cjs'), photos = require('../electron/photo-library.cjs')
   const a = designs.importImageBuffer(pngFromPixels(image), 'a.png', 'managed')
   const second = new Uint8ClampedArray(data); second[0] = 70
@@ -89,6 +131,71 @@ console.log('ok - 人物大小和眼睛高度按同一目标对齐，无人脸�
   await processing.render({ ...modelArgs, model: 'quality' }, modelHost)
   assert.deepEqual(modelCalls, ['fast', 'quality'], '相同模型重复预览复用缓存')
   await assert.rejects(processing.render({ ...modelArgs, model: 'unknown' }, modelHost), /抠图模式/)
+  const { inputSize, photoModel } = require('../electron/photo-models.cjs')
+  assert.deepEqual(inputSize('ppmatting-v2', { width: 370, height: 498 }), [352, 480])
+  assert.deepEqual(inputSize('ppmatting-v1', { width: 900, height: 1200 }), [512, 672])
+  assert.deepEqual(inputSize('ppmatting-v1', { width: 1, height: 3040 }), [32, 1024])
+  assert.deepEqual(inputSize('fast', { width: 370, height: 498 }), [512, 704])
+  assert.deepEqual(inputSize('quality', { width: 900, height: 1200 }), [1024, 1024])
+  assert.equal(photoModel().version, 'modnet-07c308cf')
+  assert.throws(() => photoModel('__proto__'), /抠图模式/)
+  await assert.rejects(processing.render({ ...modelArgs, compare: 'true' }, modelHost), /开启人像/)
+  await assert.rejects(processing.render({ ...modelArgs, compare: true, recipe: basic }, modelHost), /开启人像/)
+  const keys = new Set([fastPreview.key, qualityPreview.key])
+  const previous = processing.revision(modelArgs.datasetId)
+  for (const model of ['ppmatting-v2', 'ppmatting-v1']) {
+    const preview = await processing.render({ ...modelArgs, model }, modelHost)
+    keys.add(preview.key)
+    const metrics = { inferenceMs: 165.2, peakRss: 123456789, width: 64, height: 64 }
+    const trial = await processing.render({ ...modelArgs, model, compare: true }, { processPhoto: async payload => {
+      assert.equal(payload.model, model)
+      assert.equal(payload.compare, true)
+      return { png: pngFromPixels(image), metrics }
+    } })
+    assert.equal(trial.cached, false)
+    assert.equal(trial.key, preview.key)
+    assert.deepEqual(trial.metrics, metrics)
+    const reused = await processing.render({ ...modelArgs, model }, modelHost)
+    assert.equal(reused.cached, true)
+    assert.equal(reused.metrics, undefined, '缓存结果不能冒充新耗时')
+    const saved = processing.savePreset({ name: model, recipe: modelArgs.recipe, model })
+    assert.equal(processing.listPresets().find(p => p.id === saved.id).model, model)
+    processing.deletePreset(saved)
+  }
+  assert.equal(keys.size, 4, '四款模型按权重分别缓存')
+  assert.equal(processing.revision(modelArgs.datasetId), previous, '对比不覆盖已应用样板或人员设置')
+  console.log('ok - 四款模型输入尺寸、独立缓存、对比强制推理及样板复用')
+  const smartArgs = { ...modelArgs, model: 'smart' }, smartCalls = []
+  const smartHost = { processPhoto: async ({ asset, model }) => {
+    smartCalls.push([asset.id, model])
+    const smart = asset.id === a.id
+      ? { model: 'ppmatting-v1', initial: ['soft'], remaining: [] }
+      : { model: 'ppmatting-v2', initial: ['background'], remaining: ['background'] }
+    return { png: pngFromPixels(image), analysis: { issues: [], smart } }
+  } }
+  await assert.rejects(processing.render({ ...smartArgs, compare: true }, smartHost), /单个抠图模型/)
+  assert.match(photoModel('smart').version, /7846bea9.*24639937/)
+  const smartPreview = await processing.render(smartArgs, smartHost)
+  assert.ok(!keys.has(smartPreview.key), '智能判定不能复用一款固定模型的缓存')
+  const smartBatch = { ...smartArgs, sampleAssetId: a.id, taskId: 'smart-apply' }
+  const smartResult = await processing.apply(smartBatch, smartHost)
+  assert.equal(smartResult.state.model, 'smart')
+  assert.deepEqual(smartCalls, [[a.id, 'smart'], [b.id, 'smart']], '整批应用复用预览、按原图去重')
+  const review = await processing.review({ datasetId: modelArgs.datasetId })
+  assert.equal(review.counts.blocking, 0)
+  assert.equal(review.counts.problems, 1)
+  assert.equal(review.rows[0].processing.model, 'ppmatting-v1')
+  assert.equal(review.rows[2].issues[0].code, 'cutout-background')
+  assert.match(review.rows[2].issues[0].message, /背景/)
+  await processing.apply({ ...smartBatch, taskId: 'smart-update', incremental: true }, smartHost)
+  assert.equal(smartCalls.length, 2)
+  const maskEdit = await processing.setSingle({ ...modelArgs, rowId: review.rows[0].rowId, model: 'fast' }, modelHost)
+  assert.equal(maskEdit.entry.model, 'fast')
+  const singles = await processing.review({ datasetId: modelArgs.datasetId })
+  assert.equal(singles.rows[0].processing.analysis.smart, undefined)
+  assert.equal(singles.rows[1].processing.model, 'ppmatting-v1', '单张改模型不能覆盖同源人员的智能结果')
+  processing.clear(modelArgs.datasetId)
+  console.log('ok - 智能预览与批量共用、增量、实际模型、复核和单人修改隔离')
   const oldQualityBatch = { datasetId: 'ds_processing', sampleAssetId: a.id, recipe: { ...basic, width: 65, cutout: true }, model: 'quality', taskId: 'old-quality' }
   await processing.apply(oldQualityBatch, modelHost)
   const oldStates = store.loadJson('photo-processing'); oldStates[0].modelVersion = 'birefnet-portrait-1ba1c8ff'; store.saveJson('photo-processing', oldStates)

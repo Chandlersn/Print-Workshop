@@ -168,6 +168,9 @@ async function main() {
       ['dataset:renameColumn', ['d1', 'k', '别名'], { id: 'd1', key: 'k', alias: '别名' }],
       ['dataset:addRow', ['d1'], { id: 'd1' }],
       ['catalog:fields', ['d1'], { id: 'd1' }],
+      ['project:save', [{ name: '校庆', tasks: [] }], { project: { name: '校庆', tasks: [] } }],
+      ['project:delete', ['p1'], { id: 'p1' }],
+      ['project:copy', [{ id: 'p1', name: '次年校庆' }], { id: 'p1', name: '次年校庆' }],
       ['template:get', ['t1'], { id: 't1' }],
       ['template:save', [{ name: '版式' }], { template: { name: '版式' } }],
       ['template:matchDataset', ['t1', 'd1'], { templateId: 't1', datasetId: 'd1' }],
@@ -193,7 +196,7 @@ async function main() {
     // 无参通道：params 为 undefined 是既有语义（api.call 内部会兜成 {}）
     const noArg = ['app:ping', 'app:env', 'app:cacheInfo', 'app:clearCache', 'app:changeDataDir',
       'app:resetDataDir', 'app:openDataDir', 'app:relaunch', 'dataset:importDialog',
-      'dataset:list', 'template:list', 'template:uploadBackgroundDialog', 'font:list',
+      'dataset:list', 'project:list', 'template:list', 'template:uploadBackgroundDialog', 'font:list',
       'font:uploadDialog', 'job:list']
     const badNoArg = noArg.filter((ch) => {
       const c = fire(ch)

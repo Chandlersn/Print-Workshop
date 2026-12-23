@@ -20,6 +20,57 @@ const csv = path.join(tmp, 'update.csv')
 const destination = path.join(tmp, 'copies')
 fs.mkdirSync(destination)
 
+async function printedFieldChanges() {
+  const grid = [['姓名','票号','发票','备注'], ...Array.from({ length:8 }, (_,i) =>
+    ['林 小明', 'T' + i, i >= 3 && i <= 5 ? '否' : '是', '内部资料'])]
+  const { id } = dataset.createDemoDataset(grid, '入场券名单', new Set(['姓名','票号']))
+  const ids = dataset.getDataset(id).recordIds
+  const tpl = mod('templates').saveTemplate({ datasetId:id, name:'入场券', pageSize:{id:'custom',w:90,h:65},
+    fields:[
+      {column:'姓名',x:10,y:10,fontSize:14,fitMode:'shrink'},
+      {column:'票号',x:50,y:20,kind:'qr',qrPrefix:'编号-',when:{column:'发票',op:'eq',value:'是'}},
+    ] })
+  const build = rows => print.buildBatchHtml(id, tpl.id, rows, {forBatches:true})
+  const before = build(null)
+  const save = built => print.createJob(mod('print-history').outputRecord('pdf', built, {datasetId:id,templateId:tpl.id}))
+  const full = save(before), partial = save(build([0,1,2,4]))
+  assert.equal(full.contentVersion, 2)
+  assert.doesNotMatch(JSON.stringify(before.historyRows), /内部资料|林 小明|编号-/)
+  const smart = () => api.call('job:historyScope', { smart:true, datasetId:id, templateId:tpl.id, mode:'pdf' })
+  const details = job => api.call('job:historyScope', { id:job.id, changesOnly:true, withDetails:true })
+  const edit = (index, key, value) => dataset.updateCell(id,index,key,value)
+  edit(0,'备注','仅资料')
+  edit(1,'姓名','周宁')
+  edit(2,'票号','新票号')
+  edit(3,'发票','是')
+  edit(4,'票号','未显示的票号')
+  edit(5,'发票','待定')
+  edit(6,'票号',' T6 ')
+  edit(7,'姓名','林   小明')
+  const after = build(null)
+  const selectionIds = [ids[1],ids[2],ids[3]], dataOnly = [ids[0],...ids.slice(4)]
+  for (let i = 0; i < ids.length; i++) {
+    const range = {start:i,end:i+1}
+    assert.equal(before.renderBatch(range) !== after.renderBatch(range),selectionIds.includes(ids[i]),'单人成品第 ' + (i+1) + ' 行')
+  }
+  assert.deepEqual(print.historyScope(full.id,true),selectionIds,'只选实际显示的文字、二维码和条件显隐变更')
+  assert.deepEqual(await details(full),{ selectionIds, dataOnly })
+  assert.deepEqual(await details(partial),{ selectionIds:ids.slice(1,3), dataOnly:[ids[0],ids[4]] })
+  assert.deepEqual((await smart()).changed,selectionIds)
+  assert.deepEqual((await smart()).dataOnly,dataOnly)
+  // 最新一条只覆盖第 1 人且仅有旧版的版式和照片摘要，仍需按整行核对。
+  const legacy = print.createJob({ datasetId:id,templateId:tpl.id,mode:'pdf',recordCount:1,partial:true,
+    historyRows:before.historyRows.slice(0,1).map(([key,row,front]) => [key,row,front.slice(0,2)]) })
+  assert.equal(legacy.contentVersion,1)
+  assert.deepEqual(await details(legacy),{selectionIds:[ids[0]],dataOnly:[]})
+  const mixed = await smart()
+  assert.equal(mixed.legacyFields,1)
+  assert.deepEqual(mixed.changed,ids.slice(0,4))
+  assert.deepEqual(mixed.dataOnly,ids.slice(4))
+  assert.throws(() => print.readHistoryRows({...full,contentVersion:1}),/校验失败/)
+  console.log('PASS 按实际成品筛选字段变更、未显示内容单列、部分范围与混合版本核对')
+}
+
 async function reprintSnapshots() {
   const { id }=dataset.createDemoDataset([['姓名','证号'],['同名','01'],['同名','02']],'补打测试',new Set(['姓名','证号']))
   const ds=dataset.getDataset(id)
@@ -33,6 +84,11 @@ async function reprintSnapshots() {
   const check=templateId=>api.call('job:historyScope',{smart:true,datasetId:id,templateId,mode:'pdf'})
   const select=()=>api.call('job:historyScope',{id:job.id,changesOnly:true})
   assert.deepEqual(await select(),[])
+  dataset.updateCell(id,0,'证号','03')
+  assert.deepEqual((await check(a.id)).dataOnly,[ds.recordIds[0]],'只改背面文字，正面单独核对为资料变更')
+  assert.deepEqual((await check(b.id)).changed,[ds.recordIds[0]])
+  assert.deepEqual(await select(),[ds.recordIds[0]],'按双面历史核对时背面文字变更需要补打')
+  dataset.updateCell(id,0,'证号','01')
   mod('templates').saveTemplate({...b,name:'只改模板名',editorGuides:[{id:'line',axis:'x',position:15}]})
   assert.deepEqual((await check(b.id)).changed,[],'模板改名和参考线无需补打')
   mod('templates').saveTemplate({...b,fields:[{...b.fields[0],x:35}]})
@@ -320,7 +376,7 @@ async function main() {
   const before = fs.readFileSync(manifestPath)
   await assert.rejects(backup.restore({ ...opts, source:independent.path, version:'0.8.0' }),/版本不匹配/)
   const previous = [{ version:'0.9.0', path:independent.path }]
-  for (const version of ['1.0.0', '1.0.1', '1.0.2', '1.0.3', '1.0.4', '1.0.5', '1.0.6']) {
+  for (const version of ['1.0.0', '1.0.1', '1.0.2', '1.0.3', '1.0.4', '1.0.5', '1.0.6', '1.3.0']) {
     const saved = await backup.backup({ ...opts, version })
     for (const older of previous) {
       const restored = await backup.restore({ ...opts, source:older.path, version })
@@ -332,6 +388,7 @@ async function main() {
   }
   assert.deepEqual(fs.readFileSync(manifestPath),before)
   console.log('PASS 归档照片跨块校验、人员范围、原件损坏、旧备份缺件隔离、独立快照恢复')
+  await printedFieldChanges()
   await reprintSnapshots()
 }
 main().catch(err => { console.error(err); process.exitCode = 1 }).finally(() => rmDeep(tmp))

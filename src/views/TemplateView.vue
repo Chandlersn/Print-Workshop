@@ -11,8 +11,10 @@ import { useGridFields } from '../lib/grid-fields.js'
  * - 排版示例：取名单首条非空记录，空值半透明提示（打印时将留空）
  * 吸附对齐 / 多选 / 撤销重做在 M4。
  */
-import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, onActivated, onDeactivated } from 'vue'
+import { ref, shallowRef, computed, watch, nextTick, onMounted, onBeforeUnmount, onActivated, onDeactivated } from 'vue'
 import CustomSelect from '../components/CustomSelect.vue'
+import FieldMappingDialog from '../components/FieldMappingDialog.vue'
+import { suggestFieldMappings } from '../lib/field-mapping.cjs'
 import DimensionInput from '../components/DimensionInput.vue'
 import FeedbackNotice from '../components/FeedbackNotice.vue'
 import { displayedDatasetId } from '../lib/active-dataset.js'
@@ -246,6 +248,8 @@ const templateKey = ref('')
 // 保存选择以最后一次落盘的工程为准。下拉框只是候选，同一工程升级版本仍可直接保存。
 const savedTemplate = ref(null)
 const saveDialog = ref(null)
+let cleanTemplate = ''
+const mappingTarget = shallowRef(null)
 const canSaveCopy = computed(() => !props.outputDraft && !activeIsBuiltin.value &&
   !!activeTpl.value?.id && savedTemplate.value?.id === activeTpl.value.id)
 const changedDesign = computed(() => {
@@ -261,6 +265,7 @@ const copyNameIssue = computed(() => {
 })
 function rememberTemplate(t) {
   savedTemplate.value = { id: t.id, name: t.name, designId: t.backgroundDesign?.id }
+  cleanTemplate = JSON.stringify(t)
   templateKey.value = t.id
   saveDialog.value = null
 }
@@ -727,6 +732,7 @@ const showStatusBand = computed(() => Boolean(
 let templateReadToken = 0
 function newTemplate() {
   templateReadToken++
+  mappingTarget.value = null
   cancelRulerDrag()
   savedTemplate.value = null
   selectedDesignId.value = ''
@@ -755,6 +761,7 @@ function newTemplate() {
   const preferred = !props.outputDraft && datasets.value.find(d => d.id === displayedDatasetId.value)
   const id = preferred?.id || ''
   activeTpl.value.datasetId = id
+  cleanTemplate = JSON.stringify(activeTpl.value)
   if (activeDatasetId.value === id) loadCatalog(id)
   else activeDatasetId.value = id
 }
@@ -780,8 +787,71 @@ function finishDraft(id = '') {
   emit('finish-output', id)
 }
 
-async function openTemplate(id) {
+// 从数据页直接套用内置模板时，模板页可能仍在初次加载，也可能缓存着未保存的排版。
+async function openBuiltin(id, datasetId = displayedDatasetId.value) {
   const token = ++templateReadToken
+  await nextTick()
+  await initialization
+  if (!viewActive || token !== templateReadToken || props.outputDraft) return
+  const builtin = templates.value.find(t => t.id === id && t.origin === 'builtin')
+  if (!builtin || (datasetId && !datasets.value.some(d => d.id === datasetId))) {
+    errorMsg.value = '未找到内置模板或目标名单，请重新选择。'
+    return
+  }
+  if (savingOutput.value || pendingConfirm.value || saveDialog.value) {
+    flash('请先完成当前模板操作，再套用内置模板。')
+    return
+  }
+  const open = () => {
+    if (!viewActive || token !== templateReadToken) return
+    templateTab.value = 'builtin'
+    return openTemplate(id, datasetId)
+  }
+  if (activeTpl.value && JSON.stringify(activeTpl.value) !== cleanTemplate) {
+    pendingConfirm.value = {
+      title: '放弃未保存的改动？',
+      message: `「${activeTpl.value.name}」有未保存的改动。打开「${builtin.name}」会丢弃这些改动。`,
+      confirmText: '放弃改动并打开',
+      action: open,
+    }
+    return
+  }
+  return open()
+}
+
+function updatePrintCount({ datasetId, printCols }) {
+  const roster = datasets.value.find(d => d.id === datasetId)
+  if (roster) roster.printCols = printCols
+  if (datasetId === activeDatasetId.value) loadCatalog(datasetId, true)
+}
+
+function cancelMapping() {
+  if (mappingTarget.value?.id !== activeDatasetId.value) {
+    const current = datasets.value.find(d => d.id === activeDatasetId.value)
+    flash(current ? `已取消套用，画布仍使用「${current.name}」。` : '已取消套用，请选择数据集。')
+  }
+  mappingTarget.value = null
+}
+
+function applyMapping(mapped) {
+  const roster = mappingTarget.value
+  if (!roster || roster.id !== mapped.datasetId || !activeTpl.value) return
+  mappingTarget.value = null
+  if (activeDatasetId.value === roster.id) pushUndo()
+  else {
+    // 撤销快照只存排版，不存名单。切换名单后不能恢复到旧名单的字段。
+    undoStack.value = []
+    redoStack.value = []
+  }
+  activeTpl.value.fields = mapped.fields
+  activeDatasetId.value = roster.id
+  errorMsg.value = ''
+  flash(`已套用「${roster.name}」，请核对画布${activeIsBuiltin.value ? '后另存为常用模板' : '后保存'}。`)
+}
+
+async function openTemplate(id, datasetId = displayedDatasetId.value) {
+  const token = ++templateReadToken
+  mappingTarget.value = null
   try {
     cancelRulerDrag()
     errorMsg.value = '' // 换模板即清掉旧报错——错误属于上一个模板，不该跟过来
@@ -789,19 +859,22 @@ async function openTemplate(id) {
     const template = await window.printpress.getTemplate(id)
     if (!viewActive || token !== templateReadToken) return
     // 只在打开内置原件时尝试当前表格。先核对所有字段，原件及示例绑定保留在磁盘上。
-    const roster = datasets.value.find(d => d.id === displayedDatasetId.value)
+    const roster = datasets.value.find(d => d.id === datasetId)
     if (template.origin === 'builtin' && roster?.rowCount && roster.source?.type !== 'demo' && roster.id !== template.datasetId) {
-      const match = await window.printpress.matchDataset(template.id, roster.id)
-      if (!viewActive || token !== templateReadToken || roster.id !== displayedDatasetId.value) return
-      if (match.ok) {
+      const columns = await window.printpress.fieldCatalog(roster.id)
+      if (!viewActive || token !== templateReadToken) return
+      const rows = suggestFieldMappings(template, columns)
+      const active = new Set(columns.filter(c => c.printOn).map(c => c.key))
+      if (rows.every(r => r.target === r.key && (!r.printable || active.has(r.key)))) {
         template.datasetId = roster.id
         flash(`正在套用「${roster.name}」，保存后生成常用副本`)
       } else {
-        flash(`「${roster.name}」有字段未匹配，仍显示内置模板原名单`)
+        mappingTarget.value = roster
       }
     }
     useSavedTemplate(template)
     ensureLayout() // 旧模板没有 layout 字段：补默认单页，避免下游读到 undefined
+    cleanTemplate = JSON.stringify(activeTpl.value)
     selectedIdx.value = -1
     multiSel.value = new Set()
     bgSelected.value = false
@@ -1044,7 +1117,7 @@ function onDrop(e) {
 }
 
 function onPaste(e) {
-  if (!activeTpl.value) return
+  if (!activeTpl.value || mappingTarget.value) return
   const items = e.clipboardData && e.clipboardData.items
   if (!items) return
   for (const item of items) {
@@ -1444,7 +1517,7 @@ function onKeydown(e) {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
   // 模态开着时一律不响应全局快捷键：确认弹窗上按 Delete 会把字段删掉，
   // 而弹窗问的正是「要不要删」——用户看着问号，字段已经没了。
-  if (pendingConfirm.value || saveDialog.value) return
+  if (pendingConfirm.value || saveDialog.value || mappingTarget.value) return
   if (!activeTpl.value) return
   if (e.key === 'Escape') { clearSelection(); return }
 
@@ -1627,11 +1700,12 @@ function clearSelection() {
 }
 
 function onBlankPointerDown(event) {
-  if (event.button !== 0 || pendingConfirm.value || saveDialog.value) return
+  if (event.button !== 0 || pendingConfirm.value || saveDialog.value || mappingTarget.value) return
   if (isNonFunctionalArea(event.target, '.field-box, .canvas-bg, .canvas-design, .props, .align-bar, .template-ruler')) clearSelection()
 }
 
 let viewMounted = false
+let initialization
 function bindTemplateEvents() {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('pointerdown', onBlankPointerDown, true)
@@ -1652,7 +1726,7 @@ onActivated(() => {
   startOutputDraft()
   bindTemplateEvents()
   if (viewMounted) {
-    refreshLists().then(fresh => {
+    initialization = refreshLists().then(fresh => {
       if (!fresh || !viewActive) return
       // KeepAlive 保留排版草稿，数据页改过的打印字段和样例仍需重新读取。
       return Promise.all([
@@ -1665,11 +1739,13 @@ onActivated(() => {
 onDeactivated(() => {
   viewActive = false
   templateReadToken++
+  mappingTarget.value = null
   clearSelection()
   unbindTemplateEvents()
 })
 
-onMounted(async () => {
+onMounted(() => { initialization = initializeView() })
+async function initializeView() {
   // 纸张与成品尺寸常量由主进程下发（单一权威定义源）
   try {
     const env = await window.printpress.getEnv()
@@ -1682,7 +1758,7 @@ onMounted(async () => {
   if (viewActive) bindTemplateEvents()
   try { await refreshLists() } catch (err) { errorMsg.value = extractError(err) }
   viewMounted = true
-})
+}
 
 onBeforeUnmount(() => {
   viewActive = false
@@ -1692,7 +1768,7 @@ onBeforeUnmount(() => {
 })
 
 // 顶栏持有「新建模板」按钮。
-defineExpose({ newTemplate })
+defineExpose({ newTemplate, openBuiltin })
 </script>
 
 <template>
@@ -1729,7 +1805,7 @@ defineExpose({ newTemplate })
             :key="t.id"
             class="tpl-item"
             :class="{ active: activeTpl && activeTpl.id === t.id, illustrated: t.preview }"
-            @click="openTemplate(t.id)"
+            @click="t.origin === 'builtin' ? openBuiltin(t.id) : openTemplate(t.id)"
           >
             <img v-if="t.preview" class="tpl-preview" :src="'pp://media/' + t.preview" alt="" />
             <span class="tpl-name">{{ t.name }}</span>
@@ -2048,6 +2124,9 @@ defineExpose({ newTemplate })
                 >{{ fieldPaletteCollapsed ? '展开字段' : '折叠字段' }}</button>
               </div>
               <template v-if="!fieldPaletteCollapsed">
+                <button v-if="!outputDraft && activeTpl.fields.length" type="button"
+                  class="palette-toggle mapping-button" data-testid="map-template-fields"
+                  @click="mappingTarget = datasets.find(d => d.id === activeDatasetId)">核对字段对应列</button>
                 <button
                   v-for="opt in fieldOptions"
                   :key="opt.value"
@@ -2085,7 +2164,7 @@ defineExpose({ newTemplate })
               </template>
               <template v-else-if="selectedField">
                 <div v-if="fieldMissing(selectedField)" class="fill-badge warn-strong">
-                  该字段的数据列在当前数据集中不存在——请删除本字段，或从上方字段面板重新添加
+                  名单中没有该列，请在字段面板核对对应列，或删除后重新添加。
                 </div>
                 <div v-if="selectedFill" class="fill-badge" :class="{ warn: selectedFill.suggestSkip }">
                   填充 {{ selectedFill.fill }}<template v-if="selectedFill.suggestSkip"> · 建议跳过</template>
@@ -2377,6 +2456,8 @@ defineExpose({ newTemplate })
       </div>
     </div>
 
+    <FieldMappingDialog v-if="mappingTarget && activeTpl" :template="activeTpl" :dataset="mappingTarget"
+      @activated="updatePrintCount" @confirm="applyMapping" @close="cancelMapping" />
     <BaseDialog v-if="saveDialog" title-id="save-choice-title" width="480px"
       :busy="savingOutput" @close="saveDialog = null">
       <form class="save-choice" data-testid="save-choice" @submit.prevent="saveTemplate('copy')">
@@ -2400,9 +2481,9 @@ defineExpose({ newTemplate })
     <!-- 危险操作确认（删除模板/字体） -->
     <ConfirmDialog
       v-if="pendingConfirm"
-      title="确认删除"
+      :title="pendingConfirm.title || '确认删除'"
       :message="pendingConfirm.message"
-      confirm-text="删除"
+      :confirm-text="pendingConfirm.confirmText || '删除'"
       @confirm="onConfirmConfirmed"
       @cancel="pendingConfirm = null"
     />
@@ -3087,6 +3168,7 @@ defineExpose({ newTemplate })
   border-color: var(--cinnabar);
   color: var(--accent-ink);
 }
+.mapping-button { grid-column: 1 / -1; color: var(--accent-ink); padding: 5px; font-size: 12px; }
 
 .palette-chip {
   min-width: 0;

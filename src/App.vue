@@ -1,5 +1,5 @@
 <script setup>
-import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, defineAsyncComponent, h } from 'vue'
+import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, defineAsyncComponent, h, nextTick } from 'vue'
 import DatasetView from './views/DatasetView.vue'
 import AppIcon from './components/AppIcon.vue'
 import BrandLogo from './components/BrandLogo.vue'
@@ -25,6 +25,7 @@ const TemplateView = lazyView(() => import('./views/TemplateView.vue'))
 const BackgroundDesignerView = lazyView(() => import('./views/BackgroundDesignerView.vue'))
 const PrintCenterView = lazyView(() => import('./views/PrintCenterView.vue'))
 const GuideDialog = lazyView(() => import('./components/GuideDialog.vue'))
+const ProjectDialog = lazyView(() => import('./components/ProjectDialog.vue'))
 
 const TABS = [
   { id: 'dataset', label: '数据', hint: '导入名单' },
@@ -41,6 +42,45 @@ const theme = ref('light')
 // 顶栏动作直接驱动各页暴露的方法，页面内不再重复一行按钮。
 const datasetRef = ref(null)
 const templateRef = ref(null)
+const printRef = ref(null)
+const workspace = ref(null)
+const lastProject = ref('')
+const projectPhotoRequest = shallowRef(null), photoRef = ref(null)
+watch(activeTab, tab => { if (tab !== 'photos') projectPhotoRequest.value = null })
+const sceneRequest = shallowRef(null)
+async function openWorkspace(options = {}) {
+  if (datasetRef.value && !await datasetRef.value.prepareLeave()) return
+  workspace.value = { projectId:lastProject.value, ...options }
+}
+async function importForScene(templateId) {
+  workspace.value = null
+  await navigateTo('dataset')
+  await nextTick()
+  if (activeTab.value === 'dataset') datasetRef.value?.startImportForScene(templateId)
+}
+async function applyScene(request) {
+  workspace.value = null
+  await navigateTo('template')
+  if (activeTab.value === 'template' && !outputDraft.value) sceneRequest.value = request
+}
+// 首次进入模板页需要等待异步组件。切走时丢弃未消费的请求。
+watch([templateRef, sceneRequest, activeTab], ([view, request, tab]) => {
+  if (!request) return
+  if (tab === 'template' && !view) return
+  sceneRequest.value = null
+  if (tab === 'template' && !outputDraft.value) view.openBuiltin(request.templateId, request.datasetId)
+}, { flush:'post' })
+async function previewTask(request) {
+  workspace.value = null
+  if (request.projectPhoto) {
+    projectPhotoRequest.value = { ...request, key:Date.now() }
+    await navigateTo('photos')
+    if (activeTab.value !== 'photos') projectPhotoRequest.value = null
+    return
+  }
+  if (activeTab.value === 'print') return printRef.value?.openProjectTask(request)
+  await navigateTo('print', request)
+}
 // 打印中心的临时编辑器与普通模板页分别缓存，创建副本时保留用户尚未保存的排版。
 const outputDraft = shallowRef(null)
 const draftResult = shallowRef(null)
@@ -467,6 +507,11 @@ onMounted(async () => {
       <span class="tb-spacer"></span>
       <!-- 页面主操作提到顶栏：各页原来头行只有一个右侧按钮、左半片空着，白占一整行。
            放到这里与顶栏同行，页面内容就能从最顶开始。 -->
+      <button class="theme-toggle header-action" data-testid="header-projects"
+        :disabled="!!outputDraft || datasetRef?.importing || photoRef?.isBusy || (activeTab === 'print' && !printRef)"
+        title="按场景选版，管理和复用项目" @click="openWorkspace()">
+        <AppIcon name="folder" :size="16" />制作与项目
+      </button>
       <button
         v-if="activeTab === 'dataset' && datasetRef"
         class="btn-primary header-action"
@@ -562,16 +607,21 @@ onMounted(async () => {
       <FeedbackNotice class="header-error" :error="dataDirError" :message="accentSaveError" neutral
         @close="dataDirError ? dataDirError = '' : accentSaveError = ''" />
       <KeepAlive include="TemplateView,BackgroundDesignerView,PrintCenterView">
-        <DatasetView v-if="activeTab === 'dataset'" ref="datasetRef" @return-to-print="navigateTo('print')" />
-        <PhotoLibraryView v-else-if="activeTab === 'photos'" @navigate="activeTab = $event" />
+        <DatasetView v-if="activeTab === 'dataset'" ref="datasetRef" @return-to-print="navigateTo('print')"
+          @scene-imported="openWorkspace($event)" />
+        <PhotoLibraryView v-else-if="activeTab === 'photos'" ref="photoRef" :key="projectPhotoRequest?.key || 'photos'"
+          :project-request="projectPhotoRequest" @navigate="activeTab = $event" />
         <TemplateView v-else-if="activeTab === 'template'" ref="templateRef" :key="outputDraft ? 'output-template' : 'template'"
           :output-draft="outputDraft" @finish-output="finishOutputTemplate" @preview="navigateTo('print', $event)" />
         <BackgroundDesignerView v-else-if="activeTab === 'designer'" />
-        <PrintCenterView v-else :pending-draft="outputDraft" :draft-result="draftResult" :preview-demo="previewDemo" @demo-read="previewDemo = false"
+        <PrintCenterView v-else ref="printRef" :pending-draft="outputDraft" :draft-result="draftResult" :preview-demo="previewDemo" @demo-read="previewDemo = false"
           :preview-request="previewRequest" @preview-read="previewRequest = null"
           @edit-template="editOutputTemplate" @result-read="draftResult = null" />
       </KeepAlive>
     </main>
+
+    <ProjectDialog v-if="workspace" :initial="workspace" @close="workspace = null" @project="lastProject = $event"
+      @import="importForScene" @apply="applyScene" @preview="previewTask" />
 
     <!-- 首启三步引导 -->
     <div v-if="showOnboarding" class="onboard-mask">
@@ -586,7 +636,7 @@ onMounted(async () => {
         </div>
         <h3 class="onboard-title">{{ ONBOARD_STEPS[onboardStep].title }}</h3>
         <p class="onboard-desc">{{ ONBOARD_STEPS[onboardStep].desc }}</p>
-        <p v-if="demoAvailable" class="onboard-note">已备好 5 套内置模板和示例名单。预览不会打印或导出文件。</p>
+        <p v-if="demoAvailable" class="onboard-note">在顶栏「制作与项目」从 5 套内置模板中选版并套用名单。预览示例不会打印或导出文件。</p>
         <div class="onboard-actions">
           <button class="onboard-skip" @click="skipOnboarding">跳过</button>
           <button v-if="demoAvailable" class="btn-ghost" data-testid="onboard-preview-demo" @click="openDemo">预览示例成品</button>
@@ -709,7 +759,7 @@ onMounted(async () => {
 .app-header {
   display: flex;
   align-items: center;
-  gap: 32px;
+  gap: clamp(12px, 1.3vw, 28px);
   padding: 12px 24px;
   border-bottom: 1px solid var(--line);
   background: var(--paper-card);
@@ -888,12 +938,19 @@ onMounted(async () => {
   color: var(--stone);
 }
 
-@media (max-width: 1180px) {
+@media (max-width: 1280px) {
   .app-header { gap: 10px; padding: 10px 18px; }
   .brand-sub, .nav-hint { display: none; }
   .app-nav { min-width: 0; gap: 4px; overflow-x: auto; }
   .nav-item { padding: 7px 8px; }
   .theme-toggle { flex: none; padding: 5px 8px; white-space: nowrap; }
+}
+@media (max-width: 1050px) {
+  .app-header { gap: 6px; padding-inline: 10px; }
+  .brand { gap: 6px; }
+  .brand-seal { font-size: 18px; letter-spacing: 1px; }
+  .app-nav { gap: 2px; }
+  .nav-item { padding-inline: 5px; }
 }
 
 .app-main {

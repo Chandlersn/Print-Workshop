@@ -139,7 +139,7 @@ function applySubjectMatte(image, mask, mw, mh, points, region) {
     image.data[i] *= alpha * sampleMask(prior, mw, mh, mx, my)
     if (image.data[i] > 32) subject++
   }
-  if (subject < Math.max(4, region.width * region.height * .002)) throw new Error('选区内未识别到可用人物，请扩大范围或重新圈选')
+  if (subject < Math.max(4, region.width * region.height * .002)) throw Object.assign(new Error('选区内未识别到可用人物，请扩大范围或重新圈选'), { code: 'EMPTY_MATTE' })
 }
 function applyMatte(image, mask, mw, mh, protectedArea = null) {
   const polygon = normalizeProtectPolygon(protectedArea)
@@ -166,7 +166,7 @@ function applyMatte(image, mask, mw, mh, protectedArea = null) {
     if (image.data[i] > 32) subject++
     }
   }
-  if (subject < image.width * image.height * .002) throw new Error('没有检测到可用的人物，请关闭抠图或更换样板照片')
+  if (subject < image.width * image.height * .002) throw Object.assign(new Error('没有检测到可用的人物，请关闭抠图或更换样板照片'), { code: 'EMPTY_MATTE' })
 }
 function alphaBounds(image) {
   let left = image.width, top = image.height, right = -1, bottom = -1

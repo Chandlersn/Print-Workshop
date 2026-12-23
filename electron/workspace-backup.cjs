@@ -84,7 +84,7 @@ function validateData(dir, entries, { signal, progress, prefix = '', assetDir = 
   for (const file of entries) {
     if (!file.path.startsWith(prefix)) continue
     const rel = file.path.slice(prefix.length)
-    if (rel.startsWith('archive/') || rel.startsWith('print-bg/')) files.set(rel, file.sha256)
+    if (rel === 'projects.json' || rel.startsWith('archive/') || rel.startsWith('print-bg/')) files.set(rel, file.sha256)
   }
   return new Promise((resolve, reject) => {
     const worker = new Worker(path.join(__dirname, 'workspace-verify-worker.cjs'), {
@@ -204,7 +204,7 @@ async function restore({ dataDir, assetDir, source, destination, version, progre
     throw Error('缺失素材清单不完整')
   // These releases share backup formats. All current reference checks still apply.
   const beta = value => Number(/^1\.4\.0-beta\.(\d+)$/.exec(value)?.[1])
-  const stableVersions = ['0.9.0', '1.0.0', '1.0.1', '1.0.2', '1.0.3', '1.0.4', '1.0.5', '1.0.6']
+  const stableVersions = ['0.9.0', '1.0.0', '1.0.1', '1.0.2', '1.0.3', '1.0.4', '1.0.5', '1.0.6', '1.3.0']
   const savedVersion = stableVersions.indexOf(manifest.version)
   const compatible = (savedVersion >= 0 && savedVersion < stableVersions.indexOf(version)) ||
     (beta(version) >= 9 && beta(manifest.version) <= beta(version))

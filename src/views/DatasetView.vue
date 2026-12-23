@@ -16,7 +16,7 @@ import { toUserMessage } from '../../electron/user-error.cjs'
 import FeedbackNotice from '../components/FeedbackNotice.vue'
 import { describeOutput } from '../../electron/output-status.cjs'
 
-const emit = defineEmits(['return-to-print'])
+const emit = defineEmits(['return-to-print', 'scene-imported'])
 const datasets = ref([])
 const activeId = ref(activeDataset.value)
 const detail = ref(null)
@@ -373,12 +373,13 @@ async function selectDataset(id) {
   }
 }
 
-async function startImport() {
+function startImport() { return startImportForScene('') }
+async function startImportForScene(templateId) {
   errorMsg.value = ''
   try {
     const result = await window.printpress.importDatasetDialog()
     if (result.canceled) return
-    await importFromPath(result.filePath)
+    await importFromPath(result.filePath, templateId)
   } catch (err) {
     errorMsg.value = extractError(err)
   }
@@ -402,22 +403,26 @@ function onDrop(e) {
 }
 
 // ---- 导入主流程：检视 →（Excel 多表）工作表选择 → 导入 ----
-async function importFromPath(filePath) {
+async function finishImport(id, templateId) {
+  await refreshList(id)
+  if (templateId && detail.value?.id === id) emit('scene-imported', { templateId, datasetId:id })
+}
+async function importFromPath(filePath, templateId = '') {
   importing.value = true
   errorMsg.value = ''
   try {
     const r = await window.printpress.inspectFile(filePath)
     if (r.kind === 'csv') {
-      await refreshList(r.datasets[0].id)
+      await finishImport(r.datasets[0].id, templateId)
     } else if (r.sheets.length === 1) {
       // 单表快速路径：按检测结果直接导入（不打扰用户）
       const res = await window.printpress.importSheets({
         filePath: r.filePath, mode: 'split',
         selections: [{ name: r.sheets[0].name, headerRow: r.sheets[0].headerRow }],
       })
-      await refreshList(res[0].id)
+      await finishImport(res[0].id, templateId)
     } else {
-      openSheetPicker(r)
+      openSheetPicker({ ...r, templateId })
     }
   } catch (err) {
     errorMsg.value = extractError(err)
@@ -461,8 +466,9 @@ async function confirmImport() {
       mode: importMode.value,
       selections: picked.map((s) => ({ name: s.name, headerRow: s.headerInput })),
     })
+    const templateId = sheetPicker.value.templateId
     closeSheetPicker()
-    await refreshList(res[0].id)
+    await finishImport(res[0].id, templateId)
   } catch (err) {
     pickerError.value = extractError(err)
   } finally {
@@ -832,7 +838,7 @@ watch(() => cellNav.req, async (req) => {
 
 
 // 顶栏持有「导入表格」按钮：暴露动作与其状态，页面内不再重复一行。
-defineExpose({ startImport, importing, prepareLeave })
+defineExpose({ startImport, startImportForScene, importing, prepareLeave })
 </script>
 
 <template>

@@ -14,6 +14,8 @@ import ConfirmDialog from '../components/ConfirmDialog.vue'
 import { gotoCell } from '../lib/cell-nav.js'
 import { displayedDatasetId } from '../lib/active-dataset.js'
 import { resolveReprintScope, layoutFallbackText, filterRowIndexes } from '../lib/print-scope.cjs'
+import { resolveProjectOutput } from '../lib/project-output.js'
+import { selectTaskRows } from '../../electron/project-task.cjs'
 import { formatBytes } from '../lib/format-bytes.cjs'
 import { toUserMessage } from '../../electron/user-error.cjs'
 import FeedbackNotice from '../components/FeedbackNotice.vue'
@@ -29,6 +31,7 @@ import { usePrintHistory } from '../lib/print-history.js'
 import PreflightDialog from '../components/PreflightDialog.vue'
 import PrintCalibration from '../components/PrintCalibration.vue'
 import TemplateBundle from '../components/TemplateBundle.vue'
+import FieldMappingDialog from '../components/FieldMappingDialog.vue'
 import ProductionTools from '../components/ProductionTools.vue'
 import { hasOutput, jointRosters } from '../lib/review-output.js'
 import { describeOutput, summarizeOutputs } from '../../electron/output-status.cjs'
@@ -36,6 +39,7 @@ import { describeOutput, summarizeOutputs } from '../../electron/output-status.c
 const props = defineProps({ pendingDraft: Object, draftResult: Object, previewDemo: Boolean, previewRequest: Object })
 const emit = defineEmits(['edit-template', 'result-read', 'demo-read', 'preview-read'])
 const pendingPreview = shallowRef(null)
+const projectScope = shallowRef(null), resolvingProject = ref(false)
 const openingPreview = ref(false)
 let activation = 0
 let printActive = false
@@ -52,6 +56,7 @@ function previewReview(position) {
 }
 const historyOpen = ref(false)
 const comparingJob = ref('')
+const historyChoices = shallowRef(null)
 let historyRead = 0
 const { jobs, refreshJobs, historyLoading, selectedJobIds, allHistorySelected, historyDeleting,
   pendingDelete, toggleHistoryJob, toggleAllHistory, deleteJob, deleteSelectedJobs, confirmDelete } = usePrintHistory(say, fmtTime)
@@ -436,6 +441,7 @@ function loadDetail() {
 
 /** 设置出片范围：null = 全量；数组 = 部分。同时记录行数快照供漂移守卫比对 */
 function setScope(rows) {
+  projectScope.value = null
   selRows.value = Array.isArray(rows) && rows.length ? [...rows].sort((a, b) => a - b) : null
   selRowsMeta.value = selRows.value ? { dsId: selDs.value, recordIds: selRows.value.map(index => dsDetail.value?.recordIds?.[index]) } : null
   scopeNeedsReview.value = Boolean(selRowsMeta.value?.recordIds.some(id => !id))
@@ -449,10 +455,15 @@ function guardScope() {
     if (cur?.id !== selRowsMeta.value.dsId) throw new Error('名单已变化')
     const resolved = resolveReprintScope({ partial: true, selection: selRows.value, selectionIds: selRowsMeta.value.recordIds }, cur.recordIds)
     if (resolved.reason) throw new Error(resolved.reason)
+    if (projectScope.value) {
+      const expected = selectTaskRows(projectScope.value.task, cur, projectScope.value.ids)
+      if (expected.length !== resolved.rows.length || expected.some((row,i) => row !== resolved.rows[i])) throw Error('筛选已变化')
+    }
     if (resolved.rows.some((row, i) => row !== selRows.value[i])) selRows.value = resolved.rows
   } catch (err) {
     selRows.value = null
     selRowsMeta.value = null
+    projectScope.value = null
     scopeNeedsReview.value = true
     say('名单或所选人员已变化，请重新选择打印范围')
   }
@@ -496,10 +507,17 @@ const rebindShow = ref(false)
 const rebindDsId = ref('')
 const rebindResult = ref(null)
 const rebindBusy = ref(false)
+const mapping = shallowRef(null)
+const mappingError = ref('')
+const rebindRevision = ref(0)
+function columnsActivated({ datasetId, printCols }) {
+  datasets.value = datasets.value.map(d => d.id === datasetId ? { ...d, printCols } : d)
+  rebindRevision.value++
+}
 const rebindOptions = computed(() =>
   datasets.value
     .filter((d) => d.id !== boundTpl.value?.datasetId)
-    .map((d) => ({ value: d.id, label: `${d.name}（${d.rowCount} 行）` })))
+    .map((d, i) => ({ value: d.id, label: `${i + 1}. ${d.name}（${d.rowCount} 行）` })))
 
 const zoomOptions = [
   { value: '25', label: '25%' },
@@ -548,21 +566,63 @@ function say(msg, persistent = false) {
   toastTimer = persistent ? null : setTimeout(dismissToast, 6000)
 }
 
-function selectRosterPreview(template) {
+async function selectRosterPreview(template) {
+  if (template.projectRequest) {
+    const token = activation
+    resolvingProject.value = true
+    try {
+      const setup = await resolveProjectOutput(template.projectRequest)
+      if (token === activation && printActive) installRosterPreview(template, setup)
+    } catch (err) {
+      if (token === activation) {
+        cancelRosterPreview()
+        say('项目任务未打开。' + toUserMessage(err), true)
+      }
+    } finally { resolvingProject.value = false }
+    return
+  }
+  installRosterPreview(template)
+}
+function installRosterPreview(template, setup) {
   pendingPreview.value = null
   const sameDataset = selDs.value === template.datasetId
   const unchanged = sameDataset && selTpl.value === template.id && !selRows.value
   selTpl.value = template.id
   selDs.value = template.datasetId
-  setScope(null)
+  if (setup) {
+    pendingDetail = null
+    dsDetail.value = setup.ds
+    const output = setup.output
+    if (output) {
+      outputDpi.value = String(output.dpi)
+      imageFormat.value = output.format
+      imageQuality.value = output.quality ?? 90
+      const fields = output.fields || setup.ds.columns.map(c => c.key)
+      imageNameField1.value = fields[0] || ''
+      imageNameField2.value = fields[1] || ''
+    }
+  }
+  setScope(setup?.rows)
+  if (setup?.label) projectScope.value = { task:template.projectRequest.projectTask, ids:template.projectRequest.projectIds, label:setup.label }
   // 同一模板可能刚改过，不能沿用上一次的名单、预览或字段检查。
-  if (sameDataset) loadDetail()
+  if (template.projectTemplates) openProjectBundle(template)
+  else if (sameDataset && !setup) loadDetail()
   if (unchanged) {
     checkMatchingFields()
     if (previewPage.value) previewPage.value = 0
     else rebuildPreview()
     loadPhotoPreflight()
   }
+}
+
+async function openProjectBundle(template) {
+  const token = activation
+  await loadDetail()
+  await nextTick()
+  if (token !== activation || selTpl.value !== template.id || selDs.value !== template.datasetId ||
+      selRows.value || scopeNeedsReview.value || busy.value) return
+  if (!bundleTools.value) { say('未能读取项目名单，请重新打开任务。', true); return }
+  bundleTools.value.open(null, template.projectTemplates, template.projectRequest?.projectTasks)
 }
 
 function cancelRosterPreview() {
@@ -573,7 +633,8 @@ function cancelRosterPreview() {
   }
 }
 
-function startRosterPreview({ datasetId, templateId }) {
+function startRosterPreview(request) {
+  const { datasetId, templateId, projectTemplates } = request
   const editingPhoto = photoEditDirty.value || photoEditBusy.value || photoInteraction.value
   if (editingPhoto || busy.value || props.pendingDraft || props.draftResult || showValidate.value || scopeOpen.value ||
       historyOpen.value || rebindShow.value || reviewOpen.value || photoIssuesOpen.value || pendingDelete.value) {
@@ -607,11 +668,12 @@ function startRosterPreview({ datasetId, templateId }) {
     say(template?.bundleIssue || (template ? '模板中还没有可输出的内容。' : '刚保存的模板已不存在或已更换名单。'), true)
     return false
   }
+  const target = request.projectTask || projectTemplates ? { ...template, projectTemplates, projectRequest:request } : template
   if (!replaceScope) {
-    selectRosterPreview(template)
+    selectRosterPreview(target)
     return true
   }
-  pendingPreview.value = template
+  pendingPreview.value = target
   return false
 }
 
@@ -1037,6 +1099,7 @@ const outputHint = computed(() => {
 
 // 模板切换 → 自动带出绑定的数据集（模板保存时已绑定；旧模板未绑定时才需手选）
 watch(selTpl, () => {
+  if (projectScope.value?.task.templateId !== selTpl.value) projectScope.value = null
   const tpl = templates.value.find((t) => t.id === selTpl.value)
   selDs.value = (tpl && tpl.datasetId && datasets.value.some((d) => d.id === tpl.datasetId))
     ? tpl.datasetId
@@ -1068,15 +1131,47 @@ function openRebind() {
 }
 
 /** 选择候选数据集后即时做字段匹配预检，结果直接展示 */
-watch(rebindDsId, async () => {
+watch([rebindDsId, selTpl, rebindShow, rebindRevision], async ([datasetId, templateId, open], _old, onCleanup) => {
   rebindResult.value = null
-  if (!rebindDsId.value || !selTpl.value) return
+  if (!open || !datasetId || !templateId) return
+  let current = true
+  onCleanup(() => { current = false })
   try {
-    rebindResult.value = await window.printpress.matchDataset(selTpl.value, rebindDsId.value)
+    const result = await window.printpress.matchDataset(templateId, datasetId)
+    if (current) rebindResult.value = result
   } catch (err) {
-    say(`匹配校验失败：${toUserMessage(err)}`)
+    if (current) say(`匹配校验失败：${toUserMessage(err)}`)
   }
 })
+
+async function reviewMapping() {
+  if (rebindBusy.value || !rebindResult.value) return
+  const dataset = datasets.value.find(d => d.id === rebindDsId.value)
+  if (!dataset) return
+  rebindBusy.value = true
+  try {
+    const template = await window.printpress.getTemplate(selTpl.value)
+    mappingError.value = ''
+    mapping.value = { template, dataset }
+  } catch (err) { say(toUserMessage(err)) }
+  finally { rebindBusy.value = false }
+}
+
+// 对照后生成独立模板，旧项目和原名单上的历史仍可原样使用。
+async function saveMapping(mapped) {
+  if (rebindBusy.value || mapped.id !== selTpl.value || mapped.datasetId !== rebindDsId.value) return
+  rebindBusy.value = true
+  try {
+    const saved = await window.printpress.saveTemplate({ ...mapped, id:'', name:mapped.name + ' · ' + mapping.value.dataset.name })
+    mapping.value = null
+    rebindShow.value = false
+    await refreshAll({ templateId:saved.id, datasetId:saved.datasetId })
+    say('已另存为「' + saved.name + '」，原模板保留。')
+  } catch (err) {
+    if (mapping.value) mappingError.value = toUserMessage(err)
+    else say('副本已保存，预览加载失败。' + toUserMessage(err))
+  } finally { rebindBusy.value = false }
+}
 
 async function confirmRebind() {
   if (!rebindResult.value?.ok || rebindBusy.value) return
@@ -1110,8 +1205,10 @@ watch(bundleTools, panel => {
 
 // 数据集变化 → 清空行级范围（旧索引对新数据集无意义）并重载行数据
 watch(selDs, async () => {
-  setScope(null)
-  await loadDetail()
+  if (projectScope.value?.task.datasetId !== selDs.value) {
+    setScope(null)
+    await loadDetail()
+  }
   const keys = imageNameFieldOptions.value.map(option => option.value)
   if (!keys.includes(imageNameField1.value)) imageNameField1.value = keys[0] || ''
   if (!keys.includes(imageNameField2.value) || imageNameField2.value === imageNameField1.value) {
@@ -1386,7 +1483,7 @@ async function openSnapshot(jobId) {
 
 const pending = ref([])
 watch(historyOpen, async open => {
-  if (!open) { historyRead++; comparingJob.value = ''; return }
+  if (!open) { historyRead++; comparingJob.value = ''; historyChoices.value = null; return }
   try { pending.value = await window.printpress.pendingImages() }
   catch (err) { say(toUserMessage(err)) }
 })
@@ -1430,7 +1527,7 @@ function selectChanged(ids, smart = false) {
   return true
 }
 
-async function reprint(job, changesOnly = false) {
+async function reprint(job, changesOnly = false, selectionIds = null) {
   if (busy.value || photoEditBusy.value || comparingJob.value || historyDeleting.value) return
   if (photoEditDirty.value) { say('请先保存或撤销当前照片调整'); return }
   if (!templates.value.some((t) => t.id === job.templateId)) {
@@ -1447,14 +1544,19 @@ async function reprint(job, changesOnly = false) {
     say('原模板已换绑到其他名单，无法安全补打这条历史记录')
     return
   }
-  let selectionIds
-  if (job.scopeDigest || job.hasSelectionIds) {
+  if (!selectionIds && (job.scopeDigest || job.hasSelectionIds)) {
     const seq = ++historyRead
     comparingJob.value = job.id
-    try { selectionIds = await window.printpress.historyScope({ id: job.id, changesOnly, allowLegacy:true }) }
+    let result
+    try { result = await window.printpress.historyScope({ id: job.id, changesOnly, allowLegacy:true, withDetails:changesOnly }) }
     catch (err) { if (seq === historyRead) say(toUserMessage(err)); return }
     finally { if (seq === historyRead) comparingJob.value = '' }
     if (seq !== historyRead || !historyOpen.value || !printActive || busy.value || !jobs.value.some(item => item.id === job.id)) return
+    if (changesOnly && result.dataOnly.length) {
+      historyChoices.value = { job, ...result }
+      return
+    }
+    selectionIds = changesOnly ? result.selectionIds : result
     if (changesOnly && !selectionIds.length) {
       say(job.contentVersion ? '没有新增人员或内容变更' : '名单没有变更，旧版照片和版式请手动核对')
       return
@@ -1520,6 +1622,20 @@ function fmtTime(iso) {
 
 const modeLabel = { pdf: '导出 PDF', print: '打印', images: '导出图片', grouped: '分组导出（已下线）' }
 const statusLabel = { ok: '完成', failed: '失败', canceled: '取消' }
+
+// 已在打印中心时不会再次触发 onActivated，仍需按最新绑定核验项目，并保护选行和未保存调整。
+async function openProjectTask(request) {
+  if (!printActive || refreshingRecords.value || openingPreview.value || resolvingProject.value || busy.value ||
+      photoEditDirty.value || photoEditBusy.value || photoInteraction.value) {
+    say('请先完成当前操作并保存照片调整，再打开项目任务。', true)
+    return
+  }
+  openingPreview.value = true
+  try { await refreshAll(request) }
+  catch (err) { say(toUserMessage(err), true) }
+  finally { openingPreview.value = false }
+}
+defineExpose({ openProjectTask })
 
 onActivated(async () => {
   const token = ++activation
@@ -1590,11 +1706,14 @@ onDeactivated(() => {
 </script>
 
 <template>
-  <section class="page" :inert="openingPreview || !!pendingPreview || !!pendingOutput">
+  <section class="page" :inert="openingPreview || resolvingProject || !!pendingPreview || !!pendingOutput">
     <ConfirmDialog v-if="pendingOutput" title="确认使用另一份名单？" :danger="false"
       :message="pendingOutput.message" :confirm-text="'继续' + pendingOutput.label"
       @confirm="pendingOutput.confirm()" @cancel="pendingOutput = null" />
-    <ConfirmDialog v-if="pendingPreview" title="切换到整份名单？" :danger="false"
+    <ConfirmDialog v-if="pendingPreview?.projectRequest" title="切换到项目范围？" :danger="false"
+      :message="`将按项目设置预览「${pendingPreview.datasetName}」。取消可保留原来的打印范围。`"
+      confirm-text="预览项目" @confirm="selectRosterPreview(pendingPreview)" @cancel="cancelRosterPreview" />
+    <ConfirmDialog v-else-if="pendingPreview" title="切换到整份名单？" :danger="false"
       :message="`将用「${pendingPreview.name}」预览「${pendingPreview.datasetName}」的全部人员。取消可保留原来的打印范围。`"
       confirm-text="预览全部" @confirm="selectRosterPreview(pendingPreview)" @cancel="cancelRosterPreview" />
     <PageHeader class="print-header" title="打印中心">
@@ -1725,6 +1844,7 @@ onDeactivated(() => {
       </span>
       <span class="scope-note">
         出片范围：{{ scopeLabel }}
+        <strong v-if="projectScope" data-testid="print-project-scope"> · {{ projectScope.label }}</strong>
         <strong v-if="retainedScope" class="scope-retained"> · 已保留另一份名单的选行</strong>
         <template v-if="partialScope"> · 不计入全量出片</template>
       </span>
@@ -1897,8 +2017,18 @@ onDeactivated(() => {
     </div>
 
     <div v-if="historyOpen" class="modal-mask history-mask" @click.self="historyOpen = false" @keydown.esc.window="historyOpen = false">
-      <section class="modal history-modal" role="dialog" aria-modal="true" aria-labelledby="history-title">
-        <header class="history-head">
+      <section class="modal history-modal" :class="{ 'history-choices': historyChoices }" role="dialog" aria-modal="true" aria-labelledby="history-title">
+        <template v-if="historyChoices">
+          <h3 id="history-title" class="modal-title">选变更 · {{ historyChoices.job.templateName }}</h3>
+          <p class="modal-sub">{{ historyChoices.job.datasetName }} · {{ fmtTime(historyChoices.job.createdAt) }}</p>
+          <p class="modal-sub">有 {{ historyChoices.dataOnly.length }} 人只修改了资料，成品未变。可单独选中预览，{{ historyChoices.job.partial ? '只核对原任务中的人员。' : '全量任务也会选中新增人员。' }}</p>
+          <div class="modal-actions">
+            <button class="btn btn-mini" @click="historyChoices = null">返回历史</button>
+            <button class="btn btn-mini" data-testid="history-pick-data-only" @click="reprint(historyChoices.job, true, historyChoices.dataOnly)">仅资料变更 · {{ historyChoices.dataOnly.length }} 人</button>
+            <button class="btn btn-mini btn-primary" data-testid="history-pick-output" :disabled="!historyChoices.selectionIds.length" @click="reprint(historyChoices.job, true, historyChoices.selectionIds)">{{ historyChoices.job.partial ? '成品变更' : '成品变更和新增' }} · {{ historyChoices.selectionIds.length }} 人</button>
+          </div>
+        </template>
+        <header v-else class="history-head">
           <div>
             <h3 id="history-title" class="modal-title">打印历史</h3>
             <p v-if="historyLoading" class="history-count">正在读取历史…</p>
@@ -1907,7 +2037,7 @@ onDeactivated(() => {
           </div>
           <button class="btn btn-mini" @click="historyOpen = false">关闭</button>
         </header>
-        <div class="history-table-wrap">
+        <div v-show="!historyChoices" class="history-table-wrap">
           <div v-for="item in pending" :key="item.id" class="resume-item">
             <div><b>{{ item.title }}</b> <span v-if="!item.invalid">· 待续出 {{ item.count }}/{{ item.total }} 张已登记</span>
               <div>{{ item.directory }}</div>
@@ -1915,7 +2045,7 @@ onDeactivated(() => {
             <button class="btn btn-mini" v-if="!item.invalid" :disabled="busy || photoEditBusy || photoEditDirty" @click="resumeImages(item)">校验并续出</button>
             <button class="btn btn-mini" :disabled="busy" @click="discardImages(item.id)">移除记录</button>
           </div>
-          <p class="history-count">「重打」使用原人员与当前内容。「选变更」核对名单、照片和版式，全量任务也包含新增人员。标记「仅名单」的旧记录没有照片和版式摘要。</p>
+          <p class="history-count">「重打」使用原人员与当前内容。「选变更」核对文字、二维码、照片和版式，另列仅资料变更。全量任务也选新增人员。旧记录按整行核对，「仅名单」无法核对照片和版式。</p>
           <PagedItems v-if="jobs.length || historyLoading" :items="jobs" v-slot="{ items }">
           <table class="job-table">
             <thead>
@@ -1940,7 +2070,7 @@ onDeactivated(() => {
                 <td class="row-actions">
                   <button v-if="j.snapshot" class="btn btn-mini" @click="openSnapshot(j.id)">查看</button>
                   <button class="btn btn-mini" :disabled="busy || !!comparingJob || historyDeleting" @click="reprint(j)">{{ j.trial ? '恢复试打' : '重打' }}</button>
-                  <button v-if="j.scopeDigest" class="btn btn-mini" :disabled="busy || !!comparingJob || historyDeleting" @click="reprint(j, true)">{{ comparingJob === j.id ? '核对中…' : j.contentVersion ? '选变更' : '选变更（仅名单）' }}</button>
+                  <button v-if="j.scopeDigest" class="btn btn-mini" :disabled="busy || !!comparingJob || historyDeleting" @click="reprint(j, true)">{{ comparingJob === j.id ? '核对中…' : j.contentVersion === 2 ? '选变更' : j.contentVersion ? '选变更（整行）' : '选变更（仅名单）' }}</button>
                   <button class="btn btn-mini job-del" :disabled="busy || !!comparingJob || historyDeleting" @click="deleteJob(j)">删除</button>
                 </td>
               </tr>
@@ -2041,7 +2171,7 @@ onDeactivated(() => {
           模板「{{ boundTpl?.name }}」的 {{ boundTpl?.fieldCount }} 个字段将与新数据集匹配：
           每个字段都必须在新数据集列头激活「印」，否则不能换绑。
         </p>
-        <CustomSelect v-model="rebindDsId" :options="rebindOptions" placeholder="选择新数据集" width="100%" />
+        <CustomSelect v-model="rebindDsId" :disabled="rebindBusy" :options="rebindOptions" placeholder="选择新数据集" width="100%" />
         <div v-if="rebindResult" class="rebind-result" :class="{ ok: rebindResult.ok }">
           <template v-if="rebindResult.ok">
             <span class="det-flag st-ok">匹配通过</span>
@@ -2055,12 +2185,19 @@ onDeactivated(() => {
             </span>
           </template>
         </div>
+        <p v-if="boundTpl?.fieldCount" class="modal-sub">核对字段后可另存为副本，保留原模板和原项目。</p>
+        <p v-if="boundTpl?.origin !== 'builtin' && rebindResult?.ok" class="modal-sub">直接换绑将改变原模板，原项目需要重新添加任务。</p>
         <div class="modal-actions">
-          <button class="btn" @click="rebindShow = false">取消</button>
-          <button class="btn btn-primary" :disabled="!rebindResult?.ok || rebindBusy" @click="confirmRebind">确认换绑</button>
+          <button class="btn" :disabled="rebindBusy" @click="rebindShow = false">取消</button>
+          <button v-if="boundTpl?.fieldCount" class="btn btn-primary" data-testid="rebind-map"
+            :disabled="!rebindResult || rebindBusy" @click="reviewMapping">核对字段并另存</button>
+          <button v-if="boundTpl?.origin !== 'builtin'" class="btn" :disabled="!rebindResult?.ok || rebindBusy" @click="confirmRebind">确认换绑</button>
         </div>
       </div>
     </div>
+    <FieldMappingDialog v-if="mapping" :template="mapping.template" :dataset="mapping.dataset"
+      confirm-label="另存副本并预览" :busy="rebindBusy" :error="mappingError"
+      @activated="columnsActivated" @close="mapping = null" @confirm="saveMapping" />
 
     <!-- 行级出片范围选择：默认全选，可取消后搜索勾选（补打 / 分批） -->
     <div v-if="scopeOpen" class="modal-mask">
@@ -2430,6 +2567,8 @@ onDeactivated(() => {
 .resume-item { display: flex; align-items: center; gap: 10px; padding: 12px; background: var(--surface); border-bottom: 1px solid var(--line); font-size: 13px; }
 .resume-item > div { flex: 1; overflow-wrap: anywhere; }
 .modal.history-modal { width: min(1120px, calc(100vw - 32px)); max-height: 86vh; }
+.modal.history-choices { width: min(510px, calc(100vw - 32px)); overflow: auto; overflow-wrap: anywhere; }
+.history-choices .modal-actions { flex-wrap: wrap; margin-top: 10px; }
 .history-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
 .history-head .modal-title { margin: 0; }
 .history-count { margin: 4px 0 0; color: var(--stone); font-size: 12px; }

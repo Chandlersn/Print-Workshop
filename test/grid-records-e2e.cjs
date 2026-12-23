@@ -9,7 +9,7 @@ const templates = require('../electron/templates.cjs')
 const print = require('../electron/print.cjs')
 const printer = require('../electron/printer.cjs')
 const rows = ['李明','李明','周宁','沈一然','赵晨','王晓雨','刘嘉怡','杨岚','陈远'].map((姓名,i) => ({
-  姓名, 考号:'2026120' + (i + 1), 考场:i<5 ? '第一考场' : '第二考场',
+  姓名, 考号:'2026120' + (i + 1), 考场:i<5 ? '第一考场' : '第二考场', 备注:'未领取',
 }))
 const ids = rows.map(row => row.考号)
 const out = path.join(root,'.workbuddy-ai','tmp','grid-records')
@@ -182,7 +182,12 @@ run(async () => {
   finally { subset.destroy() }
   await textButton('.tpl-tabs button','内置')
   await textButton('.tpl-name','内置奖状')
-  await wait("document.querySelectorAll('.canvas-cell').length===1 && document.querySelector('.grid-field-0')?.textContent==='一等奖'")
+  await wait("document.querySelector('.cd-box')?.innerText.includes('放弃改动并打开')")
+  await textButton('.cd-btn','放弃改动并打开')
+  await wait("!!document.querySelector('dialog[open] select[data-source=奖项]')")
+  assert.ok(await evaluate("document.querySelector('[data-testid=confirm-field-mapping]').disabled"),'准考证名单缺奖项列，不能直接套用')
+  await action('cancel-field-mapping')
+  await wait("!document.querySelector('[data-testid=field-mapping]') && document.querySelectorAll('.canvas-cell').length===1 && document.querySelector('.grid-field-0')?.textContent==='一等奖'")
   await textButton('.tpl-name','内置考试')
   await wait("document.querySelectorAll('.canvas-cell').length===8 && document.querySelector('.grid-field-1')?.textContent==='20261201'")
   assert.equal(templates.getTemplate(builtin.id).datasetId,demo.id,'原始内置模板仍绑定示例名单')
@@ -192,6 +197,7 @@ run(async () => {
   const job=print.createJob({datasetId,templateId:tpl.id,templateName:tpl.name,mode:'pdf',recordCount:9,totalRows:9,
     historyRows:archive.historyRows,snapshotHtml:archive.snapshotHtml,photoAssets:archive.photoAssets})
   require('../electron/dataset.cjs').updateCell(datasetId,0,'姓名','李明甲')
+  require('../electron/dataset.cjs').updateCell(datasetId,2,'备注','已领取')
   require('../electron/photo-overrides.cjs').set({datasetId,templateId:tpl.id,rowId:ids[0],layerId:'portrait',fit:'cover',focal:{x:.25,y:.7}})
   const source=imported.results.find(r=>r.rowIndex===5).assetId
   const replacement=imported.results.find(r=>r.rowIndex===6).assetId
@@ -203,14 +209,24 @@ run(async () => {
   await wait("!!document.querySelector('[data-testid=smart-channel]')")
   await evaluate("(()=>{const el=document.querySelector('[data-testid=smart-channel]');el.value='pdf';el.dispatchEvent(new Event('change',{bubbles:true}))})()")
   await wait("document.querySelector('[data-testid=smart-select]')?.textContent.includes('· 2 人')")
-  for (const [kind,count] of [['changed',1],['photo',2],['layout',0]]) {
+  for (const [kind,count] of [['changed',1],['photo',2],['layout',0],['data-only',1]]) {
     assert.ok(await evaluate(`document.querySelector('[data-testid=pick-${kind}]').closest('.item').textContent.includes('· ${count} 人')`))
   }
+  assert.ok(await evaluate("document.querySelector('[data-testid=pick-data-only]').closest('.item').textContent.includes('周宁')"))
   await action('smart-select')
   await wait(preview+"?.querySelectorAll('.cell').length===2")
   assert.deepEqual(await evaluate(codes.replace('document.',preview+'.')),[ids[0],ids[5]])
+  await wait("document.querySelector('.history-trigger span')?.innerText === '1'")
+  for (const [kind,expected] of [['data-only',[ids[2]]],['output',[ids[0],ids[5]]]]) {
+    await click('.history-trigger')
+    await textButton('.history-modal .row-actions button','选变更')
+    await wait("!!document.querySelector('[data-testid=history-pick-data-only]')")
+    await action('history-pick-' + kind)
+    await wait(preview+"?.querySelectorAll('.cell').length===" + expected.length)
+    assert.deepEqual(await evaluate(codes.replace('document.',preview+'.')),expected)
+  }
   assert.equal(print.listJobs().length,1,'选人不触发实际出片')
-  console.log('SMART_CONTENT_OK: text, photo framing and processed photo, deduplicated selection')
+  console.log('SMART_CONTENT_OK: text, photo framing, processed photo, separate selection of non-printing changes')
 
   // 51 条历史跨两页各选一条。确认前取消不写盘，确认后只删除这两个任务。
   await tab('数据')

@@ -1,6 +1,7 @@
 const { fitField } = require('../../electron/field-fit.cjs')
 const { matchesCondition, qrBox } = require('../../electron/variable-fields.cjs')
 const { isPlaceholder } = require('../../electron/placeholder.cjs')
+const { tableCsv } = require('./export-csv.cjs')
 
 // One immutable input snapshot per open dialog. Changing the duplicate key
 // only rebuilds the duplicate groups, preserving layout and photo findings.
@@ -90,10 +91,6 @@ function reviewBatch(ds, tpl, indexes, photos, uniqueKey, measure) {
 }
 
 function reviewCsv(problems) {
-  const cell = v => {
-    const text = String(v ?? '')
-    return '"' + (/^\s*[=+\-@]/.test(text) ? "'" : '') + text.replace(/"/g, '""') + '"'
-  }
-  return '\ufeff名单行号,字段,问题,说明\r\n' + problems.map(p => [p.row + 1, p.key, p.kind, p.message].map(cell).join(',')).join('\r\n')
+  return tableCsv(['名单行号','字段','问题','说明'],problems.map(p => [p.row + 1, p.key, p.kind, p.message]))
 }
 module.exports = { createReview, reviewBatch, reviewCsv }

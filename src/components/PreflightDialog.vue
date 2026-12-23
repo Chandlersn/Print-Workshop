@@ -3,6 +3,7 @@ import { ref, shallowRef, computed, onMounted, onUnmounted, watch } from 'vue'
 import { registerBuiltinFonts } from '../lib/builtin-fonts.js'
 import WorkflowDialog from './WorkflowDialog.vue'
 import { createReview, reviewCsv } from '../lib/batch-review.cjs'
+import { downloadCsv } from '../lib/export-csv.cjs'
 import { toUserMessage } from '../../electron/user-error.cjs'
 const props = defineProps({ ds: Object, payload: Object })
 const emit = defineEmits(['close', 'scope', 'preview', 'edit'])
@@ -58,11 +59,7 @@ const filtered = computed(() => review.value.problems.filter(p => !filter.value 
 watch(filter, () => { page.value = 0 })
 watch([filter, page, review], () => results.value?.scrollTo(0, 0), { flush:'post' })
 function download() {
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(new Blob([reviewCsv(review.value.problems)], { type: 'text/csv;charset=utf-8' }))
-  a.download = '出片预检.csv'
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000)
+  downloadCsv('出片预检.csv', reviewCsv(review.value.problems))
 }
 </script>
 <template>

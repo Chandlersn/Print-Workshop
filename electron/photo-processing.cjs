@@ -4,6 +4,8 @@ const { loadJson, saveJson } = require('./store.cjs')
 const designs = require('./designs.cjs')
 const dataset = require('./dataset.cjs')
 const { normalizeRecipe, normalizeProtectPolygon, VERSION } = require('./photo-processing-pixels.cjs')
+const { photoModel } = require('./photo-models.cjs')
+const { reasons } = require('./photo-smart-cutout.cjs')
 const tasks = new Map(), datasetTasks = new Set()
 const states = () => loadJson('photo-processing', { expect: 'array' }) || []
 const cache = () => loadJson('photo-processing-cache', { expect: 'array' }) || []
@@ -31,30 +33,27 @@ function inspect(query, host) {
     single: single ? { rowId: single.rowId, assetId: single.match.assetId, override: single.override,
       asset: available(single.override?.assetId), restoreAsset: available(single.override?.restoreAssetId) } : null }
 }
-function normalizeModel(model) {
-  if (model == null) return 'fast'
-  if (!['fast', 'quality'].includes(model)) throw new Error('抠图模式无效')
-  return model
-}
-async function render({ datasetId, assetId, recipe, protectPolygon, subjectPolygon, model }, host) {
+async function render({ datasetId, assetId, recipe, protectPolygon, subjectPolygon, model, compare = false }, host) {
   if (!host?.processPhoto) throw new Error('照片自动处理需要在桌面应用中运行')
   const context = sourceContext(datasetId)
   if (!context.source?.files?.some(file => file.assetId === assetId && !file.error)) throw new Error('样板照片已变化，请重新选择')
   recipe = normalizeRecipe(recipe)
-  model = normalizeModel(model)
+  const selected = photoModel(model)
+  if (typeof compare !== 'boolean' || (compare && !recipe.cutout)) throw new Error('对比模型前请开启人像自动抠图')
+  if (compare && selected.steps) throw new Error('模型对比需要选择单个抠图模型')
   protectPolygon = normalizeProtectPolygon(protectPolygon)
   subjectPolygon = normalizeProtectPolygon(subjectPolygon)
   if (protectPolygon && subjectPolygon) throw new Error('人物范围和旧版保护区不能同时使用')
-  const key = hash({ source: assetId, recipe, algorithm: VERSION, model: recipe.cutout ? (model === 'quality' ? 'birefnet-lite-56000243' : 'modnet-07c308cf') : null, ...(protectPolygon && recipe.cutout ? { protectPolygon } : {}), ...(subjectPolygon && recipe.cutout ? { subjectPolygon, selectionModel: 'subject-region-v1' } : {}) })
-  const hit = cache().find(item => item.key === key)
+  const key = hash({ source: assetId, recipe, algorithm: VERSION, model: recipe.cutout ? selected.version : null, ...(protectPolygon && recipe.cutout ? { protectPolygon } : {}), ...(subjectPolygon && recipe.cutout ? { subjectPolygon, selectionModel: 'subject-region-v1' } : {}) })
+  const hit = !compare && cache().find(item => item.key === key)
   if (hit) { try { return { asset: designs.assetInfo(hit.assetId), restoreAsset: designs.assetInfo(hit.restoreAssetId || hit.assetId), analysis: hit.analysis || { issues: [] }, key, cached: true } } catch { /* regenerate a missing cached result */ } }
   const { asset, buffer } = designs.assetBytes(assetId)
-  const output = await host.processPhoto({ asset, buffer, recipe, protectPolygon, subjectPolygon, model })
+  const output = await host.processPhoto({ asset, buffer, recipe, protectPolygon, subjectPolygon, model: selected.id, compare })
   const result = designs.importImageBuffer(Buffer.from(output.png || output), `${asset.name.slice(0, 160)} 自动处理.png`, 'photo')
   const restoreAsset = output.restorePng ? designs.importImageBuffer(Buffer.from(output.restorePng), `${asset.name.slice(0, 160)} 蒙版原色.png`, 'photo') : result
   const analysis = output.analysis || { issues: [] }
   saveCache([...cache().filter(item => item.key !== key), { key, sourceAssetId: assetId, assetId: result.id, restoreAssetId: restoreAsset.id, analysis, createdAt: new Date().toISOString() }])
-  return { asset: result, restoreAsset, analysis, key, cached: false }
+  return { asset: result, restoreAsset, analysis, key, cached: false, ...(compare ? { metrics: output.metrics } : {}) }
 }
 async function apply(payload, host, emit = () => {}) {
   const context = sourceContext(payload.datasetId), datasetId = context.ds.id
@@ -62,8 +61,7 @@ async function apply(payload, host, emit = () => {}) {
   const taskId = String(payload.taskId || '')
   if (!/^[\w-]{1,100}$/.test(taskId) || tasks.has(taskId)) throw new Error('照片处理任务标识无效')
   const recipe = normalizeRecipe(payload.recipe)
-  const model = normalizeModel(payload.model)
-  const modelVersion = model === 'quality' ? 'birefnet-lite-56000243' : 'modnet-07c308cf'
+  const { id: model, version: modelVersion } = photoModel(payload.model)
   const task = { datasetId, canceled: false }
   tasks.set(taskId, task); datasetTasks.add(datasetId)
   try {
@@ -78,7 +76,7 @@ async function apply(payload, host, emit = () => {}) {
       emit('photo:processingProgress', { taskId, datasetId, index, total: targets.length, phase: 'processing' })
       try {
         let reusable = false
-        if (payload.incremental && previous?.enabled && previous.column === context.ds.photoMatchColumn && normalizeModel(previous.model) === model && (!recipe.cutout || model === 'fast' || previous.modelVersion === modelVersion) && hash(normalizeRecipe(previous.recipe)) === hash(recipe) && previous.items?.[assetId]) {
+        if (payload.incremental && previous?.enabled && previous.column === context.ds.photoMatchColumn && (previous.model ?? 'fast') === model && (!recipe.cutout || previous.modelVersion === modelVersion || (model === 'fast' && !previous.modelVersion)) && hash(normalizeRecipe(previous.recipe)) === hash(recipe) && previous.items?.[assetId]) {
           try { designs.assetInfo(previous.items[assetId]); reusable = true } catch { /* Regenerate missing or corrupt results. */ }
         }
         if (reusable) { items[assetId] = previous.items[assetId]; analysis[assetId] = previous.analysis?.[assetId] || { issues: [] } }
@@ -145,15 +143,15 @@ function setOptions({ datasetId, autoProcess }) {
 }
 function listPresets() {
   const saved = loadJson('photo-processing-presets', { expect: 'array' }) || []
-  const templates = (loadJson('templates', { expect: 'array' }) || []).filter(item => item.photoProcessingRecipe).map(item => ({ id: `template:${item.id}`, name: `模板 · ${item.name}`, recipe: item.photoProcessingRecipe, readOnly: true }))
+  const templates = (loadJson('templates', { expect: 'array' }) || []).filter(item => item.photoProcessingRecipe).map(item => ({ id: `template:${item.id}`, name: `模板 · ${item.name}`, recipe: item.photoProcessingRecipe, model: item.photoProcessingModel, readOnly: true }))
   return [...saved, ...templates]
 }
-function savePreset({ id, name, recipe }) {
+function savePreset({ id, name, recipe, model }) {
   if (typeof name !== 'string' || !name.trim() || name.length > 100 || /[\x00-\x1f]/.test(name)) throw new Error('请输入不超过 100 字的样板名称')
   const all = (loadJson('photo-processing-presets', { expect: 'array' }) || [])
   if (id && !all.some(item => item.id === id)) throw new Error('样板已不存在，请另存')
   if (!id && all.length >= 100) throw new Error('最多保存 100 份样板，请先删除不用的样板')
-  const next = { id: id || crypto.randomUUID(), name: name.trim(), recipe: normalizeRecipe(recipe), updatedAt: new Date().toISOString() }
+  const next = { id: id || crypto.randomUUID(), name: name.trim(), recipe: normalizeRecipe(recipe), model: photoModel(model).id, updatedAt: new Date().toISOString() }
   saveJson('photo-processing-presets', [...all.filter(item => item.id !== next.id), next])
   return next
 }
@@ -178,7 +176,7 @@ async function setSingle(payload, host) {
   const recipe = normalizeRecipe(payload.recipe)
   const protectPolygon = normalizeProtectPolygon(payload.protectPolygon)
   const subjectPolygon = normalizeProtectPolygon(payload.subjectPolygon)
-  const model = normalizeModel(payload.model)
+  const model = photoModel(payload.model).id
   const output = await render({ datasetId: context.ds.id, assetId: sourceAssetId, recipe, protectPolygon, subjectPolygon, model }, host)
   let asset = output.asset, restoreAsset = output.restoreAsset
   if (payload.edit) {
@@ -300,7 +298,11 @@ function details(ds) {
   return (assetId, rowId) => {
     const old = individual.get(rowId), entry = old?.column === ds.photoMatchColumn && old.sourceAssetId === assetId ? old : null
     const active = state?.enabled && state.column === ds.photoMatchColumn
-    return { individual: Boolean(entry), stale: Boolean(old && !entry), analysis: entry?.analysis || (active ? state.analysis?.[assetId] : null) || { issues: [] }, recipe: entry?.recipe || (active ? state.recipe : null) }
+    const applied = entry || (active && state.items?.[assetId] ? state : null)
+    const analysis = (entry ? entry.analysis : applied?.analysis?.[assetId]) || { issues: [] }
+    return { individual: Boolean(entry), stale: Boolean(old && !entry), edited: Boolean(entry?.edited), analysis,
+      model: applied?.recipe?.cutout ? analysis.smart?.model || applied.model || 'fast' : null,
+      recipe: entry?.recipe || (active ? state.recipe : null) }
   }
 }
 async function review({ datasetId, templateId, previewRows }) {
@@ -321,6 +323,9 @@ async function review({ datasetId, templateId, previewRows }) {
     if (row.status !== 'matched') issues.push({ code: row.status, message: ({ empty: '未填写照片名', missing: '找不到照片', ambiguous: '同名冲突', invalid: '照片名称无效', broken: '照片不可用' })[row.status], blocking: !['empty','missing'].includes(row.status) })
     if (row.processingError) issues.push({ code: 'pending', message: row.processingError, blocking: true })
     for (const code of processing?.analysis?.issues || []) issues.push({ code, message: ({ 'no-face': '未识别人脸，已使用普通适配，请检查', 'multiple-faces': '检测到多人，已使用普通适配，请检查', 'face-clipped': '人脸可能被裁切', 'subject-clipped': '人物可能超出画面', upscaled: '照片放大较多，建议检查清晰度' })[code] || code, blocking: false })
+    for (const code of processing?.analysis?.smart?.remaining || []) {
+      issues.push({ code: 'cutout-' + code, message: (processing.edited ? '修补前提示 · ' : '') + (reasons[code] || '请检查抠图效果'), blocking: false })
+    }
     if (processing?.stale) issues.push({ code: 'stale', message: '照片已更换，旧的单张修改已停用', blocking: false })
     let geometry = null
     if (row.processedAssetId && !row.processingError) {

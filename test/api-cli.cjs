@@ -78,6 +78,7 @@ const LEGACY_CHANNELS = [
  * - design:touch：记一次「使用」（只刷摘要里的 lastUsedAt，供「最近使用」排序；不动版本号，见 I-29）
  */
 const ADDED_CHANNELS = [
+  'project:list', 'project:review', 'project:save', 'project:delete', 'project:copy',
   'photo:importDialog',
   'photo:commitSelection',
   'photo:cancelSelection',

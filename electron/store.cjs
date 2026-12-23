@@ -126,15 +126,15 @@ function recoverCorrupt(name, fp, why, expect) {
  * 原子写。失败时清理临时文件——否则 Windows 上被杀毒/索引器占用时，
  * 残留的 .tmp 会一直堆着（实测过 EPERM 抖动）。
  */
-function saveJson(name, value) {
+function saveJson(name, value, { preserveBackup = false } = {}) {
   if (readOnly) throw Error('后台核对不可修改数据文件')
   const fp = filePath(name)
   assertNoUnrecoveredFile(name, fp)
   // 目录可能不存在（首次写入/测试环境），自足建目录不依赖调用方
   fs.mkdirSync(DATA_DIR, { recursive: true })
-  // 备份必须在 rename 之前做：rename 之后 fp 已是新内容，copy 到的就不是上一版了
+  // 备份必须在 rename 之前做。回滚时保留事务前的备份，避免将未提交的副本写入 .bak。
   try {
-    if (fs.existsSync(fp)) fs.copyFileSync(fp, `${fp}.bak`)
+    if (!preserveBackup && fs.existsSync(fp)) fs.copyFileSync(fp, `${fp}.bak`)
   } catch { /* .bak 是加分项，失败不阻断主流程 */ }
   try {
     writeFileAtomic(fp, JSON.stringify(value, null, 2))

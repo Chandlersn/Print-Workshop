@@ -34,6 +34,7 @@ const { Worker } = require('worker_threads')
 const { loadJson, saveJson } = require('./store.cjs')
 const dataset = require('./dataset.cjs')
 const templates = require('./templates.cjs')
+const projects = require('./projects.cjs')
 const designs = require('./designs.cjs')
 const designPresets = require('./design-presets.cjs')
 const fonts = require('./fonts.cjs')
@@ -282,10 +283,10 @@ const OPS = {
   'job:historyScope': {
     params: { id: { required: false }, changesOnly: { required: false }, smart: { required: false },
       datasetId: { required: false }, templateId: { required: false }, mode: { required: false },
-      allowLegacy: { required: false } },
-    run: ({ id, smart, datasetId, templateId, mode, changesOnly, allowLegacy }) => smart === true
+      allowLegacy: { required: false }, withDetails: { required: false, desc: '选变更时分别返回建议补打和仅资料变更的人员 ID' } },
+    run: ({ id, smart, datasetId, templateId, mode, changesOnly, allowLegacy, withDetails }) => smart === true
       ? runRead('reprintCandidates', { datasetId, templateId, mode })
-      : runRead('historyScope', { id, changesOnly: changesOnly === true, allowLegacy: allowLegacy === true }),
+      : runRead('historyScope', { id, changesOnly: changesOnly === true, allowLegacy: allowLegacy === true, withDetails: withDetails === true }),
   },
   'dataset:previewMerge': {
     params: { datasetId: { required: true }, filePath: { required: true }, key: { required: true }, sheet: { required: false }, headerRow: { required: false }, replaceEmpty: { required: false } },
@@ -678,7 +679,7 @@ const OPS = {
   },
   'photo:processingPreview': {
     write: true, gui: 'photoProcessor',
-    params: { datasetId: { required: true }, assetId: { required: true }, recipe: { required: true }, model: { required: false }, protectPolygon: { required: false }, subjectPolygon: { required: false } },
+    params: { datasetId: { required: true }, assetId: { required: true }, recipe: { required: true }, model: { required: false }, compare: { required: false }, protectPolygon: { required: false }, subjectPolygon: { required: false } },
     run: (p, ctx) => require('./photo-processing.cjs').render(p, ctx.photoProcessor),
   },
   'photo:processingApply': {
@@ -698,7 +699,7 @@ const OPS = {
   },
   'photo:processingPresetSave': {
     write: true,
-    params: { name: { required: true }, recipe: { required: true }, id: { required: false } },
+    params: { name: { required: true }, recipe: { required: true }, model: { required: false }, id: { required: false } },
     run: p => require('./photo-processing.cjs').savePreset(p),
   },
   'photo:processingPresetDelete': {
@@ -763,6 +764,42 @@ const OPS = {
       start:{ required:false, desc:'多联排版起始行（从 0 开始，最多返回 400 行）' } },
     fromIpc: (id, includeSample, start) => includeSample === true ? { id, includeSample, ...(start !== undefined && { start }) } : { id },
     run: (p) => dataset.fieldCatalog(String(p.id), p.includeSample === true, p.start),
+  },
+
+  // ==================== 印制项目 ====================
+
+  'project:list': {
+    params: {},
+    run: () => projects.listProjects(),
+  },
+
+  'project:review': {
+    params: { id: { required:true, desc:'项目 id，按任务和人员核对正式出片、待办与需核实项' } },
+    run: ({ id }) => runRead('projectReview', { id }),
+  },
+
+  'project:save': {
+    write: true,
+    params: { project: { required: true, desc: '项目名称及有序 tasks，每项含 datasetId、templateId，可选 when 筛选、output 出片设置和 photo 照片规则。编辑时传入项目 id' } },
+    fromIpc: project => ({ project }),
+    run: p => projects.saveProject(p.project),
+  },
+
+  'project:delete': {
+    write: true,
+    params: { id: { required: true, desc: '只删除项目，保留名单、模板和历史' } },
+    fromIpc: id => ({ id }),
+    run: p => projects.deleteProject(p.id),
+  },
+
+  'project:copy': {
+    write: true,
+    params: {
+      id: { required: true, desc: '原项目 id' },
+      name: { required: true, desc: '新项目名称' },
+      replacements: { desc: '名单替换数组，每项为原名单 id（from）和新名单 id（to）。只为更换名单的任务复制模板，其余共用原模板' },
+    },
+    run: p => projects.copyProject(p),
   },
 
   // ==================== 模板 ====================

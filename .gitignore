@@ -45,3 +45,5 @@ ppw.config.json
 packages/
 build/models/birefnet-portrait.onnx
 build/models/birefnet-lite.onnx
+build/models/ppmatting_v*.onnx
+build/models/*.download

@@ -82,7 +82,7 @@ function edit() {
 }
 watch([plan, () => props.dataset, () => props.rows, () => props.dpi], edit, { flush: 'sync' })
 let loadSeq = 0
-async function open(createdId) {
+async function open(createdId, projectTemplates, projectTasks) {
   const seq = ++loadSeq
   edit()
   search.value = ''
@@ -98,8 +98,19 @@ async function open(createdId) {
     emit('refresh-templates', templates)
     await nextTick()
     if (seq !== loadSeq || !modal.value) return
-    const previous = new Map(choices.value.map(p => [p.template.id, p]))
     const candidates = new Map(eligible.value.map(t => [t.id, t]))
+    // 项目任务明确指定顺序和模板。不能沿用先前临时勾选的额外模板或人员筛选。
+    if (projectTemplates && projectTemplates.some(id => !candidates.has(id) || candidates.get(id).bundleIssue)) {
+      choices.value = []
+      error.value = '项目中的模板或名单已变化，请返回项目核对。'
+      return
+    }
+    const previous = projectTemplates
+      ? new Map(projectTemplates.map((id,i) => {
+        const rule = projectTasks?.[i]?.when
+        return [id, { template:candidates.get(id), included:true, filter:!!rule, when:rule ? { ...rule } : null }]
+      }))
+      : new Map(choices.value.map(p => [p.template.id, p]))
     const ordered = [...previous.keys()].filter(id => candidates.has(id))
     const added = eligible.value.filter(t => !previous.has(t.id))
     const rank = t => t.id === props.templateId ? 0 : usesRoster(t) ? 1 : t.bundleIssue ? 3 : 2
@@ -108,7 +119,7 @@ async function open(createdId) {
       const template = candidates.get(id)
       const old = previous.get(id)
       const keepSelection = old && !old.template.bundleIssue && old.template.fixedOnly === template.fixedOnly
-      const included = keepSelection ? old.included : usesRoster(template) || id === props.templateId
+      const included = keepSelection ? old.included : !projectTemplates && (usesRoster(template) || id === props.templateId)
       return { template, when: old?.when || null, filter: !!old?.filter,
         included: !template.bundleIssue && (id === createdId || included) }
     })

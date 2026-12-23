@@ -77,7 +77,7 @@ function createJob({ templateId, templateName, datasetId, datasetName, mode, bun
     selection: isPartial && Array.isArray(selection) ? selection : null,
     selectionIds: isPartial && Array.isArray(selectionIds) ? selectionIds : (isCanceled && historyRows ? historyRows.map(([id]) => id) : null),
     ...(snapshotRel && historyRows ? { scopeDigest: rowDigest(historyRows),
-      ...(historyRows[0]?.length >= 3 && { contentVersion:1 }) } : {}),
+      ...(historyRows[0]?.length >= 3 && { contentVersion:historyRows[0][2]?.length === 3 ? 2 : 1 }) } : {}),
     status: status || 'ok', // 'ok' | 'failed' | 'canceled'
     detail: detail || '',
     snapshot: snapshotRel,
@@ -154,19 +154,21 @@ function rowDigest(value) {
   return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
-// 旧记录仅有 [人员 ID, 名单摘要]，新版追加正面及可选背面的 [版式摘要, 照片摘要]。
+// 早期记录仅有 [人员 ID, 名单摘要]。版本 1 每面保存 [版式, 照片]，版本 2 追加可见字段摘要。
 const validDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
-const validSide = side => Array.isArray(side) && side.length === 2 && validDigest(side[0]) &&
-  (side[1] === null || validDigest(side[1]))
+const validSide = (side, version) => Array.isArray(side) && validDigest(side[0]) &&
+  (side[1] === null || validDigest(side[1])) &&
+  (version === 1 ? side.length === 2 : side.length === 3 && validDigest(side[2]))
 function readHistoryRows(job) {
   if (!job?.scopeDigest || !job.snapshot) throw new Error('缺少人员范围存档，请手动选择打印行')
   const file = path.join(archiveDirectoryForJob(job), 'scope.json')
   if (!fs.lstatSync(file).isFile()) throw new Error('历史范围文件异常')
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
-  const length = job.contentVersion === 1 ? (job.duplex ? 4 : 3) : 2
-  if (!Array.isArray(saved) || saved.length !== job.recordCount || rowDigest(saved) !== job.scopeDigest ||
+  const version = job.contentVersion ?? 0
+  const length = version ? (job.duplex ? 4 : 3) : 2
+  if (![0, 1, 2].includes(version) || !Array.isArray(saved) || saved.length !== job.recordCount || rowDigest(saved) !== job.scopeDigest ||
       saved.some(row => !Array.isArray(row) || row.length !== length || typeof row[0] !== 'string' ||
-        !row[0] || !validDigest(row[1]) || !row.slice(2).every(validSide)) ||
+        !row[0] || !validDigest(row[1]) || !row.slice(2).every(side => validSide(side, version))) ||
       new Map(saved).size !== saved.length) throw new Error('历史人员范围校验失败')
   return saved
 }

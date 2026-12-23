@@ -19,7 +19,7 @@ function check(label, run) {
 
 /** 操作注册表：OPS 里形如 `  'ns:name': {` 的键即一个操作（命名空间前缀让这个模式在全文里足够特异） */
 const KNOWN_NAMESPACES = [
-  'app', 'asset', 'catalog', 'dataset', 'design', 'font', 'job', 'photo', 'print', 'store', 'template',
+  'app', 'asset', 'catalog', 'dataset', 'design', 'font', 'job', 'photo', 'print', 'project', 'store', 'template',
 ]
 function measureOps() {
   const api = read('electron/api.cjs')
@@ -132,7 +132,7 @@ function headingIds(doc) {
 
 console.log('== 1. 唯一权威源：注册表 / test 链 / 契约文档都能实测 ==')
 
-check('OPS 注册表解析出操作清单，命名空间都是已知的 11 个', () => {
+check('OPS 注册表解析出的命名空间均已登记', () => {
   const { names, byNamespace } = measureOps()
   const unknown = Object.keys(byNamespace).filter((ns) => !KNOWN_NAMESPACES.includes(ns))
   assert.deepEqual(unknown, [], `出现未登记的命名空间: ${unknown.join(', ')}——新增命名空间要同步本文件与 README`)

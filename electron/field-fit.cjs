@@ -11,11 +11,13 @@ function fitKey(field, value) {
   return fieldDirection(field) === 'horizontal' ? glyphs.map(em).join(',') : glyphs.length
 }
 
+function fitText(value) { return String(value ?? '').replace(/\s+/gu, ' ').trim() }
+
 // Use the same breakpoints and sizes on the canvas, in archives and in headless output.
 // An optional browser probe measures the final lines in the selected font for inspection.
 function fitField(f, value, width, height, measure) {
   const vertical = fieldDirection(f) !== 'horizontal'
-  const text = String(value ?? '').replace(/\s+/gu, ' ').trim()
+  const text = fitText(value)
   const glyphs = graphemes(text)
   const factor = f.align === 'center' ? .5 : f.align === 'right' ? 1 : 0
   const x = width * clamp(f.x, 0, 100, 0) / 100, y = height * clamp(f.y, 0, 100, 0) / 100
@@ -72,4 +74,4 @@ function fitField(f, value, width, height, measure) {
   return layout(size, measure)
 }
 function usesFit(f) { return ['shrink', 'wrap'].includes(f.fitMode) || +f.tracking > 0 }
-module.exports = { fitField, usesFit, fitKey }
+module.exports = { fitField, usesFit, fitKey, fitText }

@@ -23,3 +23,16 @@ Original model: https://huggingface.co/ZhengPeng7/BiRefNet_lite
 ONNX conversion: https://huggingface.co/onnx-community/BiRefNet_lite-ONNX
 File: onnx/model.onnx (unmodified)
 SHA-256: 5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333
+
+PP-Matting (HRNet-W18) and PP-MattingV2 (STDC1), human matting, 512.
+Original models: PaddlePaddle Authors, PaddleSeg
+https://github.com/PaddlePaddle/PaddleSeg/tree/release/2.10/Matting
+ONNX conversion: Copyright 2026 Yakhyokhuja Valikhujaev
+https://github.com/yakhyo/ppmatting/releases/tag/weights
+Apache License 2.0 (see LICENSE-PP-Matting.txt).
+Files are distributed unmodified. PrintPress implements local RGB preprocessing,
+caps long edges for large crops, and applies the alpha matte to the source image.
+File: ppmatting_v1.onnx
+SHA-256: 24639937f579f1cc06d3b1206c5305f8bb93db6951de30da475f880d72e0a4f4
+File: ppmatting_v2.onnx
+SHA-256: 7846bea9cd2ad94a81b44deeddfa1521bbcfd15bb297c181116eecb25c6f0335

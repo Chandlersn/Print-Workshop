@@ -36,11 +36,16 @@ function qrBox(field, w, h) {
     overflow: left < -.01 || top < -.01 || left + size > w + .01 || top + size > h + .01 }
 }
 
+// 补打核对和实际编码使用同一份内容。空值连同前缀一起留白。
+function qrPayload(field, value) {
+  const text = String(value ?? '').trim()
+  return text ? String(field.qrPrefix || '') + text : ''
+}
+
 // 保留四个模块的白色静区。SVG 只拼接整数坐标，与名单原文完全分离。
 function qrSvg(field, value) {
-  const text = String(value ?? '').trim()
-  if (!text) return ''
-  const payload = String(field.qrPrefix || '') + text
+  const payload = qrPayload(field, value)
+  if (!payload) return ''
   if (payload.length > 2300 || qrcode.stringToBytes(payload).length > 2300) throw Error('二维码内容超过 2300 字节，请缩短字段或前缀')
   const code = qrcode(0, 'M')
   code.addData(payload, 'Byte')
@@ -57,4 +62,4 @@ function qrSvg(field, value) {
   }
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n+8} ${n+8}" width="100%" height="100%" style="display:block" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="white"/><path fill="black" d="${path.join('')}"/></svg>`
 }
-module.exports = { operators, validateCondition, matchesCondition, qrBox, qrSvg }
+module.exports = { operators, validateCondition, matchesCondition, qrBox, qrPayload, qrSvg }

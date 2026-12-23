@@ -6,6 +6,12 @@ const { setTimeout: delay } = require('node:timers/promises')
 
 // 在加载业务模块前固定隔离目录，长时间运行时也不接触日常工作区。
 const root = path.resolve(__dirname, '../..')
+// Explicit opt-in for release checks. Test data and screenshots stay outside app.asar.
+const staged = process.argv.includes('--shipped') && process.env.PRINTPRESS_TEST_UNPACKED
+if (process.argv.includes('--shipped') && !staged) throw Error('未设置 PRINTPRESS_TEST_UNPACKED，无法验证试用包')
+const appRoot = staged ? path.resolve(staged,'resources','app.asar') : root
+if (staged) Object.defineProperty(process, 'resourcesPath', { value:path.dirname(appRoot) })
+const load = name => require(path.join(appRoot,'electron',name + '.cjs'))
 const tmp = fs.mkdtempSync(path.join(root, 'test', '.tmp-session-'))
 process.env.PRINTPRESS_DATA_DIR = path.join(tmp, 'data')
 delete process.env.PRINTPRESS_ASSET_DIR
@@ -31,10 +37,10 @@ async function wait(code, timeout = 15000) {
 
 async function open(width = 1280) {
   win = new BrowserWindow({ show:false, width, height:900, webPreferences:{
-    preload:path.join(root, 'electron/preload.cjs'), contextIsolation:true, sandbox:false, offscreen:true, backgroundThrottling:false,
+    preload:path.join(appRoot, 'electron/preload.cjs'), contextIsolation:true, sandbox:false, offscreen:true, backgroundThrottling:false,
   } })
   win.webContents.on('render-process-gone', (_event, details) => { console.error(details); app.exit(1) })
-  await win.loadFile(path.join(root, 'dist/index.html'))
+  await win.loadFile(path.join(appRoot, 'dist/index.html'))
   await wait("!!document.querySelector('td.cell')")
   return win
 }
@@ -47,13 +53,13 @@ function run(test, timeout = 90000) {
     app.exit(code)
   }
   app.whenReady().then(async () => {
-    require('../../electron/data-lock.cjs').acquireForHost()
-    require('../../electron/store.cjs').saveJson('settings', { onboarded:true, demoSeeded:true })
-    require('../../electron/media-protocol.cjs').registerMediaProtocol(session.defaultSession)
-    require('../../electron/ipc.cjs').registerIpc()
+    load('data-lock').acquireForHost()
+    load('store').saveJson('settings', { onboarded:true, demoSeeded:true })
+    load('media-protocol').registerMediaProtocol(session.defaultSession)
+    load('ipc').registerIpc()
     ipcMain.handle('app:meta', () => ({ version:'test', links:{} }))
     await test()
   }).then(() => finish(0), err => { console.error(err); finish(1) })
 }
 
-module.exports = { tmp, root, run, open, click, action, tab, textButton, evaluate, wait, delay }
+module.exports = { tmp, root, load, run, open, click, action, tab, textButton, evaluate, wait, delay }

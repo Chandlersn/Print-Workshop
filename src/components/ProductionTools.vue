@@ -2,6 +2,7 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { reviewOutput, hasOutput, paperLabel, fitPreview } from '../lib/review-output.js'
 import OutputTemplateActions from './OutputTemplateActions.vue'
+import PagedItems from './PagedItems.vue'
 import { groupRows, duplexAxis } from '../../electron/output-plan.cjs'
 import { toUserMessage } from '../../electron/user-error.cjs'
 
@@ -29,21 +30,23 @@ const selected = computed(() => props.rows ? props.rows.map(i => props.dataset.r
 const groups = computed(() => groupRows(selected.value, column.value).map(g => ({
   name: g.name, count: g.rows.length, pages: Math.ceil(g.rows.length / (report.value?.front?.photo.paper.perPage || 1)),
 })))
+const positions = computed(() => new Map(props.dataset.recordIds.map((key,i) => [key,i])))
+function personLabel(id) {
+  const row = props.dataset.rows[positions.value.get(id)]
+  return props.dataset.columns.slice(0,2).map(c => row?.[c.key]).filter(Boolean).join(' ') || '空行'
+}
 const candidates = computed(() => {
   const data = report.value
   if (!data?.missing) return []
-  const positions = new Map(props.dataset.recordIds.map((key,i) => [key,i]))
   return [
     ['missing','无成功记录',data.missing],
-    ['changed','名单字段变更',data.reasons?.roster || data.changed],
+    ['changed',data.legacy || data.legacyFields ? '名单字段变更（含旧记录）' : '文字或二维码变更',data.reasons?.roster || data.changed],
     ['photo','照片或取景变更',data.reasons?.photo || []],
     ['layout','模板或底图变更',data.reasons?.layout || []],
+    ...(data.dataOnly?.length ? [['data-only','仅资料变更',data.dataOnly]] : []),
     ['uncertain','已保存，需核实',data.uncertain],
   ].map(([key,label,ids]) => {
-    const names = ids.slice(0,4).map(id => {
-      const row = props.dataset.rows[positions.get(id)]
-      return props.dataset.columns.slice(0,2).map(c => row?.[c.key]).filter(Boolean).join(' ') || '空行'
-    })
+    const names = ids.slice(0,4).map(personLabel)
     return { key, label, ids, sample: names.join('、') + (ids.length > 4 ? '…' : '') }
   })
 })
@@ -197,18 +200,31 @@ function select(ids) {
             </footer>
           </template>
           <template v-else>
-            <p>按每个人最近一次正式出片核对当前模板。多项变更会分别列出，合并选择时每人只选一次。实际出纸情况请另行核实。</p>
+            <p>按每个人最近一次正式出片核对当前模板。合并选择时每人只选一次。实际出纸情况请另行核实。</p>
             <p v-if="report.legacy" class="warn" data-testid="smart-legacy">{{ report.legacy }} 人只有旧版名单摘要，照片和版式请手动核对。</p>
+            <p v-if="report.legacyFields" class="warn">{{ report.legacyFields }} 人使用旧版记录，按整行核对，可能包含仅资料变更。</p>
             <p v-if="!report.checked || report.skipped" class="warn">{{ !report.checked ? '暂无可核对的记录。' : '有 ' + report.skipped + ' 条历史无法核对。' }}历史被删除或过期也会显示为无记录，请先核实。</p>
             <div class="list">
               <div v-for="c in candidates" :key="c.key" class="item">
-                <div><strong>{{ c.label }} · {{ c.ids.length }} 人</strong><small>{{ c.sample }}</small></div>
+                <div>
+                  <strong>{{ c.label }} · {{ c.ids.length }} 人</strong>
+                  <small>{{ c.sample }}</small>
+                  <template v-if="c.key === 'data-only'">
+                    <small>当前模板的成品未变，默认不选。</small>
+                    <details v-if="c.ids.length > 4">
+                      <summary>查看名单</summary>
+                      <PagedItems :items="c.ids" :size="12" v-slot="{ items }">
+                        <small v-for="id in items" :key="id">第 {{ positions.get(id) + 1 }} 行 · {{ personLabel(id) }}</small>
+                      </PagedItems>
+                    </details>
+                  </template>
+                </div>
                 <button :disabled="disabled || !c.ids.length" :data-testid="'pick-' + c.key" @click="select(c.ids)">选中</button>
               </div>
             </div>
             <p v-if="report.uncertain.length">中断的图片任务有已保存的文件，建议先在打印中心续出，避免重复。</p>
             <footer><span>替换当前范围，预览后再出片</span>
-              <button class="primary" data-testid="smart-select" :disabled="disabled || !pending.length" @click="select(pending)">选中无记录和变更人员 · {{ pending.length }} 人</button>
+              <button class="primary" data-testid="smart-select" :disabled="disabled || !pending.length" @click="select(pending)">选中无记录和成品变更 · {{ pending.length }} 人</button>
             </footer>
           </template>
         </template>
@@ -232,6 +248,7 @@ header button { border: 0; font-size: 20px; }
 p, small, footer span { color: var(--ink-2); line-height: 1.65; }
 p { margin: 10px 0; }
 small { display: block; font-size: 12px; }
+summary { cursor: pointer; margin-top: 4px; color: var(--accent-ink); }
 .warn { color: var(--warn); }
 .caption { margin: 0 0 16px; }
 .back-actions { margin-top: 12px; }

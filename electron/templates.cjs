@@ -199,7 +199,8 @@ function removeBgFile(bgPath) {
   }
 }
 
-function saveTemplate(template) {
+// 普通保存和项目批量复制共用校验。此处只整理待保存的对象，不发布模板或素材引用。
+function prepareTemplate(template, { checkPhotoBinding = false } = {}) {
   if (!template || typeof template !== 'object') throw new Error('模板数据为空')
   if (template.overprint !== undefined && typeof template.overprint !== 'boolean') throw new Error('套打设置无效')
   if (!template.name || !String(template.name).trim()) throw new Error('模板名称不能为空')
@@ -224,12 +225,35 @@ function saveTemplate(template) {
       '请在画布上把这些字段拖回纸面内')
   }
   const ds = dataset.getDataset(String(template.datasetId)) // 不存在则抛错
+  if (checkPhotoBinding && design?.layers.some(l => l.variable && l.visible && !l.editorOnly && l.opacity > 0) &&
+      !ds.columns.some(c => c.key === ds.photoMatchColumn)) {
+    throw Error(`请先在「${ds.name}」中选择配图列，再复制含变量照片的模板`)
+  }
   const processing = require('./photo-processing.cjs').current(ds.id)
-  if (processing?.enabled && processing.column === ds.photoMatchColumn) template.photoProcessingRecipe = require('./photo-processing-pixels.cjs').normalizeRecipe(processing.recipe)
-  else if (template.photoProcessingRecipe) template.photoProcessingRecipe = require('./photo-processing-pixels.cjs').normalizeRecipe(template.photoProcessingRecipe)
+  if (processing?.enabled && processing.column === ds.photoMatchColumn) {
+    template.photoProcessingRecipe = require('./photo-processing-pixels.cjs').normalizeRecipe(processing.recipe)
+    template.photoProcessingModel = require('./photo-models.cjs').photoModel(processing.model).id
+  } else if (template.photoProcessingRecipe) {
+    template.photoProcessingRecipe = require('./photo-processing-pixels.cjs').normalizeRecipe(template.photoProcessingRecipe)
+    if (template.photoProcessingModel != null) template.photoProcessingModel = require('./photo-models.cjs').photoModel(template.photoProcessingModel).id
+  }
   // 出口把关：画布上每个字段都必须对上数据集已激活打印的列——
   // 总数对不上（换数据集残留的失效字段 / 数据页事后取消「印」）不允许保存通过
   assertPrintableFields(template, ds)
+  return [template.background, ...Object.keys(design?.assets || {})]
+}
+
+function initUserTemplate(template, now) {
+  // 另存副本不能继承内置身份或固定的成品规格说明。
+  template.origin = 'user'
+  delete template.format
+  template.id = `tpl_${Date.now().toString(36)}${crypto.randomBytes(3).toString('hex')}`
+  template.createdAt = now
+  template.updatedAt = now
+}
+
+function saveTemplate(template) {
+  const references = prepareTemplate(template)
   const list = loadAll()
   const now = new Date().toISOString()
   if (template.id) {
@@ -242,20 +266,42 @@ function saveTemplate(template) {
     template.updatedAt = now
     list[idx] = template
   } else {
-    // 另存副本不能继承内置身份或固定的成品规格说明。
-    template.origin = 'user'
-    delete template.format
-    template.id = `tpl_${Date.now().toString(36)}${crypto.randomBytes(3).toString('hex')}`
-    template.createdAt = now
-    template.updatedAt = now
+    initUserTemplate(template, now)
     list.push(template)
   }
   persistAll(list)
-  require('./asset-reminder.cjs').record([template.background, ...Object.keys(design?.assets || {})])
+  require('./asset-reminder.cjs').record(references)
   // 这里**不**顺手清底图：底图文件与模板记录是两回事，
   // 文件的生死由「用户还要不要它」决定（换掉 / 移除的那一刻就删，见 discardBackground），
   // 不该等保存、也不该由保存来兜底。
   return template
+}
+
+// 校验后就地分配新 ID，项目按同一批对象生成任务。在同一写锁内同步写两份索引。
+function saveTemplateCopies(copies, publish) {
+  if (!copies.length) return publish()
+  const before = loadAll()
+  const now = new Date().toISOString()
+  const references = copies.flatMap(template => {
+    try {
+      const assets = prepareTemplate(template, { checkPhotoBinding:true })
+      initUserTemplate(template, now)
+      return assets
+    } catch (error) {
+      throw Error(`无法复制「${template.name}」。${error.message}`, { cause:error })
+    }
+  })
+  persistAll([...before, ...copies])
+  let result
+  try {
+    result = publish()
+  } catch (error) {
+    try { saveJson(STORE_NAME, before, { preserveBackup:true }) }
+    catch { throw Error('项目未保存，新增模板未能撤回。请检查常用模板后再重试。', { cause:error }) }
+    throw error
+  }
+  require('./asset-reminder.cjs').record(references)
+  return result
 }
 
 // A draft removal does not revoke the last committed template's reference.
@@ -502,7 +548,17 @@ function assertPrintableFields(template, ds) {
 function matchDataset(templateId, datasetId) {
   const tpl = getTemplate(String(templateId))
   const ds = dataset.getDataset(String(datasetId))
-  return matchFields(tpl, ds)
+  const result = matchFields(tpl, ds)
+  // 显示条件可引用未开启「印」的列。仅条件列缺失也不能直接换绑。
+  const keys = new Set(ds.columns.map(c => c.key))
+  for (const field of tpl.fields || []) {
+    const key = field.when?.column
+    if (key && !keys.has(key) && !result.missing.some(item => item.key === key)) {
+      result.missing.push({ key, label:'显示条件 · ' + key })
+      result.ok = false
+    }
+  }
+  return result
 }
 
 /** 换绑数据集：必须先通过字段匹配校验，通过后更新绑定并持久化 */
@@ -531,6 +587,7 @@ module.exports = {
   listTemplates,
   getTemplate,
   saveTemplate,
+  saveTemplateCopies,
   deleteTemplate,
   uploadBackground,
   uploadBackgroundBytes,

@@ -154,6 +154,13 @@ contextBridge.exposeInMainWorld('printpress', {
     return () => ipcRenderer.removeListener('photo:progress', handler)
   },
 
+  // 印制项目
+  listProjects: () => invoke('project:list'),
+  reviewProject: (id) => invoke('project:review', { id }),
+  saveProject: (project) => invoke('project:save', project),
+  deleteProject: (id) => invoke('project:delete', id),
+  copyProject: (options) => invoke('project:copy', options),
+
   // 模板
   listTemplates: () => invoke('template:list'),
   getTemplate: (id) => invoke('template:get', id),
